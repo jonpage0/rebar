@@ -102,7 +102,10 @@ test('refactor previews do not write; apply respects syntax and symbol identity'
     expect(await readFile(consumer, 'utf8')).toBe(swapped);
 
     const target = { workspace, file: 'math.ts', line: 1, symbol: 'sum', new_name: 'add' };
-    expect(await call('lsp_rename', target)).toContain('main.ts');
+    const preview = await call('lsp_rename', target);
+    expect(preview).toMatch(/main\.ts:1:\d+[^\n]*import \{ sum \}[^\n]*→[^\n]*import \{ add \}/);
+    expect(preview).toMatch(/main\.ts:2:\d+[^\n]*sum\(2, 1\)[^\n]*→[^\n]*add\(2, 1\)/);
+    expect(preview).not.toMatch(/main\.ts:[34]:/);
     expect(await readFile(consumer, 'utf8')).toBe(swapped);
     expect(await readFile(definition, 'utf8')).toContain('function sum(');
     expect(await call('lsp', { ...target, action: 'rename', apply: true }, true)).toMatch(/read-only/);

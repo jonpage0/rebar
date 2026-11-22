@@ -17,7 +17,7 @@ export function refactorTools(session: ToolSession): Tool[] {
   return [
     {
       name: 'lsp_rename', label: 'Rename symbol', parameters: rename,
-      description: 'Rename the symbol at file, 1-based line and symbol text. Defaults to a language-server preview listing affected files and edit counts. Use apply:true to recompute and apply the rename.',
+      description: 'Rename the symbol at file, 1-based line and symbol text. Preview shows the files, locations and source snippets the language server would edit. Coverage follows its project configuration. Use apply:true to recompute and apply.',
       async execute(id, args: typeof rename.infer, signal) {
         const result = await renamer.execute(id, { ...args, action: 'rename', apply: args.apply === true }, signal);
         return { ...result, isError: result.details?.success === false || result.isError === true };

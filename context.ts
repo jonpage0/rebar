@@ -34,7 +34,12 @@ export async function contextCatalog() {
 
 export async function callContext(name: string, args: Record<string, unknown>, signal: AbortSignal) {
   if (!contextNames.has(name)) throw new Error(`Not a context query: ${name}`);
-  return (await upstream()).callTool({ name, arguments: args }, undefined, { signal });
+  const result = await (await upstream()).callTool({ name, arguments: args }, undefined, { signal });
+  if (name !== 'search_code' || result.isError || !result.structuredContent || typeof result.structuredContent !== 'object') return result;
+  // agent-context sends the same payload as JSON text and structuredContent.
+  // Keep both views consistent; index-wide ingestion data belongs in context_status.
+  const { jobs, publications, ...search } = result.structuredContent as Record<string, unknown>;
+  return { ...result, structuredContent: search, content: [{ type: 'text' as const, text: JSON.stringify(search) }] };
 }
 
 export async function closeContext() {

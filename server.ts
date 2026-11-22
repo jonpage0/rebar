@@ -14,7 +14,7 @@ process.env.PATH = [join(import.meta.dir, 'node_modules/.bin'), process.env.PATH
 const handle = { type: 'string', description: 'Handle returned by open_workspace in this conversation.' };
 const descriptions: Partial<Record<ToolName, string>> = {
   eval: 'Execute one persistent Python or Bun/JS cell. Variables survive calls on this handle. Reset affects only the chosen language. Print results with print or console.log. From either language, await tool.lsp, tool.ast_grep or tool.read with the native tool arguments (no workspace handle inside a cell).',
-  lsp: 'Navigate project language servers: definition, references, hover, symbols, or diagnostics. Use file, 1-based line, and symbol text for position lookups. Language servers must be installed for the project.',
+  lsp: 'Navigate project language servers: definitions, references, hover, symbols, and diagnostics. For action: "symbols", pass file: "<path>" to list file symbols, or file: "*" and a nonempty query to search the workspace. For position lookups use file, 1-based line, and symbol text.',
   read: 'Read a file with OMP snapshot tags for edit. Pass a relative or absolute path; append :START-END for numbered lines. Bare code files may be outlined.',
   ast_grep: 'Search code by syntax, not text. E.g. lang: typescript, pat: console.log($X). Returns matching locations.',
 };
