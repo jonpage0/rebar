@@ -1,0 +1,84 @@
+import { expect, test } from 'bun:test';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
+
+async function withServer(run: (call: ReturnType<typeof caller>, cwd: string) => Promise<void>) {
+  const cwd = await mkdtemp(join(tmpdir(), 'agy-omp-test-'));
+  const client = new Client({ name: 'toolkit-test', version: '1' });
+  try {
+    await client.connect(new StdioClientTransport({
+      command: process.execPath,
+      args: [join(import.meta.dir, 'server.ts')],
+    }));
+    await run(caller(client), cwd);
+  } finally {
+    await client.close();
+    await rm(cwd, { recursive: true, force: true });
+  }
+}
+
+function caller(client: Client) {
+  return async (name: string, args: Record<string, unknown>, fails = false) => {
+    const result = CallToolResultSchema.parse(await client.callTool({ name, arguments: args }));
+    const text = result.content.flatMap(part => part.type === 'text' ? [part.text] : []).join('\n');
+    if (Boolean(result.isError) !== fails) throw new Error(`${name}: ${text}`);
+    return text;
+  };
+}
+
+async function open(call: ReturnType<typeof caller>, path: string): Promise<string> {
+  return JSON.parse(await call('open_workspace', { path })).workspace;
+}
+
+test('Python and JS retain separate state per workspace handle, including across reset', async () => {
+  await withServer(async (call, path) => {
+    const workspace = await open(call, path);
+    const other = await open(call, path);
+    const evalCell = (language: 'py' | 'js', code: string, options = {}) => call('eval', { workspace, language, code, ...options });
+    await evalCell('py', 'probe_py = 831');
+    await evalCell('js', 'let probeJs = { count: 51 };');
+    expect(await evalCell('py', 'print(probe_py + 1)')).toBe('832');
+    expect(await evalCell('js', 'print(++probeJs.count)')).toBe('52');
+    expect(await evalCell('py', `print('probe_py' in globals())`, { workspace: other })).toBe('False');
+    expect(await evalCell('js', 'print(typeof probeJs)', { workspace: other })).toBe('undefined');
+    expect(await evalCell('py', `print('probe_py' in globals())`, { reset: true })).toBe('False');
+    expect(await evalCell('js', 'print(probeJs.count)')).toBe('52');
+    await call('close_workspace', { workspace });
+    expect(await call('eval', { workspace, language: 'js', code: 'print(probeJs)' }, true)).toContain('Unknown workspace handle');
+  });
+}, 30_000);
+
+test('LSP resolves cross-file references, AST distinguishes syntax, and hashline refuses a stale edit', async () => {
+  await withServer(async (call, cwd) => {
+    const source = join(cwd, 'source.ts');
+    await Promise.all([
+      writeFile(join(cwd, 'tsconfig.json'), '{"compilerOptions":{"strict":true}}\n'),
+      writeFile(source, 'export function count(n: number) { return n + 1; }\n'),
+      writeFile(join(cwd, 'usage.ts'), 'import { count } from "./source";\nconst answer: string = count(41);\nconst notACall = "count(123)";\n'),
+    ]);
+    const workspace = await open(call, cwd);
+    const references = { action: 'references', file: 'source.ts', line: 1, symbol: 'count' };
+    const refs = await call('lsp', { workspace, ...references });
+    expect(refs).toContain('usage.ts');
+    expect(await call('lsp', { workspace, action: 'diagnostics', file: 'usage.ts' })).toContain('not assignable');
+    const bridged = await call('eval', { workspace, language: 'js', code: `print((await tool.lsp(${JSON.stringify(references)})).text.includes('usage.ts'))` });
+    expect(bridged).toBe('true');
+    const matches = await call('ast_grep', { workspace, lang: 'typescript', pat: 'count($ARG)', path: 'usage.ts' });
+    expect(matches).toContain('count(41)');
+    expect(matches).not.toContain('count(123)');
+
+    const read = async () => (await call('read', { workspace, path: 'source.ts:1' })).match(/\[source\.ts#[A-F0-9]{4}\]/i)![0];
+    const patch = (tag: string, delta: number) => `${tag}\nPUT 1.=1:\n+export function count(n: number) { return n + ${delta}; }`;
+    await call('edit', { workspace, input: patch(await read(), 2) });
+    expect(await readFile(source, 'utf8')).toContain('return n + 2;');
+    const stale = await read();
+    const external = 'export function count(n: number) { return n + 8; }\n';
+    await writeFile(source, external);
+    expect(await call('edit', { workspace, input: patch(stale, 3) }, true)).toMatch(/changed|stale|re.?read/i);
+    expect(await readFile(source, 'utf8')).toBe(external);
+  });
+}, 45_000);

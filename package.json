@@ -1,0 +1,15 @@
+{
+  "name": "agy-omp-tools",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "bun server.ts",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "@oh-my-pi/pi-coding-agent": "19.1.0",
+    "typescript": "7.0.2"
+  }
+}
