@@ -114,3 +114,16 @@ test('refactor previews do not write; apply respects syntax and symbol identity'
     expect(await readFile(definition, 'utf8')).toContain('function add(');
   });
 }, 45_000);
+
+test('cold read returns a private snapshot usable by edit without a setup call', async () => {
+  await withServer(async (call, root) => {
+    const file = join(root, 'lines.txt');
+    await writeFile(file, 'alpha\nbeta\ngamma\n');
+    const first = await call('read', { root, path: 'lines.txt:1-3' });
+    const { workspace } = JSON.parse(first.slice(0, first.indexOf('\n')));
+    const tag = first.match(/\[lines\.txt#[A-F0-9]{4}\]/i)![0];
+    await call('edit', { workspace, input: `${tag}\nPUT 2.=2:\n+bravo` });
+    expect(await readFile(file, 'utf8')).toBe('alpha\nbravo\ngamma\n');
+    expect(await call('read', { root, workspace, path: 'lines.txt' }, true)).toContain('instead of workspace');
+  });
+});
