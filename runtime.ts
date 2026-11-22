@@ -6,8 +6,10 @@ import { BUILTIN_TOOLS, type ToolSession, type Tool } from '@oh-my-pi/pi-coding-
 import { disposeVmContextsByOwner } from '@oh-my-pi/pi-coding-agent/eval/js/context-manager';
 import { disposeKernelSessionsByOwner } from '@oh-my-pi/pi-coding-agent/eval/py/executor';
 import { wrapToolWithMetaNotice } from '@oh-my-pi/pi-coding-agent/tools/output-meta';
+import { refactorTools } from './refactor';
 
-export const toolNames = ['eval', 'lsp', 'ast_grep', 'read', 'edit'] as const;
+const builtinNames = ['eval', 'lsp', 'ast_grep', 'read', 'edit'] as const;
+export const toolNames = [...builtinNames, 'ast_edit', 'lsp_rename'] as const;
 export type ToolName = typeof toolNames[number];
 const fromCell = ['read', 'ast_grep', 'lsp'];
 const settings = Settings.isolated({ 'edit.mode': 'hashline', 'eval.autoBackground.enabled': false });
@@ -38,11 +40,12 @@ export async function openScope(path: string) {
     isToolActive: name => tools.has(name),
   };
   try {
-    for (const name of toolNames) {
+    for (const name of builtinNames) {
       const tool = await BUILTIN_TOOLS[name](session);
       if (!tool) throw new Error(`OMP did not construct ${name}`);
       tools.set(name, wrapToolWithMetaNotice(tool));
     }
+    for (const tool of refactorTools(session)) tools.set(tool.name, tool);
   } catch (error) {
     await rm(artifacts, { recursive: true, force: true });
     throw error;

@@ -6,6 +6,7 @@ import { shutdownAll as shutdownLsp } from '@oh-my-pi/pi-coding-agent/lsp/client
 import { LSP_READONLY_ACTIONS } from '@oh-my-pi/pi-coding-agent/lsp/servers';
 import { renderError } from '@oh-my-pi/pi-coding-agent/tools/tool-errors';
 import { openScope, toolNames, type ToolName, type Scope } from './runtime';
+import { callContext, closeContext, contextCatalog, contextNames } from './context';
 
 // OMP still checks project-local binaries first. Prefer the bundled LSP-capable tsc to older PATH-only tsc.
 process.env.PATH = [join(import.meta.dir, 'node_modules/.bin'), process.env.PATH].filter(Boolean).join(delimiter);
@@ -34,13 +35,14 @@ const catalog: Tool[] = [
   { name: 'close_workspace', description: 'Release this handle, its kernels, snapshots, and temporary output. Only call when finished with them.', inputSchema: { type: 'object', properties: { workspace: handle }, required: ['workspace'], additionalProperties: false } },
 ];
 await schemaScope.close();
-const server = new Server({ name: 'agy-devkit', version: '0.1.0' }, { capabilities: { tools: {} }, instructions: 'Start with open_workspace. Each handle owns its Python and JavaScript state; never borrow a handle from another thread. If the server restarts, open a new workspace and rerun setup.' });
+const server = new Server({ name: 'agy-devkit', version: '0.1.0' }, { capabilities: { tools: {} }, instructions: 'Context search and history query the shared local index without a workspace handle. For live code tools, start with open_workspace. Each handle owns its Python and JavaScript state; never borrow a handle from another thread. If the server restarts, open a new workspace and rerun setup.' });
 const scopes = new Map<string, Scope>();
 let stopping = false;
 const text = (value: string) => ({ content: [{ type: 'text' as const, text: value }] });
-server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: catalog }));
+server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [...catalog, ...await contextCatalog()] }));
 server.setRequestHandler(CallToolRequestSchema, async ({ params }, { signal }) => {
   try {
+    if (contextNames.has(params.name)) return await callContext(params.name, params.arguments ?? {}, signal);
     const { workspace, ...args } = params.arguments ?? {};
     if (params.name === 'open_workspace') {
       if (typeof args.path !== 'string') throw new Error('Missing workspace path.');
@@ -67,7 +69,7 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }, { signal }) =
 async function stop() {
   if (stopping) return;
   stopping = true;
-  await Promise.allSettled([...scopes.values()].map(s => s.close()));
+  await Promise.allSettled([closeContext(), ...[...scopes.values()].map(s => s.close())]);
   await shutdownLsp();
   process.exit(0);
 }

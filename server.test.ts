@@ -82,3 +82,32 @@ test('LSP resolves cross-file references, AST distinguishes syntax, and hashline
     expect(await readFile(source, 'utf8')).toBe(external);
   });
 }, 45_000);
+
+test('refactor previews do not write; apply respects syntax and symbol identity', async () => {
+  await withServer(async (call, cwd) => {
+    const definition = join(cwd, 'math.ts');
+    const consumer = join(cwd, 'main.ts');
+    const original = 'import { sum } from "./math";\nconst value = sum(1, 2);\nfunction shadow(sum: number) { return sum; }\nconst example = "sum(1, 2)";\n';
+    await Promise.all([
+      writeFile(join(cwd, 'tsconfig.json'), '{}'),
+      writeFile(definition, 'export function sum(a: number, b: number) { return a + b; }\n'),
+      writeFile(consumer, original),
+    ]);
+    const workspace = await open(call, cwd);
+    const pattern = { workspace, path: '.', glob: 'main.ts', pat: 'sum($A, $B)', out: 'sum($B, $A)' };
+    expect(await call('ast_edit', pattern)).toContain('sum(2, 1)');
+    expect(await readFile(consumer, 'utf8')).toBe(original);
+    await call('ast_edit', { ...pattern, apply: true });
+    const swapped = original.replace('value = sum(1, 2)', 'value = sum(2, 1)');
+    expect(await readFile(consumer, 'utf8')).toBe(swapped);
+
+    const target = { workspace, file: 'math.ts', line: 1, symbol: 'sum', new_name: 'add' };
+    expect(await call('lsp_rename', target)).toContain('main.ts');
+    expect(await readFile(consumer, 'utf8')).toBe(swapped);
+    expect(await readFile(definition, 'utf8')).toContain('function sum(');
+    expect(await call('lsp', { ...target, action: 'rename', apply: true }, true)).toMatch(/read-only/);
+    await call('lsp_rename', { ...target, apply: true });
+    expect(await readFile(consumer, 'utf8')).toBe(swapped.replace('{ sum }', '{ add }').replace('value = sum', 'value = add'));
+    expect(await readFile(definition, 'utf8')).toContain('function add(');
+  });
+}, 45_000);
