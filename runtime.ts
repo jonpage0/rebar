@@ -18,7 +18,7 @@ export async function openScope(path: string) {
   const cwd = await realpath(path);
   if (!(await stat(cwd)).isDirectory()) throw new Error('Workspace is not a directory.');
   const id = crypto.randomUUID();
-  const artifacts = await mkdtemp(join(tmpdir(), 'agy-omp-'));
+  const artifacts = await mkdtemp(join(tmpdir(), 'agy-devkit-'));
   let nextArtifact = 0;
   const tools = new Map<string, Tool>();
   const session: ToolSession = {

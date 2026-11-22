@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "agy-omp-tools",
+      "name": "agy-devkit",
       "dependencies": {
         "@modelcontextprotocol/sdk": "1.32.2",
         "@oh-my-pi/pi-coding-agent": "19.1.0",

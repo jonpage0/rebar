@@ -34,7 +34,7 @@ const catalog: Tool[] = [
   { name: 'close_workspace', description: 'Release this handle, its kernels, snapshots, and temporary output. Only call when finished with them.', inputSchema: { type: 'object', properties: { workspace: handle }, required: ['workspace'], additionalProperties: false } },
 ];
 await schemaScope.close();
-const server = new Server({ name: 'agy-omp-tools', version: '0.1.0' }, { capabilities: { tools: {} }, instructions: 'Start with open_workspace. Each handle owns its Python and JavaScript state; never borrow a handle from another thread. If the server restarts, open a new workspace and rerun setup.' });
+const server = new Server({ name: 'agy-devkit', version: '0.1.0' }, { capabilities: { tools: {} }, instructions: 'Start with open_workspace. Each handle owns its Python and JavaScript state; never borrow a handle from another thread. If the server restarts, open a new workspace and rerun setup.' });
 const scopes = new Map<string, Scope>();
 let stopping = false;
 const text = (value: string) => ({ content: [{ type: 'text' as const, text: value }] });

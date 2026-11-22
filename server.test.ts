@@ -7,7 +7,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
 
 async function withServer(run: (call: ReturnType<typeof caller>, cwd: string) => Promise<void>) {
-  const cwd = await mkdtemp(join(tmpdir(), 'agy-omp-test-'));
+  const cwd = await mkdtemp(join(tmpdir(), 'agy-devkit-test-'));
   const client = new Client({ name: 'toolkit-test', version: '1' });
   try {
     await client.connect(new StdioClientTransport({
