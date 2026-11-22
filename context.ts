@@ -6,12 +6,16 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 // This is a query client to the operator's index, not an indexer. Import the live
 // argument schemas and opaque references instead of maintaining our own copies.
 export const contextNames = new Set(['search_code', 'search_history', 'browse_history', 'read_history', 'list_sources', 'context_status']);
+// Direct installs keep their existing local launcher. The packaged plugin sets
+// this to empty unless its recipient explicitly chooses a context service.
+const contextCommand = process.env.AGY_DEVKIT_CONTEXT_COMMAND ?? join(homedir(), '.local/bin/agent-context');
 let current: Promise<Client> | undefined;
 function upstream(): Promise<Client> {
+  if (!contextCommand) return Promise.reject(new Error('Optional agent-context connector is not configured.'));
   if (current) return current;
   const client = new Client({ name: 'agy-devkit', version: '0.1.0' });
   const transport = new StdioClientTransport({
-    command: join(homedir(), '.local/bin/agent-context'), args: ['mcp'], cwd: homedir(),
+    command: contextCommand, args: ['mcp'], cwd: homedir(),
   });
   const connected = client.connect(transport, { timeout: 5_000 }).then(() => client);
   current = connected;
@@ -22,6 +26,7 @@ function upstream(): Promise<Client> {
 }
 
 export async function contextCatalog() {
+  if (!contextCommand) return [];
   try {
     const { tools } = await (await upstream()).listTools(undefined, { timeout: 5_000 });
     return tools.filter(t => contextNames.has(t.name));

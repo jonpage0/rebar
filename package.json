@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "start": "bun server.ts",
-    "test": "bun test"
+    "test": "bun test",
+    "pack:plugin": "bun scripts/pack-plugin.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
