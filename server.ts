@@ -15,7 +15,7 @@ const handle = { type: 'string', description: 'Handle returned by the first read
 const descriptions: Partial<Record<ToolName, string>> = {
   eval: 'Execute one persistent Python or Bun/JS cell. Variables survive calls on this handle. Reset affects only the chosen language. Print results with print or console.log. From either language, await tool.lsp, tool.ast_grep or tool.read with the native tool arguments (no workspace handle inside a cell).',
   lsp: 'Navigate project language servers: definitions, references, hover, symbols, and diagnostics. For action: "symbols", pass file: "<path>" to list file symbols, or file: "*" and a nonempty query to search the workspace. For position lookups use file, 1-based line, and symbol text.',
-  read: 'Read a file with snapshot tags for edit. On the first read, pass root (absolute project directory) and path; this returns the workspace handle and file contents together. After that pass workspace and path, not root. Append :START-END for numbered lines.',
+  read: 'Read a file by path. On the first read, pass root (absolute project directory) and path; this returns the workspace handle and file contents together. After that pass workspace and path, not root. Use `path:START-END:raw` for verbatim inspection, or `path:START-END` for numbered lines and the snapshot tag needed by `edit`.',
   ast_grep: 'Search code by syntax, not text. E.g. lang: typescript, pat: console.log($X). Returns matching locations.',
 };
 // Derive schemas from the exact tool factories, independently of any client workspace.
