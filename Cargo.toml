@@ -1,6 +1,6 @@
 [package]
 name = "agy-devkit"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Standalone MCP server for coding tools: persistent eval, LSP navigation/rename, AST search/rewrite, and snapshot-verified read/edit."
 

@@ -18,6 +18,7 @@ const EMBEDDED_MCP_CONFIG_JSON: &str = include_str!("../packaging/mcp_config.jso
 const EMBEDDED_LAUNCH_SH: &str = include_str!("../packaging/bin/launch.sh");
 const EMBEDDED_RULES_AGENTS_MD: &str = include_str!("../packaging/rules/AGENTS.md");
 const EMBEDDED_README_MD: &str = include_str!("../packaging/README.md");
+const EMBEDDED_LOGO_SVG: &str = include_str!("../packaging/assets/logo.svg");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -509,11 +510,13 @@ fn install_single_target(
     let stage_res = (|| -> DevkitResult<()> {
         fs::create_dir_all(stage_dir.join("bin"))?;
         fs::create_dir_all(stage_dir.join("rules"))?;
+        fs::create_dir_all(stage_dir.join("assets"))?;
 
         fs::write(stage_dir.join("plugin.json"), EMBEDDED_PLUGIN_JSON)?;
         fs::write(stage_dir.join("mcp_config.json"), EMBEDDED_MCP_CONFIG_JSON)?;
         fs::write(stage_dir.join("rules/AGENTS.md"), EMBEDDED_RULES_AGENTS_MD)?;
         fs::write(stage_dir.join("README.md"), EMBEDDED_README_MD)?;
+        fs::write(stage_dir.join("assets/logo.svg"), EMBEDDED_LOGO_SVG)?;
 
         let launch_path = stage_dir.join("bin/launch.sh");
         fs::write(&launch_path, EMBEDDED_LAUNCH_SH)?;
@@ -909,6 +912,7 @@ mod tests {
             assert!(plugin_dir.join("mcp_config.json").is_file());
             assert!(plugin_dir.join("rules/AGENTS.md").is_file());
             assert!(plugin_dir.join("README.md").is_file());
+            assert!(plugin_dir.join("assets/logo.svg").is_file());
             assert!(plugin_dir.join("bin/launch.sh").is_file());
             assert!(plugin_dir.join("bin/agy-devkit").is_file());
         }

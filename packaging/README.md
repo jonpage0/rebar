@@ -13,6 +13,7 @@ Standalone Antigravity plugin complementing native `read_file`, `edit_file`, and
 - **Offline platform ZIPs** bundle `bin/agy-devkit` alongside `bin/launch.sh`, which immediately executes the bundled binary with zero network access on first launch.
 - **Universal packages** run `bin/launch.sh`, which checks for a bundled binary first, reuses `${PLUGIN_DATA}/bin/agy-devkit-<version>` when cached, or downloads the platform release binary verified against `checksums.sha256`.
 - Local `python3` (3.9+) and `bun` or `node` are only required if you use the `eval` tool. Run `agy-devkit doctor` to check available language servers and eval runtimes.
+- Run `agy-devkit stats` (`--since 7d`, `--by-client`, `--json`, `--reset`) to inspect local tool usage, latencies, error rates, and unused tools. Set `AGY_DEVKIT_STATS=0` to disable local logging, or set `OTEL_EXPORTER_OTLP_ENDPOINT` to optionally emit OTLP/HTTP JSON trace spans to a collector.
 
 ## Security
 

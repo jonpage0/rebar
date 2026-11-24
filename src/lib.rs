@@ -7,5 +7,6 @@ pub mod journal;
 pub mod lsp;
 pub mod mcp;
 pub mod results;
+pub mod stats;
 pub mod types;
 pub mod workspace;

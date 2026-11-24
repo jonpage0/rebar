@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -25,7 +25,24 @@ function extractText(result: CallToolResult): string {
   return result.content.flatMap(part => (part.type === 'text' ? [part.text] : [])).join('\n');
 }
 
-async function withServer(run: (ctx: Harness) => Promise<void>) {
+function buildServerEnv(overrides?: Record<string, string>): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (typeof value === 'string') {
+      env[key] = value;
+    }
+  }
+  env.AGY_DEVKIT_STATS = '0';
+  if (overrides) {
+    Object.assign(env, overrides);
+  }
+  return env;
+}
+
+async function withServer(
+  run: (ctx: Harness) => Promise<void>,
+  options?: { env?: Record<string, string> },
+) {
   const cwd = await mkdtemp(join(tmpdir(), 'agy-devkit-e2e-'));
   const client = new Client({ name: 'agy-devkit-e2e', version: '1' });
   try {
@@ -36,6 +53,7 @@ async function withServer(run: (ctx: Harness) => Promise<void>) {
         command: BIN,
         args: [],
         cwd: REPO_ROOT,
+        env: buildServerEnv(options?.env),
       }),
     );
     const callRaw: RawCaller = async (name, args) =>
@@ -65,7 +83,7 @@ async function openWorkspace(callRaw: RawCaller, path: string): Promise<string> 
   return textPayload.workspace;
 }
 
-test('listTools exposes exactly the 9 complementary tools with no legacy or context tools', async () => {
+test('listTools exposes exactly the 10 complementary tools with no legacy or context tools', async () => {
   await withServer(async ({ client, callRaw, call, cwd }) => {
     const { tools } = await client.listTools();
     const names = tools.map(t => t.name).sort();
@@ -79,11 +97,14 @@ test('listTools exposes exactly the 9 complementary tools with no legacy or cont
       'lsp_rename',
       'open_workspace',
       'snapshot_read',
+      'undo',
     ]);
 
     for (const forbidden of [
       'read',
       'edit',
+      'result',
+      'results',
       'search_code',
       'search_history',
       'browse_history',
@@ -95,13 +116,34 @@ test('listTools exposes exactly the 9 complementary tools with no legacy or cont
     }
 
     const lspTool = tools.find(t => t.name === 'lsp')!;
-    const lspProps = lspTool.inputSchema.properties as Record<string, { enum?: string[] }>;
+    const lspProps = lspTool.inputSchema.properties as Record<
+      string,
+      { enum?: string[]; type?: string; minimum?: number; maximum?: number }
+    >;
     expect(lspProps.action?.enum).toContain('references');
     expect(lspProps.action?.enum).toContain('diagnostics');
     expect(lspProps.action?.enum).toContain('hover');
     expect(lspProps.action?.enum).toContain('symbols');
+    expect(lspProps.action?.enum).toContain('impact');
     expect(lspProps.action?.enum).not.toContain('rename');
     expect(lspProps.new_name).toBeUndefined();
+    expect(lspProps.depth?.type).toBe('integer');
+    expect(lspProps.depth?.minimum).toBe(1);
+    expect(lspProps.depth?.maximum).toBe(4);
+
+    for (const editToolName of ['block_edit', 'ast_edit', 'lsp_rename']) {
+      const editTool = tools.find(t => t.name === editToolName)!;
+      const editProps = editTool.inputSchema.properties as Record<string, { type?: string }>;
+      expect(editProps.diagnostics?.type).toBe('boolean');
+    }
+
+    const undoTool = tools.find(t => t.name === 'undo')!;
+    const undoProps = undoTool.inputSchema.properties as Record<string, { type?: string }>;
+    expect(undoTool.inputSchema.required).toEqual(['workspace']);
+    expect(undoProps.tx_id?.type).toBe('string');
+    expect(undoProps.list?.type).toBe('boolean');
+    expect(undoProps.dry_run?.type).toBe('boolean');
+    expect(undoProps.force?.type).toBe('boolean');
 
     const snapshotReadTool = tools.find(t => t.name === 'snapshot_read')!;
     const readProps = snapshotReadTool.inputSchema.properties as Record<string, unknown>;
@@ -382,3 +424,449 @@ test('cold snapshot_read + block_edit (line edit, stale refusal, PUT N*:, cross-
     );
   });
 }, 30_000);
+
+test('searchable result store (res_N) truncates large ast_grep preview and hydrates in Python & JS eval', async () => {
+  await withServer(async ({ call, callRaw, cwd }) => {
+    const packages: Array<[string, string, number]> = [
+      ['pkg-a', 'a', 30],
+      ['pkg-b', 'b', 40],
+      ['pkg-c', 'c', 50],
+    ];
+    await Promise.all(
+      packages.map(async ([dir, prefix, count]) => {
+        const dirPath = join(cwd, dir);
+        await mkdir(dirPath, { recursive: true });
+        const lines = Array.from({ length: count }, (_, i) => `trackEvent("${prefix}_${i}");`);
+        await writeFile(join(dirPath, 'calls.ts'), `${lines.join('\n')}\n`);
+      }),
+    );
+
+    const workspace = await openWorkspace(callRaw, cwd);
+
+    // 120 total matches should return a truncated top-50 preview + res_1 handle footer.
+    const preview = await call('ast_grep', {
+      workspace,
+      lang: 'typescript',
+      pat: 'trackEvent($ARG)',
+    });
+    const previewMatches = preview.match(/trackEvent\("[abc]_\d+"\)/g) ?? [];
+    expect(previewMatches.length).toBe(50);
+    expect(preview).toContain('[Full result saved as res_1 (120 total, showing 50).');
+    expect(preview).toContain('await tool.result("res_1")');
+
+    // Python eval cell groups all 120 matches by package via tool.result("res_1") without rerunning ast_grep.
+    const pyOut = await call('eval', {
+      workspace,
+      language: 'py',
+      code: [
+        'import json',
+        'from collections import Counter',
+        'res = await tool.result("res_1")',
+        'counts = Counter(item["path"].split("/")[0] for item in res.items)',
+        'filtered = await tool.result("res_1", query="pkg-b", offset=5, limit=10)',
+        'print(json.dumps({',
+        '    "id": res.id,',
+        '    "tool": res.tool,',
+        '    "total": res.total,',
+        '    "shown": res.shown,',
+        '    "truncated": res.truncated,',
+        '    "len": len(res),',
+        '    "counts": dict(sorted(counts.items())),',
+        '    "has_full_text": \'trackEvent("c_49")\' in res.text,',
+        '    "filtered_matched": filtered["matched"],',
+        '    "filtered_len": len(filtered.items),',
+        '}))',
+      ].join('\n'),
+    });
+    const pyData = JSON.parse(pyOut) as {
+      id: string;
+      tool: string;
+      total: number;
+      shown: number;
+      truncated: boolean;
+      len: number;
+      counts: Record<string, number>;
+      has_full_text: boolean;
+      filtered_matched: number;
+      filtered_len: number;
+    };
+    expect(pyData).toEqual({
+      id: 'res_1',
+      tool: 'ast_grep',
+      total: 120,
+      shown: 50,
+      truncated: true,
+      len: 120,
+      counts: { 'pkg-a': 30, 'pkg-b': 40, 'pkg-c': 50 },
+      has_full_text: true,
+      filtered_matched: 40,
+      filtered_len: 10,
+    });
+
+    // JS eval cell inspects saved handles via tool.results() + tool.last_result().
+    const jsOut = await call('eval', {
+      workspace,
+      language: 'js',
+      code: [
+        'const list = await tool.results();',
+        'const last = await tool.last_result();',
+        'const byPkg = {};',
+        'for (const item of last.items) {',
+        '  const pkg = item.path.split("/")[0];',
+        '  byPkg[pkg] = (byPkg[pkg] || 0) + 1;',
+        '}',
+        'print(JSON.stringify({',
+        '  listLen: list.length,',
+        '  firstId: list[0]?.id,',
+        '  firstTotal: list[0]?.total,',
+        '  lastId: last.id,',
+        '  itemCount: last.items.length,',
+        '  truncated: last.truncated,',
+        '  byPkg,',
+        '  textHasAll: last.text.includes(\'trackEvent("a_0")\') && last.text.includes(\'trackEvent("c_49")\'),',
+        '}));',
+      ].join('\n'),
+    });
+    const jsData = JSON.parse(jsOut) as {
+      listLen: number;
+      firstId: string;
+      firstTotal: number;
+      lastId: string;
+      itemCount: number;
+      truncated: boolean;
+      byPkg: Record<string, number>;
+      textHasAll: boolean;
+    };
+    expect(jsData).toEqual({
+      listLen: 1,
+      firstId: 'res_1',
+      firstTotal: 120,
+      lastId: 'res_1',
+      itemCount: 120,
+      truncated: true,
+      byPkg: { 'pkg-a': 30, 'pkg-b': 40, 'pkg-c': 50 },
+      textHasAll: true,
+    });
+  });
+}, 30_000);
+
+test('unified transactional undo lists, dry-runs, detects external conflicts, and reverts block_edit, ast_edit, and lsp_rename', async () => {
+  await withServer(async ({ call, callRaw, cwd }) => {
+    const notesFile = join(cwd, 'notes.txt');
+    const mathFile = join(cwd, 'math.ts');
+    const appFile = join(cwd, 'app.ts');
+
+    const origNotes = 'line one\nline two\nline three\n';
+    const origMath = 'export function compute(a: number, b: number): number { return a + b; }\n';
+    const origApp = 'import { compute } from "./math";\nexport const result = compute(1, 2);\n';
+
+    await Promise.all([
+      writeFile(join(cwd, 'tsconfig.json'), '{"compilerOptions":{"strict":true}}\n'),
+      writeFile(notesFile, origNotes),
+      writeFile(mathFile, origMath),
+      writeFile(appFile, origApp),
+    ]);
+
+    const workspace = await openWorkspace(callRaw, cwd);
+
+    // tx_1: block_edit on notes.txt
+    const snapNotes = await call('snapshot_read', { workspace, path: 'notes.txt' });
+    const notesTag = snapNotes.match(/\[notes\.txt#[A-F0-9]{4}\]/i)![0];
+    const blockOut = await call('block_edit', {
+      workspace,
+      input: `${notesTag}\nPUT 2.=2:\n+line TWO`,
+    });
+    expect(blockOut).toContain('Transaction: tx_1');
+    expect(await readFile(notesFile, 'utf8')).toBe('line one\nline TWO\nline three\n');
+
+    // tx_2: ast_edit(apply: true) on app.ts
+    const astOut = await call('ast_edit', {
+      workspace,
+      path: 'app.ts',
+      pat: 'compute($A, $B)',
+      out: 'compute($B, $A)',
+      apply: true,
+    });
+    expect(astOut).toContain('Transaction: tx_2');
+    const swappedApp = 'import { compute } from "./math";\nexport const result = compute(2, 1);\n';
+    expect(await readFile(appFile, 'utf8')).toBe(swappedApp);
+
+    // tx_3: lsp_rename(apply: true) renaming compute -> calculate across math.ts and app.ts
+    const renameOut = await call('lsp_rename', {
+      workspace,
+      file: 'math.ts',
+      line: 1,
+      symbol: 'compute',
+      new_name: 'calculate',
+      apply: true,
+    });
+    expect(renameOut).toContain('Transaction: tx_3');
+    const renamedMath = 'export function calculate(a: number, b: number): number { return a + b; }\n';
+    const renamedApp = 'import { calculate } from "./math";\nexport const result = calculate(2, 1);\n';
+    expect(await readFile(mathFile, 'utf8')).toBe(renamedMath);
+    expect(await readFile(appFile, 'utf8')).toBe(renamedApp);
+
+    // undo({ list: true }) reports all 3 transactions.
+    const listed = await call('undo', { workspace, list: true });
+    expect(listed).toContain('tx_1');
+    expect(listed).toContain('block_edit');
+    expect(listed).toContain('tx_2');
+    expect(listed).toContain('ast_edit');
+    expect(listed).toContain('tx_3');
+    expect(listed).toContain('lsp_rename');
+
+    // undo({ dry_run: true }) previews latest tx_3 without touching disk.
+    const dryRun = await call('undo', { workspace, dry_run: true });
+    expect(dryRun).toContain('Dry run');
+    expect(dryRun).toContain('tx_3');
+    expect(await readFile(mathFile, 'utf8')).toBe(renamedMath);
+    expect(await readFile(appFile, 'utf8')).toBe(renamedApp);
+
+    // Clean undo reverts tx_3 (lsp_rename), then tx_2 (ast_edit).
+    const undoTx3 = await call('undo', { workspace });
+    expect(undoTx3).toContain('Undid tx_3');
+    expect(await readFile(mathFile, 'utf8')).toBe(origMath);
+    expect(await readFile(appFile, 'utf8')).toBe(swappedApp);
+
+    const undoTx2 = await call('undo', { workspace });
+    expect(undoTx2).toContain('Undid tx_2');
+    expect(await readFile(appFile, 'utf8')).toBe(origApp);
+
+    // External modification triggers conflict refusal on tx_1 unless force: true is passed.
+    const externalNotes = 'line one\nexternal edit\nline three\n';
+    await writeFile(notesFile, externalNotes);
+
+    const conflictErr = await call('undo', { workspace, tx_id: 'tx_1' }, true);
+    expect(conflictErr).toContain('Cannot undo tx_1');
+    expect(conflictErr).toContain('force: true');
+    expect(await readFile(notesFile, 'utf8')).toBe(externalNotes);
+
+    // force: true overrides external conflict and restores original notes.txt.
+    const forced = await call('undo', { workspace, tx_id: 'tx_1', force: true });
+    expect(forced).toContain('Undid tx_1');
+    expect(forced).toContain('force: true');
+    expect(await readFile(notesFile, 'utf8')).toBe(origNotes);
+
+    const listedAfter = await call('undo', { workspace, list: true });
+    expect(listedAfter).toContain('[reverted]');
+  });
+}, 45_000);
+
+test('block_edit with diagnostics: true reports post-edit TypeScript errors and clean fixes in the same response', async () => {
+  await withServer(async ({ call, callRaw, cwd }) => {
+    const checkFile = join(cwd, 'check.ts');
+    await Promise.all([
+      writeFile(join(cwd, 'tsconfig.json'), '{"compilerOptions":{"strict":true}}\n'),
+      writeFile(checkFile, 'export const value: number = 42;\n'),
+    ]);
+
+    const workspace = await openWorkspace(callRaw, cwd);
+
+    // Introduce a TypeScript type error with diagnostics: true.
+    const read1 = await call('snapshot_read', { workspace, path: 'check.ts' });
+    const tag1 = read1.match(/\[check\.ts#[A-F0-9]{4}\]/i)![0];
+    const brokenOut = await call('block_edit', {
+      workspace,
+      input: `${tag1}\nPUT 1.=1:\n+export const value: number = "broken";`,
+      diagnostics: true,
+    });
+    expect(brokenOut).toContain('Transaction: tx_1');
+    expect(brokenOut).toContain('Diagnostics (post-edit):');
+    expect(brokenOut).toContain('not assignable');
+
+    // Fix the type error with diagnostics: true and verify clean 0 errors in the same response.
+    const read2 = await call('snapshot_read', { workspace, path: 'check.ts' });
+    const tag2 = read2.match(/\[check\.ts#[A-F0-9]{4}\]/i)![0];
+    const fixedOut = await call('block_edit', {
+      workspace,
+      input: `${tag2}\nPUT 1.=1:\n+export const value: number = 99;`,
+      diagnostics: true,
+    });
+    expect(fixedOut).toContain('Transaction: tx_2');
+    expect(fixedOut).toContain('Diagnostics (post-edit):');
+    expect(fixedOut).toContain('0 errors');
+  });
+}, 45_000);
+
+test('lsp action: impact traces callers, highlights affected test files, and saves a queryable res_N handle', async () => {
+  await withServer(async ({ call, callRaw, cwd }) => {
+    await Promise.all([
+      writeFile(join(cwd, 'tsconfig.json'), '{"compilerOptions":{"strict":true}}\n'),
+      writeFile(
+        join(cwd, 'core.ts'),
+        'export function compute(x: number): number {\n  return x * 2;\n}\n',
+      ),
+      writeFile(
+        join(cwd, 'service.ts'),
+        'import { compute } from "./core";\n\nexport function runService(n: number): number {\n  return compute(n) + 1;\n}\n',
+      ),
+      writeFile(
+        join(cwd, 'handler.ts'),
+        'import { runService } from "./service";\n\nexport function handleRequest(input: number): number {\n  return runService(input);\n}\n',
+      ),
+      writeFile(
+        join(cwd, 'service.test.ts'),
+        [
+          'import { compute } from "./core";',
+          'import { runService } from "./service";',
+          '',
+          'export function testService(): number {',
+          '  return runService(21);',
+          '}',
+          '',
+          'export function testCompute(): number {',
+          '  return compute(10);',
+          '}',
+          '',
+        ].join('\n'),
+      ),
+    ]);
+
+    const workspace = await openWorkspace(callRaw, cwd);
+
+    const impact = await call('lsp', {
+      workspace,
+      action: 'impact',
+      file: 'core.ts',
+      line: 1,
+      symbol: 'compute',
+      depth: 2,
+    });
+    expect(impact).toContain('Impact analysis for `compute`');
+    expect(impact).toContain('service.ts');
+    expect(impact).toContain('Affected test files:');
+    const affectedTests = impact.slice(impact.indexOf('Affected test files:'));
+    expect(affectedTests).toContain('service.test.ts');
+    expect(impact).toContain('[Result handle: res_1');
+
+    // Verify the saved res_1 handle is queryable in eval via await tool.last_result().
+    const evalOut = await call('eval', {
+      workspace,
+      language: 'js',
+      code: [
+        'const last = await tool.last_result();',
+        'const paths = last.items.map(item => item.path);',
+        'const hasCallHierarchy = last.items.some(item => item.via === "call_hierarchy");',
+        'const hasHandlerD2 = last.items.some(item => item.path === "handler.ts" && item.depth === 2);',
+        'const hasTestFlag = last.items.some(item => item.path === "service.test.ts" && item.is_test === true);',
+        'print(JSON.stringify({',
+        '  id: last.id,',
+        '  tool: last.tool,',
+        '  total: last.total,',
+        '  count: last.items.length,',
+        '  hasService: paths.includes("service.ts"),',
+        '  hasTestFlag,',
+        '  hasCallHierarchy,',
+        '  hasHandlerD2,',
+        '  textHasTestsSection: last.text.includes("Affected test files:"),',
+        '}));',
+      ].join('\n'),
+    });
+    const data = JSON.parse(evalOut) as {
+      id: string;
+      tool: string;
+      total: number;
+      count: number;
+      hasService: boolean;
+      hasTestFlag: boolean;
+      hasCallHierarchy: boolean;
+      hasHandlerD2: boolean;
+      textHasTestsSection: boolean;
+    };
+    expect(data.id).toBe('res_1');
+    expect(data.tool).toBe('lsp');
+    expect(data.total).toBeGreaterThanOrEqual(2);
+    expect(data.count).toBe(data.total);
+    expect(data.hasService).toBe(true);
+    expect(data.hasTestFlag).toBe(true);
+    expect(data.textHasTestsSection).toBe(true);
+    if (data.hasCallHierarchy) {
+      expect(data.hasHandlerD2).toBe(true);
+      expect(impact).toContain('handler.ts');
+    }
+  });
+}, 45_000);
+
+test('records local usage.jsonl telemetry and reports unused tools via agy-devkit stats', async () => {
+  const statsDir = await mkdtemp(join(tmpdir(), 'agy-devkit-stats-e2e-'));
+  const statsFile = join(statsDir, 'usage.jsonl');
+  try {
+    await withServer(
+      async ({ call, callRaw, cwd }) => {
+        await writeFile(join(cwd, 'sample.ts'), 'const x = count(1);\n');
+        const workspace = await openWorkspace(callRaw, cwd);
+        await call('ast_grep', { workspace, lang: 'typescript', pat: 'count($A)', path: 'sample.ts' });
+        // Trigger one intentional error to verify error_calls + error_kind tracking.
+        await call('lsp', { workspace, action: 'rename', file: 'sample.ts', line: 1, symbol: 'count' }, true);
+        expect(await call('close_workspace', { workspace })).toBe('Closed.');
+      },
+      {
+        env: {
+          AGY_DEVKIT_STATS: '1',
+          AGY_DEVKIT_STATS_FILE: statsFile,
+        },
+      },
+    );
+
+    const jsonProc = Bun.spawnSync([BIN, 'stats', '--file', statsFile, '--since', '7d', '--json'], {
+      cwd: REPO_ROOT,
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    expect(jsonProc.exitCode).toBe(0);
+    const report = JSON.parse(jsonProc.stdout.toString()) as {
+      total_calls: number;
+      sessions: number;
+      ok_calls: number;
+      error_calls: number;
+      tools: Array<{ tool: string; calls: number; errors: number }>;
+      unused_tools: string[];
+      clients: Array<{ client: string; calls: number; sessions: number }>;
+      workspaces: Array<{ workspace: string; calls: number }>;
+    };
+
+    expect(report.total_calls).toBe(4);
+    expect(report.sessions).toBe(1);
+    expect(report.ok_calls).toBe(3);
+    expect(report.error_calls).toBe(1);
+    expect(report.clients).toHaveLength(1);
+    expect(report.clients[0]?.client).toBe('agy-devkit-e2e 1');
+    expect(report.clients[0]?.calls).toBe(4);
+    expect(report.workspaces).toHaveLength(1);
+    expect(report.workspaces[0]?.calls).toBe(4);
+
+    const lspStats = report.tools.find(t => t.tool === 'lsp');
+    expect(lspStats?.calls).toBe(1);
+    expect(lspStats?.errors).toBe(1);
+
+    for (const used of ['open_workspace', 'ast_grep', 'lsp', 'close_workspace']) {
+      expect(report.unused_tools).not.toContain(used);
+    }
+    for (const unused of ['eval', 'snapshot_read', 'block_edit', 'ast_edit', 'lsp_rename', 'undo']) {
+      expect(report.unused_tools).toContain(unused);
+    }
+
+    const textProc = Bun.spawnSync([BIN, 'stats', '--file', statsFile, '--by-client'], {
+      cwd: REPO_ROOT,
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    expect(textProc.exitCode).toBe(0);
+    const rendered = textProc.stdout.toString();
+    expect(rendered).toContain('Unused tools (0 calls):');
+    expect(rendered).toContain('undo');
+    expect(rendered).toContain('Clients:');
+    expect(rendered).toContain('agy-devkit-e2e 1');
+
+    const resetProc = Bun.spawnSync([BIN, 'stats', '--file', statsFile, '--reset', '--json'], {
+      cwd: REPO_ROOT,
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    expect(resetProc.exitCode).toBe(0);
+    const resetPayload = JSON.parse(resetProc.stdout.toString()) as { removed: boolean };
+    expect(resetPayload.removed).toBe(true);
+  } finally {
+    await rm(statsDir, { recursive: true, force: true });
+  }
+}, 20_000);

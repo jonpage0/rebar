@@ -6,6 +6,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
@@ -14,15 +15,28 @@ use ast_grep_core::{Language, Pattern};
 use ast_grep_language::{LanguageExt, SupportLang};
 use globset::{GlobBuilder, GlobMatcher};
 use ignore::WalkBuilder;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tokio_util::sync::CancellationToken;
 
+use crate::journal::{sha256_hex, FileMutation};
+use crate::results::DEFAULT_PREVIEW_ITEMS;
 use crate::types::{DevkitError, DevkitResult, ToolResult};
 
 /// Maximum number of candidate files scanned in a single `ast_edit` pass.
 const MAX_FILES: usize = 1000;
 /// Maximum number of replacements allowed in a single `ast_edit` pass.
 const MAX_REPLACEMENTS: usize = 1000;
+/// High internal safety cap on collected `ast_grep` matches to avoid OOM on huge repos.
+const MAX_GREP_COLLECT: usize = 50_000;
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
 
 /// Arguments for the `ast_grep` tool (excluding `workspace`).
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -65,16 +79,43 @@ pub struct AstEditArgs {
     /// Replacement template (may be empty string to delete matched nodes).
     pub out: String,
     /// Omit or pass `false` to preview without writing; pass `true` to apply writes.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub apply: bool,
+    /// When `true` alongside `apply: true`, run post-edit LSP diagnostics on touched files.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub diagnostics: bool,
 }
 
-/// Search files under `cwd` by AST syntax pattern.
-pub async fn run_ast_grep(
+/// Detailed outcome returned by [`run_ast_grep_detailed`], carrying both the inline
+/// preview [`ToolResult`] and the full structured match dataset for the result store.
+#[derive(Debug, Clone)]
+pub struct AstGrepOutcome {
+    pub tool_result: ToolResult,
+    pub summary: String,
+    pub total: usize,
+    pub shown: usize,
+    pub truncated: bool,
+    pub full_text: String,
+    pub items: serde_json::Value,
+}
+
+/// Detailed outcome returned by [`run_ast_edit_detailed`], carrying committed file
+/// mutations for the undo journal, touched file paths, and optional preview payload.
+#[derive(Debug, Clone)]
+pub struct AstEditOutcome {
+    pub tool_result: ToolResult,
+    pub mutations: Vec<FileMutation>,
+    pub touched_files: Vec<PathBuf>,
+    pub stored: Option<(String, usize, usize, bool, String, serde_json::Value)>,
+}
+
+/// Search files under `cwd` by AST syntax pattern, returning both the inline preview
+/// and full structured match metadata for workspace result storage.
+pub async fn run_ast_grep_detailed(
     cwd: &Path,
     args: AstGrepArgs,
     cancel: CancellationToken,
-) -> DevkitResult<ToolResult> {
+) -> DevkitResult<AstGrepOutcome> {
     if cancel.is_cancelled() {
         return Err(DevkitError::Cancelled("ast_grep cancelled.".to_string()));
     }
@@ -106,20 +147,24 @@ pub async fn run_ast_grep(
     .map_err(|err| DevkitError::Internal(format!("ast_grep worker failed: {err}")))?
 }
 
-/// Rewrite syntax matches under `cwd` (preview by default; writes only when `args.apply` is true).
-///
-/// Output conventions (matching `refactor.ts` and `server.test.ts`):
-/// - Preview header: `Preview (no writes): <N> replacements in <M> files.`
-///   followed by `<path>:<startLine>:<startColumn>  "<before>" → "<after>"` lines.
-/// - Apply header: `Applied: <N> replacements in <M> files.`
-///   followed by `<path>: <count>` lines.
-/// - Enforces safety bounds (`MAX_FILES = 1000`, `MAX_REPLACEMENTS = 1000`) and fails on
-///   parse errors before writing anything.
-pub async fn run_ast_edit(
+/// Search files under `cwd` by AST syntax pattern.
+pub async fn run_ast_grep(
+    cwd: &Path,
+    args: AstGrepArgs,
+    cancel: CancellationToken,
+) -> DevkitResult<ToolResult> {
+    run_ast_grep_detailed(cwd, args, cancel)
+        .await
+        .map(|outcome| outcome.tool_result)
+}
+
+/// Rewrite syntax matches under `cwd` (preview by default; writes only when `args.apply` is true),
+/// returning committed file mutations and touched paths on apply or structured preview data on dry-run.
+pub async fn run_ast_edit_detailed(
     cwd: &Path,
     args: AstEditArgs,
     cancel: CancellationToken,
-) -> DevkitResult<ToolResult> {
+) -> DevkitResult<AstEditOutcome> {
     if cancel.is_cancelled() {
         return Err(DevkitError::Cancelled("ast_edit cancelled.".to_string()));
     }
@@ -149,6 +194,25 @@ pub async fn run_ast_edit(
     })
     .await
     .map_err(|err| DevkitError::Internal(format!("ast_edit worker failed: {err}")))?
+}
+
+/// Rewrite syntax matches under `cwd` (preview by default; writes only when `args.apply` is true).
+///
+/// Output conventions (matching `refactor.ts` and `server.test.ts`):
+/// - Preview header: `Preview (no writes): <N> replacements in <M> files.`
+///   followed by `<path>:<startLine>:<startColumn>  "<before>" → "<after>"` lines.
+/// - Apply header: `Applied: <N> replacements in <M> files.`
+///   followed by `<path>: <count>` lines.
+/// - Enforces safety bounds (`MAX_FILES = 1000`, `MAX_REPLACEMENTS = 1000`) and fails on
+///   parse errors before writing anything.
+pub async fn run_ast_edit(
+    cwd: &Path,
+    args: AstEditArgs,
+    cancel: CancellationToken,
+) -> DevkitResult<ToolResult> {
+    run_ast_edit_detailed(cwd, args, cancel)
+        .await
+        .map(|outcome| outcome.tool_result)
 }
 
 #[derive(Debug, Clone)]
@@ -295,13 +359,43 @@ struct PlannedFileEdit {
     edits: Vec<PlannedEdit>,
 }
 
+fn format_grep_match(m: &GrepMatch, context: usize) -> String {
+    if context > 0 && !m.context_lines.is_empty() {
+        let mut block = if m.text.contains('\n') {
+            format!(
+                "{}:{}:{}-{}:{}:",
+                m.rel_path, m.start_line, m.start_col, m.end_line, m.end_col
+            )
+        } else {
+            format!("{}:{}:{}: {}", m.rel_path, m.start_line, m.start_col, m.text)
+        };
+        for (ln, line_text, is_match_line) in &m.context_lines {
+            let marker = if *is_match_line { '>' } else { ' ' };
+            let _ = write!(block, "\n{marker} {ln}: {line_text}");
+        }
+        block
+    } else if m.text.contains('\n') {
+        let mut block = format!(
+            "{}:{}:{}-{}:{}:",
+            m.rel_path, m.start_line, m.start_col, m.end_line, m.end_col
+        );
+        for line in m.text.lines() {
+            block.push_str("\n  ");
+            block.push_str(line);
+        }
+        block
+    } else {
+        format!("{}:{}:{}: {}", m.rel_path, m.start_line, m.start_col, m.text)
+    }
+}
+
 fn execute_ast_grep(
     cwd: &Path,
     args: &AstGrepArgs,
     explicit_lang: Option<SupportLang>,
     glob_filter: Option<&CompiledGlob>,
     cancel: &CancellationToken,
-) -> DevkitResult<ToolResult> {
+) -> DevkitResult<AstGrepOutcome> {
     check_cancelled(cancel, "ast_grep")?;
 
     let mut pattern_cache: HashMap<SupportLang, Result<Pattern, String>> = HashMap::new();
@@ -323,7 +417,7 @@ fn execute_ast_grep(
 
     let context = args.context.unwrap_or(0);
     let mut matches: Vec<GrepMatch> = Vec::new();
-    let mut truncated = false;
+    let mut hit_collect_cap = false;
     let mut compiled_any_lang = explicit_lang.is_some();
     let mut first_pattern_err: Option<String> = None;
 
@@ -402,16 +496,14 @@ fn execute_ast_grep(
         });
 
         for m in file_matches {
-            if let Some(limit) = args.limit {
-                if matches.len() >= limit {
-                    truncated = true;
-                    break;
-                }
+            if matches.len() >= MAX_GREP_COLLECT {
+                hit_collect_cap = true;
+                break;
             }
             matches.push(m);
         }
 
-        if truncated {
+        if hit_collect_cap {
             break;
         }
     }
@@ -423,7 +515,15 @@ fn execute_ast_grep(
     }
 
     if matches.is_empty() {
-        return Ok(ToolResult::text("No matches found."));
+        return Ok(AstGrepOutcome {
+            tool_result: ToolResult::text("No matches found."),
+            summary: format!("ast_grep `{}` (0 matches across 0 files)", args.pat),
+            total: 0,
+            shown: 0,
+            truncated: false,
+            full_text: "No matches found.".to_string(),
+            items: serde_json::Value::Array(Vec::new()),
+        });
     }
 
     matches.sort_by(|a, b| {
@@ -443,47 +543,81 @@ fn execute_ast_grep(
             ))
     });
 
-    let mut out_lines: Vec<String> = Vec::with_capacity(matches.len());
-    for m in &matches {
-        if context > 0 && !m.context_lines.is_empty() {
-            let mut block = if m.text.contains('\n') {
-                format!(
-                    "{}:{}:{}-{}:{}:",
-                    m.rel_path, m.start_line, m.start_col, m.end_line, m.end_col
-                )
+    let file_count = matches
+        .iter()
+        .map(|m| m.rel_path.as_str())
+        .collect::<HashSet<_>>()
+        .len();
+    let total = matches.len();
+    let preview_cap = args.limit.unwrap_or(DEFAULT_PREVIEW_ITEMS);
+    let shown = total.min(preview_cap);
+    let truncated = total > shown || hit_collect_cap;
+
+    let match_word = if total == 1 { "match" } else { "matches" };
+    let file_word = if file_count == 1 { "file" } else { "files" };
+    let summary = format!(
+        "ast_grep `{}` ({total} {match_word} across {file_count} {file_word})",
+        args.pat
+    );
+
+    let all_formatted: Vec<String> = matches
+        .iter()
+        .map(|m| format_grep_match(m, context))
+        .collect();
+    let items = serde_json::Value::Array(
+        matches
+            .iter()
+            .map(|m| {
+                serde_json::json!({
+                    "path": m.rel_path,
+                    "line": m.start_line,
+                    "column": m.start_col,
+                    "end_line": m.end_line,
+                    "end_column": m.end_col,
+                    "text": m.text,
+                })
+            })
+            .collect(),
+    );
+
+    let full_text = if hit_collect_cap {
+        let mut full_lines = all_formatted.clone();
+        full_lines.push(format!(
+            "... (collection capped at {MAX_GREP_COLLECT} matches)"
+        ));
+        full_lines.join("\n")
+    } else {
+        all_formatted.join("\n")
+    };
+
+    let mut preview_lines: Vec<String> = all_formatted.into_iter().take(shown).collect();
+    if truncated {
+        if total > shown {
+            if let Some(limit) = args.limit {
+                preview_lines.push(format!(
+                    "... (truncated at limit {limit}; showing {shown} of {total} matches)"
+                ));
             } else {
-                format!("{}:{}:{}: {}", m.rel_path, m.start_line, m.start_col, m.text)
-            };
-            for (ln, line_text, is_match_line) in &m.context_lines {
-                let marker = if *is_match_line { '>' } else { ' ' };
-                block.push_str(&format!("\n{marker} {ln}: {line_text}"));
+                preview_lines.push(format!(
+                    "... (showing {shown} of {total} matches; preview capped at {preview_cap})"
+                ));
             }
-            out_lines.push(block);
-        } else if m.text.contains('\n') {
-            let mut block = format!(
-                "{}:{}:{}-{}:{}:",
-                m.rel_path, m.start_line, m.start_col, m.end_line, m.end_col
-            );
-            for line in m.text.lines() {
-                block.push_str("\n  ");
-                block.push_str(line);
-            }
-            out_lines.push(block);
-        } else {
-            out_lines.push(format!(
-                "{}:{}:{}: {}",
-                m.rel_path, m.start_line, m.start_col, m.text
+        } else if hit_collect_cap {
+            preview_lines.push(format!(
+                "... (collection capped at {MAX_GREP_COLLECT} matches)"
             ));
         }
     }
 
-    if truncated {
-        if let Some(limit) = args.limit {
-            out_lines.push(format!("... (truncated at limit {limit})"));
-        }
-    }
-
-    Ok(ToolResult::text(out_lines.join("\n")))
+    Ok(AstGrepOutcome {
+        tool_result: ToolResult::text(preview_lines.join("\n")),
+        summary,
+        total,
+        shown,
+        truncated,
+        full_text,
+        items,
+    })
 }
 
 fn execute_ast_edit(
@@ -492,7 +626,7 @@ fn execute_ast_edit(
     explicit_lang: Option<SupportLang>,
     glob_filter: Option<&CompiledGlob>,
     cancel: &CancellationToken,
-) -> DevkitResult<ToolResult> {
+) -> DevkitResult<AstEditOutcome> {
     check_cancelled(cancel, "ast_edit")?;
 
     let mut pattern_cache: HashMap<SupportLang, Result<Pattern, String>> = HashMap::new();
@@ -631,7 +765,7 @@ fn execute_ast_edit(
     let writing = args.apply && total_replacements > 0;
 
     if writing {
-        commit_planned_edits(&planned_files, cancel)?;
+        let (mutations, touched_files) = commit_planned_edits(&planned_files, cancel)?;
 
         let summary =
             format!("Applied: {total_replacements} replacements in {files_touched} files.");
@@ -640,41 +774,109 @@ fn execute_ast_edit(
         for file in &planned_files {
             lines.push(format!("{}: {}", file.rel_path, file.edits.len()));
         }
-        Ok(ToolResult::text(lines.join("\n")))
+        Ok(AstEditOutcome {
+            tool_result: ToolResult::text(lines.join("\n")),
+            mutations,
+            touched_files,
+            stored: None,
+        })
     } else {
-        let summary = format!(
+        let header = format!(
             "Preview (no writes): {total_replacements} replacements in {files_touched} files."
         );
-        let mut lines = Vec::with_capacity(total_replacements + 1);
-        lines.push(summary);
+        let mut all_rows = Vec::with_capacity(total_replacements);
+        let mut all_items = Vec::with_capacity(total_replacements);
         for file in &planned_files {
             for edit in &file.edits {
                 let before_json = serde_json::to_string(&edit.before)?;
                 let after_json = serde_json::to_string(&edit.after)?;
-                lines.push(format!(
+                all_rows.push(format!(
                     "{}:{}:{}  {before_json} → {after_json}",
                     file.rel_path, edit.start_line, edit.start_col
                 ));
+                all_items.push(serde_json::json!({
+                    "path": file.rel_path,
+                    "line": edit.start_line,
+                    "column": edit.start_col,
+                    "before": edit.before,
+                    "after": edit.after,
+                }));
             }
         }
-        Ok(ToolResult::text(lines.join("\n")))
+
+        let preview_cap = DEFAULT_PREVIEW_ITEMS;
+        let shown = total_replacements.min(preview_cap);
+        let truncated = total_replacements > shown;
+
+        let stored = if !args.apply && total_replacements > 0 {
+            let mut full_lines = Vec::with_capacity(all_rows.len() + 1);
+            full_lines.push(header.clone());
+            full_lines.extend(all_rows.iter().cloned());
+            let full_text = full_lines.join("\n");
+            let store_summary = format!(
+                "ast_edit preview `{}` -> `{}` ({total_replacements} replacements in {files_touched} files)",
+                args.pat, args.out
+            );
+            Some((
+                store_summary,
+                total_replacements,
+                shown,
+                truncated,
+                full_text,
+                serde_json::Value::Array(all_items),
+            ))
+        } else {
+            None
+        };
+
+        let mut preview_lines = Vec::with_capacity(shown + 2);
+        preview_lines.push(header);
+        preview_lines.extend(all_rows.into_iter().take(shown));
+        if truncated {
+            preview_lines.push(format!(
+                "... (showing {shown} of {total_replacements} planned replacements)"
+            ));
+        }
+
+        Ok(AstEditOutcome {
+            tool_result: ToolResult::text(preview_lines.join("\n")),
+            mutations: Vec::new(),
+            touched_files: Vec::new(),
+            stored,
+        })
     }
 }
 
+#[cfg(unix)]
+fn read_unix_mode(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).ok().map(|m| m.permissions().mode())
+}
+
+#[cfg(not(unix))]
+fn read_unix_mode(_path: &Path) -> Option<u32> {
+    None
+}
+
 /// Stage all file rewrites in memory, gate on cancellation once before mutating disk,
-/// and attempt best-effort rollback of earlier files if a mid-batch write fails.
+/// attempt best-effort rollback of earlier files if a mid-batch write fails, and return
+/// journal mutations + touched file paths for committed writes.
 fn commit_planned_edits(
     planned_files: &[PlannedFileEdit],
     cancel: &CancellationToken,
-) -> DevkitResult<()> {
-    let mut staged: Vec<(&PlannedFileEdit, String)> = Vec::with_capacity(planned_files.len());
+) -> DevkitResult<(Vec<FileMutation>, Vec<PathBuf>)> {
+    let mut staged: Vec<(&PlannedFileEdit, String, PathBuf, Option<u32>)> =
+        Vec::with_capacity(planned_files.len());
     for file in planned_files {
         check_cancelled(cancel, "ast_edit")?;
         let mut updated = file.source.clone();
         for edit in file.edits.iter().rev() {
             updated.replace_range(edit.start..edit.end, &edit.after);
         }
-        staged.push((file, updated));
+        let canonical_path =
+            fs::canonicalize(&file.abs_path).unwrap_or_else(|_| file.abs_path.clone());
+        let before_mode = read_unix_mode(&file.abs_path);
+        staged.push((file, updated, canonical_path, before_mode));
     }
 
     // Final cancellation check before mutating disk; once writes start, complete the batch
@@ -682,7 +884,10 @@ fn commit_planned_edits(
     check_cancelled(cancel, "ast_edit")?;
 
     let mut written: Vec<&PlannedFileEdit> = Vec::with_capacity(staged.len());
-    for (file, updated) in staged {
+    let mut mutations: Vec<FileMutation> = Vec::with_capacity(staged.len());
+    let mut touched_files: Vec<PathBuf> = Vec::with_capacity(staged.len());
+
+    for (file, updated, canonical_path, before_mode) in staged {
         if let Err(write_err) = fs::write(&file.abs_path, updated.as_bytes()) {
             let mut rollback_failures: Vec<String> = Vec::new();
             for prev in written.iter().rev() {
@@ -707,9 +912,19 @@ fn commit_planned_edits(
             )));
         }
         written.push(file);
+        let after_hash = Some(sha256_hex(updated.as_bytes()));
+        mutations.push(FileMutation {
+            original_path: canonical_path.clone(),
+            new_path: None,
+            before_bytes: Some(file.source.as_bytes().to_vec()),
+            before_mode,
+            after_hash,
+            deleted: false,
+        });
+        touched_files.push(canonical_path);
     }
 
-    Ok(())
+    Ok((mutations, touched_files))
 }
 
 fn find_first_parse_error<D: ast_grep_core::Doc>(
@@ -1281,6 +1496,7 @@ mod tests {
                 pat: "sum($A, $B)".to_string(),
                 out: "sum($B, $A)".to_string(),
                 apply: false,
+                diagnostics: false,
             },
             CancellationToken::new(),
         )
@@ -1308,6 +1524,7 @@ mod tests {
                 pat: "sum($A, $B)".to_string(),
                 out: "sum($B, $A)".to_string(),
                 apply: true,
+                diagnostics: false,
             },
             CancellationToken::new(),
         )
@@ -1342,6 +1559,7 @@ mod tests {
                 pat: "sum($A, $B)".to_string(),
                 out: "sum($B, $A)".to_string(),
                 apply: true,
+                diagnostics: false,
             },
             CancellationToken::new(),
         )
@@ -1367,6 +1585,7 @@ mod tests {
                 pat: "console.log($$$ARGS);".to_string(),
                 out: String::new(),
                 apply: true,
+                diagnostics: false,
             },
             CancellationToken::new(),
         )
@@ -1401,6 +1620,7 @@ mod tests {
                 pat: "sum($A, $B)".to_string(),
                 out: "sum($B, $A)".to_string(),
                 apply: true,
+                diagnostics: false,
             },
             CancellationToken::new(),
         )
@@ -1436,6 +1656,7 @@ mod tests {
                 pat: "f($X)".to_string(),
                 out: "g($X)".to_string(),
                 apply: true,
+                diagnostics: false,
             },
             CancellationToken::new(),
         )
@@ -1471,6 +1692,7 @@ mod tests {
                 pat: "f($X)".to_string(),
                 out: "g($X)".to_string(),
                 apply: false,
+                diagnostics: false,
             },
             token,
         )
@@ -1550,5 +1772,235 @@ mod tests {
         let err = commit_planned_edits(&planned, &CancellationToken::new()).unwrap_err();
         assert!(err.to_string().contains("rolled back 1 earlier file"), "{err}");
         assert_eq!(fs::read_to_string(&first_path).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn ast_grep_detailed_truncates_preview_above_50_and_keeps_complete_items() {
+        let dir = tempdir().unwrap();
+        for (pkg, file) in [("pkg-a", "a.ts"), ("pkg-b", "b.ts"), ("pkg-c", "c.ts")] {
+            fs::create_dir_all(dir.path().join(pkg)).unwrap();
+            let mut src = String::new();
+            for i in 1..=25 {
+                let _ = writeln!(src, "track({i});");
+            }
+            fs::write(dir.path().join(pkg).join(file), src).unwrap();
+        }
+
+        let outcome = run_ast_grep_detailed(
+            dir.path(),
+            AstGrepArgs {
+                pat: "track($X)".to_string(),
+                lang: Some("ts".to_string()),
+                path: None,
+                glob: None,
+                limit: None,
+                context: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.total, 75);
+        assert_eq!(outcome.shown, DEFAULT_PREVIEW_ITEMS);
+        assert!(outcome.truncated);
+        assert!(outcome.summary.contains("75 matches"), "{}", outcome.summary);
+        assert!(outcome.summary.contains("3 files"), "{}", outcome.summary);
+
+        let items = outcome
+            .items
+            .as_array()
+            .expect("ast_grep items must be a JSON array");
+        assert_eq!(items.len(), 75);
+        assert_eq!(items[0]["path"], "pkg-a/a.ts");
+        assert_eq!(items[0]["line"], 1);
+        assert_eq!(items[0]["column"], 1);
+        assert_eq!(items[0]["end_line"], 1);
+        assert_eq!(items[0]["end_column"], 9);
+        assert_eq!(items[0]["text"], "track(1)");
+
+        let count_for = |rel: &str| {
+            items
+                .iter()
+                .filter(|item| item["path"].as_str() == Some(rel))
+                .count()
+        };
+        assert_eq!(count_for("pkg-a/a.ts"), 25);
+        assert_eq!(count_for("pkg-b/b.ts"), 25);
+        assert_eq!(count_for("pkg-c/c.ts"), 25);
+
+        assert_eq!(outcome.full_text.lines().count(), 75);
+        assert!(outcome.full_text.contains("pkg-c/c.ts:25:1: track(25)"));
+
+        let preview = outcome.tool_result.plain_text();
+        assert_eq!(preview.lines().count(), DEFAULT_PREVIEW_ITEMS + 1);
+        assert!(preview.contains("pkg-a/a.ts:1:1: track(1)"));
+        assert!(preview.contains("pkg-b/b.ts:25:1: track(25)"));
+        assert!(!preview.contains("pkg-c/c.ts:"));
+        assert!(preview.contains("showing 50 of 75 matches"), "{preview}");
+
+        // Zero-match detailed outcome returns empty items array without truncation.
+        let empty = run_ast_grep_detailed(
+            dir.path(),
+            AstGrepArgs {
+                pat: "missingCall($X)".to_string(),
+                lang: Some("ts".to_string()),
+                path: None,
+                glob: None,
+                limit: None,
+                context: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(empty.total, 0);
+        assert_eq!(empty.shown, 0);
+        assert!(!empty.truncated);
+        assert_eq!(empty.items, serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn ast_edit_detailed_captures_mutations_and_preview_stored_payload() {
+        let dir = tempdir().unwrap();
+        let many_path = dir.path().join("many.ts");
+        let other_path = dir.path().join("other.ts");
+
+        let mut many_orig = String::new();
+        for i in 0..60 {
+            let _ = writeln!(many_orig, "oldFn({i});");
+        }
+        let other_orig = "oldFn(100);\n".to_string();
+        fs::write(&many_path, &many_orig).unwrap();
+        fs::write(&other_path, &other_orig).unwrap();
+
+        // 1. Preview populates `stored` with all 61 replacements while truncating inline preview to 50.
+        let preview = run_ast_edit_detailed(
+            dir.path(),
+            AstEditArgs {
+                path: ".".to_string(),
+                glob: Some("*.ts".to_string()),
+                lang: None,
+                pat: "oldFn($X)".to_string(),
+                out: "newFn($X)".to_string(),
+                apply: false,
+                diagnostics: false,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        assert!(preview.mutations.is_empty());
+        assert!(preview.touched_files.is_empty());
+        let (summary, total, shown, truncated, full_text, items) = preview
+            .stored
+            .expect("preview with replacements must populate stored payload");
+        assert!(summary.contains("61 replacements"), "{summary}");
+        assert_eq!(total, 61);
+        assert_eq!(shown, DEFAULT_PREVIEW_ITEMS);
+        assert!(truncated);
+        assert_eq!(full_text.lines().count(), 62);
+
+        let arr = items.as_array().expect("preview items must be JSON array");
+        assert_eq!(arr.len(), 61);
+        assert_eq!(arr[0]["path"], "many.ts");
+        assert_eq!(arr[0]["line"], 1);
+        assert_eq!(arr[0]["column"], 1);
+        assert_eq!(arr[0]["before"], "oldFn(0)");
+        assert_eq!(arr[0]["after"], "newFn(0)");
+        assert_eq!(arr[60]["path"], "other.ts");
+        assert_eq!(arr[60]["before"], "oldFn(100)");
+        assert_eq!(arr[60]["after"], "newFn(100)");
+
+        let preview_text = preview.tool_result.plain_text();
+        assert_eq!(preview_text.lines().count(), DEFAULT_PREVIEW_ITEMS + 2);
+        assert!(
+            preview_text.contains("showing 50 of 61 planned replacements"),
+            "{preview_text}"
+        );
+        assert_eq!(fs::read_to_string(&many_path).unwrap(), many_orig);
+        assert_eq!(fs::read_to_string(&other_path).unwrap(), other_orig);
+
+        // 2. Apply writes files and captures journal mutations (before_bytes + after_hash + touched_files).
+        let applied = run_ast_edit_detailed(
+            dir.path(),
+            AstEditArgs {
+                path: ".".to_string(),
+                glob: Some("*.ts".to_string()),
+                lang: None,
+                pat: "oldFn($X)".to_string(),
+                out: "newFn($X)".to_string(),
+                apply: true,
+                diagnostics: true,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        assert!(applied.stored.is_none());
+        assert_eq!(applied.mutations.len(), 2);
+        assert_eq!(applied.touched_files.len(), 2);
+
+        let canon_many = fs::canonicalize(&many_path).unwrap();
+        let canon_other = fs::canonicalize(&other_path).unwrap();
+        assert_eq!(applied.touched_files, vec![canon_many.clone(), canon_other.clone()]);
+
+        let m_many = &applied.mutations[0];
+        assert_eq!(m_many.original_path, canon_many);
+        assert!(m_many.new_path.is_none());
+        assert!(!m_many.deleted);
+        assert_eq!(m_many.before_bytes.as_deref(), Some(many_orig.as_bytes()));
+        assert_eq!(
+            m_many.after_hash.as_deref(),
+            Some(sha256_hex(&fs::read(&canon_many).unwrap()).as_str())
+        );
+        #[cfg(unix)]
+        assert!(m_many.before_mode.is_some());
+
+        let m_other = &applied.mutations[1];
+        assert_eq!(m_other.original_path, canon_other);
+        assert!(m_other.new_path.is_none());
+        assert!(!m_other.deleted);
+        assert_eq!(m_other.before_bytes.as_deref(), Some(other_orig.as_bytes()));
+        assert_eq!(
+            m_other.after_hash.as_deref(),
+            Some(sha256_hex(&fs::read(&canon_other).unwrap()).as_str())
+        );
+        #[cfg(unix)]
+        assert!(m_other.before_mode.is_some());
+
+        // Verify mutations integrate cleanly with EditJournal undo.
+        let journal = crate::journal::EditJournal::new();
+        let tx_id = journal
+            .record("ast_edit", "rewrite oldFn -> newFn", applied.mutations)
+            .expect("mutations should be recorded");
+        assert_eq!(tx_id, "tx_1");
+        journal
+            .undo(dir.path(), &crate::journal::UndoArgs::default())
+            .unwrap();
+        assert_eq!(fs::read_to_string(&many_path).unwrap(), many_orig);
+        assert_eq!(fs::read_to_string(&other_path).unwrap(), other_orig);
+
+        // 3. AstEditArgs accepts omitted, null, and boolean `diagnostics` / `apply`.
+        let parsed_default: AstEditArgs =
+            serde_json::from_str(r#"{"path":"a.ts","pat":"f($X)","out":"g($X)"}"#).unwrap();
+        assert!(!parsed_default.apply);
+        assert!(!parsed_default.diagnostics);
+
+        let parsed_null: AstEditArgs = serde_json::from_str(
+            r#"{"path":"a.ts","pat":"f($X)","out":"g($X)","apply":null,"diagnostics":null}"#,
+        )
+        .unwrap();
+        assert!(!parsed_null.apply);
+        assert!(!parsed_null.diagnostics);
+
+        let parsed_true: AstEditArgs = serde_json::from_str(
+            r#"{"path":"a.ts","pat":"f($X)","out":"g($X)","apply":true,"diagnostics":true}"#,
+        )
+        .unwrap();
+        assert!(parsed_true.apply);
+        assert!(parsed_true.diagnostics);
     }
 }

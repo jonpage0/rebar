@@ -1,32 +1,35 @@
 //! Standalone native JSON-RPC 2.0 MCP stdio server.
 //!
 //! Supports MCP protocol versions `2024-11-05`, `2025-03-26`, and `2025-06-18`,
-//! exposing the 9 core coding tools (`open_workspace`, `eval`, `lsp`, `ast_grep`,
-//! `snapshot_read`, `block_edit`, `ast_edit`, `lsp_rename`, `close_workspace`),
+//! exposing the 10 core coding tools (`open_workspace`, `eval`, `lsp`, `ast_grep`,
+//! `snapshot_read`, `block_edit`, `ast_edit`, `lsp_rename`, `undo`, `close_workspace`),
 //! `structuredContent`, `notifications/cancelled`, and graceful shutdown.
 //!
 //! Stdout is strictly reserved for newline-delimited JSON-RPC 2.0 frames; all
 //! diagnostics are emitted to stderr.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, Notify, RwLock};
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use crate::lsp::{LspManager, LSP_READONLY_ACTIONS};
+use crate::stats::{self, StatsRecorder, UsageEvent};
 use crate::types::{ContentItem, DevkitError, DevkitResult, McpTool, ToolResult};
 use crate::workspace::WorkspaceScope;
 
 pub const SERVER_NAME: &str = "agy-devkit";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
-pub const SERVER_INSTRUCTIONS: &str = "Use native read_file/edit_file for routine reads and small edits. Use agy-devkit for LSP navigation/renames, AST search/rewrites, persistent Python/JS eval, and large/block/multi-file edits via snapshot_read + block_edit. Pass root to snapshot_read for a one-step open+read, or call open_workspace first. Reuse your workspace handle across turns.";
+pub const SERVER_INSTRUCTIONS: &str = "Use native read_file/edit_file for routine reads and small edits. Use agy-devkit for LSP navigation/impact/renames, AST search/rewrites, persistent Python/JS eval (with await tool.result(\"res_N\") for large saved results), and large/block/multi-file edits via snapshot_read + block_edit. Pass diagnostics: true on edits for instant post-edit LSP checks, and use undo to safely reverse committed multi-file edits. Pass root to snapshot_read for a one-step open+read, or call open_workspace first. Reuse your workspace handle across turns.";
 
 const HANDLE_DESCRIPTION: &str =
     "Handle returned by the first snapshot_read or open_workspace in this conversation.";
@@ -39,7 +42,7 @@ fn handle_schema() -> Value {
     })
 }
 
-/// Build the catalog of the 9 core devkit MCP tools.
+/// Build the catalog of the 10 core devkit MCP tools.
 pub fn builtin_catalog() -> Vec<McpTool> {
     let readonly_actions: Vec<Value> = LSP_READONLY_ACTIONS
         .iter()
@@ -61,7 +64,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
         ),
         McpTool::new(
             "eval",
-            "Execute one persistent Python or Bun/JS cell. Variables survive calls on this handle. Reset affects only the chosen language. Print results with print or console.log. From either language, await tool.lsp, tool.ast_grep, or tool.snapshot_read (alias tool.read) with the native tool arguments (no workspace handle inside a cell).",
+            "Execute one persistent Python or Bun/JS cell. Variables survive calls on this handle. Reset affects only the chosen language. Print results with print or console.log. From either language, await tool.lsp, tool.ast_grep, or tool.snapshot_read (alias tool.read) with the native tool arguments (no workspace handle inside a cell), or inspect full saved ast_grep/lsp results without flooding the conversation via await tool.result(\"res_N\"), await tool.last_result(), and await tool.results().",
             json!({
                 "type": "object",
                 "properties": {
@@ -90,7 +93,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
         ),
         McpTool::new(
             "lsp",
-            "Navigate project language servers: definitions, references, hover, symbols, and diagnostics. For action: \"symbols\", pass file: \"<path>\" to list file symbols, or file: \"*\" and a nonempty query to search the workspace. For position lookups use file, 1-based line, and symbol text.",
+            "Navigate project language servers: definitions, references, hover, symbols, diagnostics, call hierarchy, and bounded blast-radius impact analysis (action: \"impact\", returning callers/references and affected test files). For action: \"symbols\", pass file: \"<path>\" to list file symbols, or file: \"*\" and a nonempty query to search the workspace. For position lookups use file, 1-based line, and symbol text.",
             json!({
                 "type": "object",
                 "properties": {
@@ -130,6 +133,12 @@ pub fn builtin_catalog() -> Vec<McpTool> {
                         "type": "integer",
                         "minimum": 1,
                         "description": "Optional maximum number of results to return."
+                    },
+                    "depth": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 4,
+                        "description": "Max caller hop depth for action: \"impact\" (default 2, max 4)."
                     }
                 },
                 "required": ["workspace", "action"],
@@ -138,7 +147,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
         ),
         McpTool::new(
             "ast_grep",
-            "Search code by syntax, not text. E.g. lang: typescript, pat: console.log($X). Returns matching locations.",
+            "Search code by syntax, not text. E.g. lang: typescript, pat: console.log($X). Returns matching locations (large results return a concise preview plus a res_N handle inspectable in eval via await tool.result(\"res_N\")).",
             json!({
                 "type": "object",
                 "properties": {
@@ -218,6 +227,10 @@ pub fn builtin_catalog() -> Vec<McpTool> {
                         "type": "string",
                         "minLength": 1,
                         "description": "Multi-file patch payload starting each file section with `[path#TAG]` from `snapshot_read` followed by edit ops (`PUT`, `CUT`, `REM`, `MV`)."
+                    },
+                    "diagnostics": {
+                        "type": "boolean",
+                        "description": "When applying edits, run post-edit LSP diagnostics on touched files and append any errors/warnings in the same response."
                     }
                 },
                 "required": ["workspace", "input"],
@@ -255,6 +268,10 @@ pub fn builtin_catalog() -> Vec<McpTool> {
                     "apply": {
                         "type": "boolean",
                         "description": "Omit or pass false to preview. Pass true to execute against the current files."
+                    },
+                    "diagnostics": {
+                        "type": "boolean",
+                        "description": "When applying edits, run post-edit LSP diagnostics on touched files and append any errors/warnings in the same response."
                     }
                 },
                 "required": ["workspace", "path", "pat", "out"],
@@ -275,9 +292,41 @@ pub fn builtin_catalog() -> Vec<McpTool> {
                     "apply": {
                         "type": "boolean",
                         "description": "Omit or pass false to preview. Pass true to execute against the current files."
+                    },
+                    "diagnostics": {
+                        "type": "boolean",
+                        "description": "When applying edits, run post-edit LSP diagnostics on touched files and append any errors/warnings in the same response."
                     }
                 },
                 "required": ["workspace", "file", "line", "symbol", "new_name"],
+                "additionalProperties": false
+            }),
+        ),
+        McpTool::new(
+            "undo",
+            "List, dry-run, or safely reverse committed multi-file edit transactions (`tx_N`) recorded by `block_edit`, `ast_edit(apply: true)`, and `lsp_rename(apply: true)`. Verifies SHA-256 hashes before writing and refuses on external conflicts unless `force: true`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "workspace": handle_schema(),
+                    "tx_id": {
+                        "type": "string",
+                        "description": "Specific transaction ID to revert (e.g. \"tx_1\"). Defaults to the latest non-reverted transaction."
+                    },
+                    "list": {
+                        "type": "boolean",
+                        "description": "When true, list recorded transactions in this workspace without modifying files."
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "When true, validate conflicts and preview the planned reversal without modifying disk."
+                    },
+                    "force": {
+                        "type": "boolean",
+                        "description": "When true, overwrite newer conflicting changes on disk."
+                    }
+                },
+                "required": ["workspace"],
                 "additionalProperties": false
             }),
         ),
@@ -373,11 +422,19 @@ pub struct McpServer {
     in_flight: Arc<Mutex<HashMap<String, CancellationToken>>>,
     active_tasks: Arc<AtomicUsize>,
     active_notify: Arc<Notify>,
+    session_id: String,
+    client_info: RwLock<Option<(String, Option<String>)>>,
+    stats: StatsRecorder,
 }
 
 impl McpServer {
-    /// Construct a new MCP server instance.
+    /// Construct a new MCP server instance configured from environment variables.
     pub fn new() -> Arc<Self> {
+        Self::new_with_stats(StatsRecorder::from_env())
+    }
+
+    /// Construct a new MCP server instance with an explicit [`StatsRecorder`].
+    pub fn new_with_stats(stats: StatsRecorder) -> Arc<Self> {
         Arc::new(Self {
             catalog: builtin_catalog(),
             scopes: Arc::new(RwLock::new(HashMap::new())),
@@ -387,6 +444,9 @@ impl McpServer {
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             active_tasks: Arc::new(AtomicUsize::new(0)),
             active_notify: Arc::new(Notify::new()),
+            session_id: Uuid::new_v4().to_string(),
+            client_info: RwLock::new(None),
+            stats,
         })
     }
 
@@ -562,6 +622,27 @@ impl McpServer {
     ) -> JsonRpcResponse {
         match method {
             "initialize" => {
+                if let Some(info) = params
+                    .as_ref()
+                    .and_then(|p| p.get("clientInfo"))
+                    .and_then(Value::as_object)
+                {
+                    let name = info
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    let version = info
+                        .get("version")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    if let Some(name) = name {
+                        *self.client_info.write().await = Some((name, version));
+                    }
+                }
                 let requested = params
                     .as_ref()
                     .and_then(|p| p.get("protocolVersion"))
@@ -607,10 +688,59 @@ impl McpServer {
                     .cloned()
                     .unwrap_or_else(|| Value::Object(Map::new()));
 
-                let tool_result = match self.call_tool(name, arguments, cancel).await {
-                    Ok(res) => res,
-                    Err(err) => ToolResult::error(err.to_string()),
+                let started = Instant::now();
+                let ts = stats::unix_timestamp_secs();
+                let sub_action = stats::extract_sub_action(name, &arguments);
+                let mut workspace = self.resolve_call_workspace(name, &arguments).await;
+
+                let call_res = self.call_tool(name, arguments, cancel).await;
+                let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+
+                let (tool_result, ok, error_kind) = match call_res {
+                    Ok(res) => {
+                        let ok = !res.is_error;
+                        let error_kind = (!ok).then(|| "ToolError".to_string());
+                        (res, ok, error_kind)
+                    }
+                    Err(err) => {
+                        let kind = stats::error_kind_label(&err).to_string();
+                        (ToolResult::error(err.to_string()), false, Some(kind))
+                    }
                 };
+
+                if let Some(opened_id) = tool_result
+                    .structured_content
+                    .as_ref()
+                    .and_then(|v| v.get("workspace"))
+                    .and_then(Value::as_str)
+                {
+                    if let Some(scope) = self.scopes.read().await.get(opened_id) {
+                        if let Some(base) = stats::workspace_basename(scope.cwd()) {
+                            workspace = Some(base);
+                        }
+                    }
+                }
+
+                let (bytes_out, truncated) = inspect_tool_output(&tool_result);
+                let (client_name, client_version) = match self.client_info.read().await.clone() {
+                    Some((name, version)) => (Some(name), version),
+                    None => (None, None),
+                };
+
+                self.stats.record_with_otlp(UsageEvent {
+                    ts,
+                    session_id: self.session_id.clone(),
+                    client_name,
+                    client_version,
+                    workspace,
+                    tool: name.to_string(),
+                    sub_action,
+                    ok,
+                    error_kind,
+                    duration_ms,
+                    bytes_out,
+                    truncated,
+                });
 
                 match serde_json::to_value(tool_result) {
                     Ok(val) => JsonRpcResponse::ok(id, val),
@@ -623,6 +753,20 @@ impl McpServer {
             }
             other => JsonRpcResponse::err(id, -32601, format!("Method not found: {other}")),
         }
+    }
+
+    async fn resolve_call_workspace(&self, name: &str, args: &Value) -> Option<String> {
+        if let Some(ws_id) = args.get("workspace").and_then(Value::as_str) {
+            if let Some(scope) = self.scopes.read().await.get(ws_id) {
+                return stats::workspace_basename(scope.cwd());
+            }
+        }
+        let dir_arg = match name {
+            "open_workspace" => args.get("path").and_then(Value::as_str),
+            "snapshot_read" => args.get("root").and_then(Value::as_str),
+            _ => None,
+        };
+        dir_arg.and_then(|dir| stats::workspace_basename(Path::new(dir)))
     }
 
     /// Execute `tools/call` dispatch with one-step `snapshot_read(root, path)` cold open.
@@ -772,6 +916,22 @@ impl McpServer {
     }
 }
 
+fn inspect_tool_output(result: &ToolResult) -> (usize, bool) {
+    let mut bytes_out = 0usize;
+    let mut truncated = false;
+    for item in &result.content {
+        if let Some(text) = item.as_text() {
+            bytes_out = bytes_out.saturating_add(text.len());
+            if text.contains("[Full result saved as ")
+                || text.contains("Full output saved to ")
+            {
+                truncated = true;
+            }
+        }
+    }
+    (bytes_out, truncated)
+}
+
 async fn write_response<W: AsyncWrite + Unpin>(
     writer: &Arc<Mutex<W>>,
     response: &JsonRpcResponse,
@@ -841,7 +1001,7 @@ mod tests {
         let (client_in, server_out) = duplex(16 * 1024);
         let mut client_read = BufReader::new(client_in);
 
-        let server = McpServer::new();
+        let server = McpServer::new_with_stats(StatsRecorder::with_path(None));
         let server_task = tokio::spawn({
             let server = Arc::clone(&server);
             async move {
@@ -882,6 +1042,9 @@ mod tests {
             let instructions = init["result"]["instructions"].as_str().unwrap();
             assert!(instructions.contains("snapshot_read"));
             assert!(instructions.contains("block_edit"));
+            assert!(instructions.contains("undo"));
+            assert!(instructions.contains("impact"));
+            assert!(instructions.contains("diagnostics"));
             assert!(!instructions.contains("Context"));
         }
 
@@ -902,7 +1065,7 @@ mod tests {
         assert_eq!(ping["id"], "p1");
         assert_eq!(ping["result"], json!({}));
 
-        // 3. tools/list returns strictly the 9 renamed core tools
+        // 3. tools/list returns strictly the 10 core tools
         let listed = send_and_recv(
             &mut client_write,
             &mut client_read,
@@ -925,19 +1088,31 @@ mod tests {
                 "block_edit",
                 "ast_edit",
                 "lsp_rename",
+                "undo",
                 "close_workspace"
             ]
         );
-        // Verify lsp schema excludes rename and exposes read-only enum
+        // Verify lsp schema excludes rename, exposes read-only enum including impact, and has depth
         let lsp_tool = tools.iter().find(|t| t["name"] == "lsp").unwrap();
         let lsp_actions = lsp_tool["inputSchema"]["properties"]["action"]["enum"]
             .as_array()
             .unwrap();
         assert!(!lsp_actions.iter().any(|v| v == "rename"));
         assert!(lsp_actions.iter().any(|v| v == "references"));
+        assert!(lsp_actions.iter().any(|v| v == "impact"));
         assert!(lsp_tool["inputSchema"]["properties"].get("new_name").is_none());
+        let lsp_depth = lsp_tool["inputSchema"]["properties"]
+            .get("depth")
+            .expect("lsp schema must expose depth");
+        assert_eq!(lsp_depth["type"], "integer");
+        assert_eq!(lsp_depth["minimum"], 1);
+        assert_eq!(lsp_depth["maximum"], 4);
+        assert!(lsp_tool["description"]
+            .as_str()
+            .unwrap()
+            .contains("impact"));
 
-        // Verify complementary descriptions for snapshot_read, block_edit, and eval
+        // Verify complementary descriptions and v0.3.0 properties
         let snapshot_read_tool = tools
             .iter()
             .find(|t| t["name"] == "snapshot_read")
@@ -950,16 +1125,37 @@ mod tests {
             .get("root")
             .is_some());
 
+        for edit_tool_name in ["block_edit", "ast_edit", "lsp_rename"] {
+            let edit_tool = tools
+                .iter()
+                .find(|t| t["name"] == edit_tool_name)
+                .unwrap();
+            assert_eq!(
+                edit_tool["inputSchema"]["properties"]["diagnostics"]["type"],
+                "boolean",
+                "{edit_tool_name} must expose boolean diagnostics property"
+            );
+        }
+
         let block_edit_tool = tools.iter().find(|t| t["name"] == "block_edit").unwrap();
         let block_edit_desc = block_edit_tool["description"].as_str().unwrap();
         assert!(block_edit_desc.contains("PUT N*:"));
         assert!(block_edit_desc.contains("edit_file"));
 
         let eval_tool = tools.iter().find(|t| t["name"] == "eval").unwrap();
-        assert!(eval_tool["description"]
-            .as_str()
-            .unwrap()
-            .contains("tool.snapshot_read"));
+        let eval_desc = eval_tool["description"].as_str().unwrap();
+        assert!(eval_desc.contains("tool.snapshot_read"));
+        assert!(eval_desc.contains("tool.result"));
+        assert!(eval_desc.contains("tool.last_result"));
+        assert!(eval_desc.contains("tool.results"));
+
+        let undo_tool = tools.iter().find(|t| t["name"] == "undo").unwrap();
+        assert_eq!(undo_tool["inputSchema"]["required"], json!(["workspace"]));
+        let undo_props = undo_tool["inputSchema"]["properties"].as_object().unwrap();
+        assert_eq!(undo_props["tx_id"]["type"], "string");
+        assert_eq!(undo_props["list"]["type"], "boolean");
+        assert_eq!(undo_props["dry_run"]["type"], "boolean");
+        assert_eq!(undo_props["force"]["type"], "boolean");
 
         // 4. open_workspace
         let dir = tempfile::tempdir().unwrap();
@@ -1141,7 +1337,7 @@ mod tests {
         let (client_in, server_out) = duplex(16 * 1024);
         let mut client_read = BufReader::new(client_in);
 
-        let server = McpServer::new();
+        let server = McpServer::new_with_stats(StatsRecorder::with_path(None));
         let server_task = tokio::spawn({
             let server = Arc::clone(&server);
             async move {
@@ -1170,7 +1366,7 @@ mod tests {
 
     #[tokio::test]
     async fn open_workspace_rejects_unexpected_workspace_and_respects_shutdown() {
-        let server = McpServer::new();
+        let server = McpServer::new_with_stats(StatsRecorder::with_path(None));
         let dir = tempfile::tempdir().unwrap();
 
         let extra_err = server
@@ -1201,5 +1397,116 @@ mod tests {
             .unwrap_err();
         assert!(cancelled.to_string().contains("Open cancelled"));
         assert!(server.scopes.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn mcp_records_client_info_and_usage_events_in_local_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("usage.jsonl");
+        let ws_dir = dir.path().join("my-repo");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+
+        let (server_in, mut client_write) = duplex(16 * 1024);
+        let (client_in, server_out) = duplex(16 * 1024);
+        let mut client_read = BufReader::new(client_in);
+
+        let server = McpServer::new_with_stats(StatsRecorder::with_path(Some(ledger.clone())));
+        let server_task = tokio::spawn({
+            let server = Arc::clone(&server);
+            async move {
+                server
+                    .run_io(BufReader::new(server_in), server_out)
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let _ = send_and_recv(
+            &mut client_write,
+            &mut client_read,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": { "name": "t3-code", "version": "1.2.3" }
+                }
+            }),
+        )
+        .await;
+
+        let opened = send_and_recv(
+            &mut client_write,
+            &mut client_read,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "open_workspace",
+                    "arguments": { "path": ws_dir.to_str().unwrap() }
+                }
+            }),
+        )
+        .await;
+        let ws_id = opened["result"]["structuredContent"]["workspace"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let _ = send_and_recv(
+            &mut client_write,
+            &mut client_read,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "lsp",
+                    "arguments": { "workspace": ws_id, "action": "rename" }
+                }
+            }),
+        )
+        .await;
+
+        let _ = send_and_recv(
+            &mut client_write,
+            &mut client_read,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "close_workspace",
+                    "arguments": { "workspace": ws_id }
+                }
+            }),
+        )
+        .await;
+
+        drop(client_write);
+        server_task.await.unwrap();
+
+        let report = stats::summarize_stats(
+            &ledger,
+            stats::CATALOG_TOOLS,
+            None,
+            stats::unix_timestamp_secs().saturating_add(1),
+            "all",
+        )
+        .unwrap();
+        assert_eq!(report.total_calls, 3);
+        assert_eq!(report.sessions, 1);
+        assert_eq!(report.ok_calls, 2);
+        assert_eq!(report.error_calls, 1);
+        assert_eq!(report.clients.len(), 1);
+        assert_eq!(report.clients[0].client, "t3-code 1.2.3");
+        assert_eq!(report.workspaces.len(), 1);
+        assert_eq!(report.workspaces[0].workspace, "my-repo");
+        assert_eq!(report.workspaces[0].calls, 3);
+        assert!(report.unused_tools.contains(&"undo".to_string()));
+        assert!(!report.unused_tools.contains(&"open_workspace".to_string()));
     }
 }

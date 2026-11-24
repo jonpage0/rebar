@@ -10,12 +10,14 @@ use uuid::Uuid;
 use crate::ast::{self, AstEditArgs, AstGrepArgs};
 use crate::edit::{self, EditArgs, EditStore, ReadArgs};
 use crate::eval::{self, BridgeFuture, EvalArgs, EvalManager, ToolBridge};
+use crate::journal::{EditJournal, FileMutation, UndoArgs};
 use crate::lsp::{self, LspArgs, LspManager, LspRenameArgs};
-use crate::types::{DevkitError, DevkitResult, ToolResult};
+use crate::results::{ResultQueryArgs, ResultStore};
+use crate::types::{ContentItem, DevkitError, DevkitResult, ToolResult};
 
 /// Shared per-workspace state accessible both to serialized tool calls and to
 /// in-cell `eval` bridge invocations (`tool.snapshot_read` / `tool.read`,
-/// `tool.ast_grep`, `tool.lsp`).
+/// `tool.ast_grep`, `tool.lsp`, `tool.result`, `tool.results`).
 pub struct WorkspaceState {
     pub id: String,
     pub cwd: PathBuf,
@@ -24,6 +26,8 @@ pub struct WorkspaceState {
     pub edit_store: EditStore,
     pub eval_manager: EvalManager,
     pub lsp_manager: Arc<LspManager>,
+    pub journal: EditJournal,
+    pub results: ResultStore,
     pub cancel: CancellationToken,
 }
 
@@ -38,7 +42,8 @@ impl WorkspaceState {
 }
 
 /// Eval-cell bridge exposing only read-only workspace tools (`snapshot_read` / `read`,
-/// `ast_grep`, `lsp`) without re-acquiring [`WorkspaceScope`]'s serialization lock.
+/// `ast_grep`, `lsp`, `result`, `results`) without re-acquiring [`WorkspaceScope`]'s
+/// serialization lock.
 struct WorkspaceToolBridge {
     state: Arc<WorkspaceState>,
 }
@@ -89,6 +94,7 @@ impl WorkspaceScope {
         let artifacts_dir = std::env::temp_dir().join(format!("agy-devkit-{id}"));
         tokio::fs::create_dir_all(&artifacts_dir).await?;
 
+        let results = ResultStore::new(artifacts_dir.clone());
         let state = Arc::new(WorkspaceState {
             id,
             cwd,
@@ -97,6 +103,8 @@ impl WorkspaceScope {
             edit_store: EditStore::new(),
             eval_manager: EvalManager::new(),
             lsp_manager,
+            journal: EditJournal::new(),
+            results,
             cancel: CancellationToken::new(),
         });
 
@@ -159,9 +167,50 @@ impl WorkspaceScope {
     }
 }
 
+/// Append a trailing footer line to the last text content block of `result`,
+/// or push a new text content block when none exists.
+fn append_footer(result: &mut ToolResult, footer: String) {
+    if footer.is_empty() {
+        return;
+    }
+    if let Some(last_text) = result
+        .content
+        .iter_mut()
+        .rev()
+        .find(|item| item.kind == "text")
+    {
+        match &mut last_text.text {
+            Some(text) if !text.is_empty() => {
+                text.push('\n');
+                text.push_str(&footer);
+            }
+            Some(text) => {
+                *text = footer;
+            }
+            None => {
+                last_text.text = Some(footer);
+            }
+        }
+    } else {
+        result.content.push(ContentItem::text(footer));
+    }
+}
+
+fn compact_summary_fragment(raw: &str, max_chars: usize) -> String {
+    let single_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = single_line.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
 /// Dispatch strictly read-only tools permitted inside `eval` cells (`snapshot_read`,
-/// `read` alias, `ast_grep`, `lsp`). Kept separate from [`dispatch_tool`] to prevent
-/// recursive `async fn` cycles and enforce the bridge allowlist structurally.
+/// `read` alias, `ast_grep`, `lsp`, `result`, `results`). Kept separate from
+/// [`dispatch_tool`] to prevent recursive `async fn` cycles and enforce the bridge
+/// allowlist structurally.
 async fn dispatch_bridge_tool(
     state: &Arc<WorkspaceState>,
     name: &str,
@@ -179,7 +228,20 @@ async fn dispatch_bridge_tool(
             let parsed: AstGrepArgs = serde_json::from_value(args).map_err(|e| {
                 DevkitError::InvalidInput(format!("Invalid ast_grep arguments: {e}"))
             })?;
-            ast::run_ast_grep(&state.cwd, parsed, cancel).await
+            let mut outcome = ast::run_ast_grep_detailed(&state.cwd, parsed, cancel).await?;
+            if outcome.total > 0 {
+                let meta = state.results.save(
+                    "ast_grep",
+                    outcome.summary,
+                    outcome.total,
+                    outcome.shown,
+                    outcome.truncated,
+                    &outcome.full_text,
+                    outcome.items,
+                )?;
+                append_footer(&mut outcome.tool_result, ResultStore::format_footer(&meta));
+            }
+            Ok(outcome.tool_result)
         }
         "lsp" => {
             // Check read-only action BEFORE strict schema parsing so mutating attempts
@@ -193,10 +255,56 @@ async fn dispatch_bridge_tool(
             }
             let parsed: LspArgs = serde_json::from_value(args)
                 .map_err(|e| DevkitError::InvalidInput(format!("Invalid lsp arguments: {e}")))?;
-            lsp::run_lsp(&state.lsp_manager, &state.cwd, parsed, cancel).await
+            let mut detailed =
+                lsp::run_lsp_detailed(&state.lsp_manager, &state.cwd, parsed, cancel).await?;
+            if let Some((summary, total, shown, truncated, full_text, items)) = detailed
+                .stored
+                .filter(|(_, total, _, _, _, _)| *total > 0)
+            {
+                let meta = state.results.save(
+                    "lsp",
+                    summary,
+                    total,
+                    shown,
+                    truncated,
+                    &full_text,
+                    items,
+                )?;
+                append_footer(&mut detailed.tool_result, ResultStore::format_footer(&meta));
+            }
+            Ok(detailed.tool_result)
+        }
+        "result" => {
+            let parsed: ResultQueryArgs = if args.is_null() {
+                ResultQueryArgs::default()
+            } else {
+                serde_json::from_value(args).map_err(|e| {
+                    DevkitError::InvalidInput(format!("Invalid result arguments: {e}"))
+                })?
+            };
+            let val = state.results.query_json(&parsed)?;
+            Ok(ToolResult::text(serde_json::to_string(&val)?))
+        }
+        "results" => {
+            match args {
+                Value::Null => {}
+                Value::Object(ref map) if map.is_empty() => {}
+                Value::Object(_) => {
+                    return Err(DevkitError::InvalidInput(
+                        "results takes no arguments.".to_string(),
+                    ));
+                }
+                _ => {
+                    return Err(DevkitError::InvalidInput(
+                        "Invalid results arguments: expected empty object.".to_string(),
+                    ));
+                }
+            }
+            let list = state.results.list();
+            Ok(ToolResult::text(serde_json::to_string(&list)?))
         }
         _ => Err(DevkitError::InvalidInput(format!(
-            "Tool '{name}' is not available inside eval cells (allowed: snapshot_read, read, ast_grep, lsp)."
+            "Tool '{name}' is not available inside eval cells (allowed: snapshot_read, read, ast_grep, lsp, result, results)."
         ))),
     }
 }
@@ -216,19 +324,154 @@ async fn dispatch_tool(
             let parsed: EditArgs = serde_json::from_value(args).map_err(|e| {
                 DevkitError::InvalidInput(format!("Invalid block_edit arguments: {e}"))
             })?;
-            edit::run_edit(&state.cwd, &state.edit_store, parsed, cancel).await
+            let want_diag = parsed.diagnostics;
+            let mut outcome =
+                edit::run_edit_detailed(&state.cwd, &state.edit_store, parsed, cancel.clone())
+                    .await?;
+            let file_count = outcome.mutations.len();
+            let tx_summary = if file_count == 1 {
+                "edit 1 file".to_string()
+            } else {
+                format!("edit {file_count} files")
+            };
+            if let Some(tx_id) =
+                state
+                    .journal
+                    .record("block_edit", tx_summary, outcome.mutations)
+            {
+                append_footer(
+                    &mut outcome.tool_result,
+                    format!("Transaction: {tx_id} (reversible via `undo`)"),
+                );
+            }
+            if want_diag && !outcome.touched_files.is_empty() {
+                if let Some(diag) = lsp::collect_post_edit_diagnostics(
+                    &state.lsp_manager,
+                    &state.cwd,
+                    &outcome.touched_files,
+                    cancel,
+                )
+                .await
+                {
+                    append_footer(&mut outcome.tool_result, diag);
+                }
+            }
+            Ok(outcome.tool_result)
         }
         "ast_edit" => {
             let parsed: AstEditArgs = serde_json::from_value(args).map_err(|e| {
                 DevkitError::InvalidInput(format!("Invalid ast_edit arguments: {e}"))
             })?;
-            ast::run_ast_edit(&state.cwd, parsed, cancel).await
+            let apply = parsed.apply;
+            let want_diag = parsed.apply && parsed.diagnostics;
+            let tx_summary = format!(
+                "rewrite `{}` -> `{}`",
+                compact_summary_fragment(&parsed.pat, 40),
+                compact_summary_fragment(&parsed.out, 40),
+            );
+            let mut outcome =
+                ast::run_ast_edit_detailed(&state.cwd, parsed, cancel.clone()).await?;
+            if !apply {
+                if let Some((summary, total, shown, truncated, full_text, items)) = outcome
+                    .stored
+                    .filter(|(_, total, _, _, _, _)| *total > 0)
+                {
+                    let meta = state.results.save(
+                        "ast_edit",
+                        summary,
+                        total,
+                        shown,
+                        truncated,
+                        &full_text,
+                        items,
+                    )?;
+                    append_footer(&mut outcome.tool_result, ResultStore::format_footer(&meta));
+                }
+            } else {
+                if let Some(tx_id) =
+                    state
+                        .journal
+                        .record("ast_edit", tx_summary, outcome.mutations)
+                {
+                    append_footer(
+                        &mut outcome.tool_result,
+                        format!("Transaction: {tx_id} (reversible via `undo`)"),
+                    );
+                }
+                if want_diag && !outcome.touched_files.is_empty() {
+                    if let Some(diag) = lsp::collect_post_edit_diagnostics(
+                        &state.lsp_manager,
+                        &state.cwd,
+                        &outcome.touched_files,
+                        cancel,
+                    )
+                    .await
+                    {
+                        append_footer(&mut outcome.tool_result, diag);
+                    }
+                }
+            }
+            Ok(outcome.tool_result)
         }
         "lsp_rename" => {
             let parsed: LspRenameArgs = serde_json::from_value(args).map_err(|e| {
                 DevkitError::InvalidInput(format!("Invalid lsp_rename arguments: {e}"))
             })?;
-            lsp::run_lsp_rename(&state.lsp_manager, &state.cwd, parsed, cancel).await
+            let apply = parsed.apply;
+            let tx_summary = format!("rename `{}` -> `{}`", parsed.symbol, parsed.new_name);
+            let mut outcome =
+                lsp::run_lsp_rename_detailed(&state.lsp_manager, &state.cwd, parsed, cancel)
+                    .await?;
+            if apply && !outcome.mutations.is_empty() {
+                let mutations: Vec<FileMutation> = outcome
+                    .mutations
+                    .into_iter()
+                    .map(|m| FileMutation {
+                        original_path: m.original_path,
+                        new_path: m.new_path,
+                        before_bytes: m.before_bytes,
+                        before_mode: m.before_mode,
+                        after_hash: m.after_hash,
+                        deleted: m.deleted,
+                    })
+                    .collect();
+                if let Some(tx_id) = state.journal.record("lsp_rename", tx_summary, mutations) {
+                    append_footer(
+                        &mut outcome.tool_result,
+                        format!("Transaction: {tx_id} (reversible via `undo`)"),
+                    );
+                }
+            }
+            Ok(outcome.tool_result)
+        }
+        "undo" => {
+            if cancel.is_cancelled() {
+                return Err(DevkitError::Cancelled("undo cancelled.".to_string()));
+            }
+            let parsed: UndoArgs = if args.is_null() {
+                UndoArgs::default()
+            } else {
+                serde_json::from_value(args).map_err(|e| {
+                    DevkitError::InvalidInput(format!("Invalid undo arguments: {e}"))
+                })?
+            };
+            let outcome = state.journal.undo(&state.cwd, &parsed)?;
+            if !outcome.dry_run {
+                let mut all_paths = Vec::with_capacity(
+                    outcome.restored_paths.len() + outcome.deleted_paths.len(),
+                );
+                all_paths.extend(outcome.restored_paths.iter().cloned());
+                all_paths.extend(outcome.deleted_paths.iter().cloned());
+                state.edit_store.invalidate_paths(&all_paths);
+                lsp::sync_reverted_paths(
+                    &state.lsp_manager,
+                    &state.cwd,
+                    &outcome.restored_paths,
+                    &outcome.deleted_paths,
+                )
+                .await;
+            }
+            Ok(ToolResult::text(outcome.text))
         }
         "eval" => {
             let parsed: EvalArgs = serde_json::from_value(args)
@@ -422,6 +665,141 @@ mod tests {
         assert!(blocked
             .to_string()
             .contains("not available inside eval cells"));
+
+        scope.close().await;
+    }
+
+    #[tokio::test]
+    async fn append_footer_result_bridge_and_undo_wiring() {
+        // append_footer covers existing text, empty content, and empty footer.
+        let mut res = ToolResult::text("hello");
+        append_footer(&mut res, "footer line".to_string());
+        assert_eq!(res.plain_text(), "hello\nfooter line");
+        append_footer(&mut res, String::new());
+        assert_eq!(res.plain_text(), "hello\nfooter line");
+
+        let mut empty = ToolResult {
+            content: Vec::new(),
+            is_error: false,
+            structured_content: None,
+        };
+        append_footer(&mut empty, "first".to_string());
+        assert_eq!(empty.plain_text(), "first");
+
+        let dir = tempfile::tempdir().unwrap();
+        let lsp = Arc::new(LspManager::new());
+        let scope = WorkspaceScope::open(dir.path().to_str().unwrap(), lsp)
+            .await
+            .unwrap();
+
+        // Result store bridge: accessible via `eval` bridge, NOT as direct MCP tools.
+        scope
+            .state
+            .results
+            .save(
+                "ast_grep",
+                "2 matches",
+                2,
+                2,
+                false,
+                "a.ts:1\nb.ts:2",
+                json!([
+                    {"path": "a.ts", "line": 1},
+                    {"path": "b.ts", "line": 2}
+                ]),
+            )
+            .unwrap();
+
+        let bridge = WorkspaceToolBridge {
+            state: Arc::clone(&scope.state),
+        };
+        let list_res = bridge
+            .call_tool("results", json!({}), CancellationToken::new())
+            .await
+            .unwrap();
+        let listed: Value = serde_json::from_str(&list_res.plain_text()).unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(listed[0]["id"], "res_1");
+
+        let queried = bridge
+            .call_tool("result", json!({"id": "res_1"}), CancellationToken::new())
+            .await
+            .unwrap();
+        let queried_json: Value = serde_json::from_str(&queried.plain_text()).unwrap();
+        assert_eq!(queried_json["id"], "res_1");
+        assert_eq!(queried_json["items"].as_array().unwrap().len(), 2);
+
+        let latest = bridge
+            .call_tool("result", Value::Null, CancellationToken::new())
+            .await
+            .unwrap();
+        let latest_json: Value = serde_json::from_str(&latest.plain_text()).unwrap();
+        assert_eq!(latest_json["id"], "res_1");
+
+        assert!(scope
+            .call("result", json!({}), CancellationToken::new())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Unknown tool: result"));
+        assert!(scope
+            .call("results", json!({}), CancellationToken::new())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Unknown tool: results"));
+        assert!(bridge
+            .call_tool("undo", json!({"list": true}), CancellationToken::new())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("not available inside eval cells"));
+
+        // Undo routing: list, dry_run, and actual reversal.
+        let empty_undo_list = scope
+            .call("undo", json!({"list": true}), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(empty_undo_list
+            .plain_text()
+            .contains("No recorded edit transactions"));
+
+        let target = scope.cwd().join("sample.txt");
+        let before = b"before\n";
+        let after = b"after\n";
+        tokio::fs::write(&target, after).await.unwrap();
+
+        let tx_id = scope
+            .state
+            .journal
+            .record(
+                "block_edit",
+                "edit 1 file",
+                vec![FileMutation {
+                    original_path: target.clone(),
+                    new_path: None,
+                    before_bytes: Some(before.to_vec()),
+                    before_mode: None,
+                    after_hash: Some(crate::journal::sha256_hex(after)),
+                    deleted: false,
+                }],
+            )
+            .unwrap();
+        assert_eq!(tx_id, "tx_1");
+
+        let dry = scope
+            .call("undo", json!({"dry_run": true}), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(dry.plain_text().contains("Dry run"));
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), after);
+
+        let applied = scope
+            .call("undo", Value::Null, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(applied.plain_text().contains("Undid tx_1"));
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), before);
 
         scope.close().await;
     }

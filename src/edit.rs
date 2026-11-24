@@ -10,11 +10,12 @@ use std::sync::Mutex;
 
 use ast_grep_core::Language;
 use ast_grep_language::{LanguageExt, SupportLang};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
+use crate::journal::{sha256_hex, FileMutation};
 use crate::types::{DevkitError, DevkitResult, ToolResult};
 
 /// Default maximum lines returned by an unconstrained `snapshot_read`.
@@ -106,6 +107,29 @@ impl EditStore {
         inner.registers.clone()
     }
 
+    /// Remove cached snapshots matching `paths` (by verbatim, lexical, or canonicalized path)
+    /// so externally modified or undone files require a fresh `snapshot_read` before editing.
+    pub fn invalidate_paths(&self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut candidates: HashSet<PathBuf> = HashSet::with_capacity(paths.len() * 2);
+        for path in paths {
+            candidates.insert(path.clone());
+            let lex = normalize_lexical_path(path);
+            candidates.insert(lex.clone());
+            if let Ok(canon) = std::fs::canonicalize(path) {
+                candidates.insert(canon);
+            }
+            let ancestor_canon = canonicalize_with_existing_ancestor(&lex);
+            candidates.insert(ancestor_canon);
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for candidate in &candidates {
+            inner.snapshots.remove(candidate);
+        }
+    }
+
     fn commit_updates(&self, updates: Vec<StoreUpdate>, registers: HashMap<String, String>) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         for update in updates {
@@ -145,6 +169,15 @@ enum StoreUpdate {
     },
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
 /// Arguments for the `snapshot_read` tool (excluding `workspace` and `root`, handled by `src/mcp.rs`).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -166,6 +199,18 @@ pub struct ReadArgs {
 pub struct EditArgs {
     /// Multi-file hashline/block patch document starting with `[path#TAG]` headers.
     pub input: String,
+    /// When `true`, collect post-edit LSP diagnostics on touched files after applying edits.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub diagnostics: bool,
+}
+
+/// Detailed outcome returned by [`run_edit_detailed`], carrying committed file mutations
+/// for the transactional undo journal and paths of existing files touched by the edit.
+#[derive(Debug, Clone)]
+pub struct BlockEditOutcome {
+    pub tool_result: ToolResult,
+    pub mutations: Vec<FileMutation>,
+    pub touched_files: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -267,10 +312,9 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
     out
 }
 
-fn normalize_destination_path(canonical_cwd: &Path, raw: &str) -> PathBuf {
-    let lex = normalize_lexical_path(&resolve_candidate_path(canonical_cwd, raw));
+fn canonicalize_with_existing_ancestor(lex: &Path) -> PathBuf {
     let mut tail: Vec<OsString> = Vec::new();
-    let mut cur = lex.as_path();
+    let mut cur = lex;
     loop {
         if let Ok(canon) = std::fs::canonicalize(cur) {
             let mut resolved = canon;
@@ -280,14 +324,19 @@ fn normalize_destination_path(canonical_cwd: &Path, raw: &str) -> PathBuf {
             return resolved;
         }
         let Some(name) = cur.file_name() else {
-            return lex;
+            return lex.to_path_buf();
         };
         tail.push(name.to_os_string());
         let Some(parent) = cur.parent() else {
-            return lex;
+            return lex.to_path_buf();
         };
         cur = parent;
     }
+}
+
+fn normalize_destination_path(canonical_cwd: &Path, raw: &str) -> PathBuf {
+    let lex = normalize_lexical_path(&resolve_candidate_path(canonical_cwd, raw));
+    canonicalize_with_existing_ancestor(&lex)
 }
 
 fn canonicalize_cwd(cwd: &Path) -> PathBuf {
@@ -1495,6 +1544,7 @@ enum PlannedSectionAction {
         canonical_src: PathBuf,
         display_src: String,
         original_bytes: Vec<u8>,
+        before_mode: Option<u32>,
         move_dest: Option<PathBuf>,
         new_lines: Vec<String>,
         new_tag: String,
@@ -1508,6 +1558,7 @@ enum PlannedSectionAction {
         canonical_src: PathBuf,
         display_src: String,
         original_bytes: Vec<u8>,
+        before_mode: Option<u32>,
         cut_notes: Vec<String>,
     },
 }
@@ -1809,17 +1860,29 @@ async fn rollback_mutations(entries: Vec<RollbackEntry>) {
     }
 }
 
-/// Apply snapshot-verified hashline and structural block edits under `cwd`.
+#[cfg(unix)]
+fn read_unix_mode(meta: &std::fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    Some(meta.permissions().mode())
+}
+
+#[cfg(not(unix))]
+fn read_unix_mode(_meta: &std::fs::Metadata) -> Option<u32> {
+    None
+}
+
+/// Apply snapshot-verified hashline and structural block edits under `cwd`, returning
+/// committed [`FileMutation`] records for transactional undo and touched file paths.
 ///
 /// Validates ALL sections, tags against current disk contents, seen-line provenance,
 /// block boundaries, register availability, overlaps, and `REM`/`MV` constraints
 /// BEFORE mutating any file on disk.
-pub async fn run_edit(
+pub async fn run_edit_detailed(
     cwd: &Path,
     store: &EditStore,
     args: EditArgs,
     cancel: CancellationToken,
-) -> DevkitResult<ToolResult> {
+) -> DevkitResult<BlockEditOutcome> {
     if args.input.trim().is_empty() {
         return Err(DevkitError::InvalidInput(
             "input must be non-empty.".to_string(),
@@ -1845,6 +1908,11 @@ pub async fn run_edit(
         let candidate = resolve_candidate_path(cwd, &section.path);
         let disk_content = read_utf8_file(&candidate, &section.path).await?;
         let canonical_file = tokio::fs::canonicalize(&candidate).await?;
+        let before_mode = tokio::fs::metadata(&canonical_file)
+            .await
+            .ok()
+            .as_ref()
+            .and_then(read_unix_mode);
         let display_path = format_display_path(&canonical_cwd, &canonical_file);
 
         if !seen_section_paths.insert(canonical_file.clone()) {
@@ -2002,6 +2070,7 @@ pub async fn run_edit(
                 canonical_src: canonical_file,
                 display_src: display_path,
                 original_bytes: disk_content.into_bytes(),
+                before_mode,
                 cut_notes,
             });
             continue;
@@ -2026,6 +2095,7 @@ pub async fn run_edit(
             canonical_src: canonical_file,
             display_src: display_path,
             original_bytes: disk_content.into_bytes(),
+            before_mode,
             move_dest,
             new_lines,
             new_tag,
@@ -2045,6 +2115,8 @@ pub async fn run_edit(
     let mut rollback_log: Vec<RollbackEntry> = Vec::with_capacity(planned_actions.len());
     let mut store_updates: Vec<StoreUpdate> = Vec::with_capacity(planned_actions.len());
     let mut output_sections: Vec<String> = Vec::with_capacity(planned_actions.len());
+    let mut mutations: Vec<FileMutation> = Vec::with_capacity(planned_actions.len());
+    let mut touched_files: Vec<PathBuf> = Vec::with_capacity(planned_actions.len());
 
     for action in planned_actions {
         match action {
@@ -2052,6 +2124,7 @@ pub async fn run_edit(
                 canonical_src,
                 display_src,
                 original_bytes,
+                before_mode,
                 cut_notes,
             } => {
                 if let Err(err) = tokio::fs::remove_file(&canonical_src).await {
@@ -2060,7 +2133,15 @@ pub async fn run_edit(
                 }
                 rollback_log.push(RollbackEntry::RestoreFile {
                     path: canonical_src.clone(),
-                    original_bytes,
+                    original_bytes: original_bytes.clone(),
+                });
+                mutations.push(FileMutation {
+                    original_path: canonical_src.clone(),
+                    new_path: None,
+                    before_bytes: Some(original_bytes),
+                    before_mode,
+                    after_hash: None,
+                    deleted: true,
                 });
                 store_updates.push(StoreUpdate::Remove {
                     path: canonical_src,
@@ -2073,6 +2154,7 @@ pub async fn run_edit(
                 canonical_src,
                 display_src,
                 original_bytes,
+                before_mode,
                 move_dest,
                 new_lines,
                 new_tag,
@@ -2105,8 +2187,17 @@ pub async fn run_edit(
                         }
                         rollback_log.push(RollbackEntry::RestoreFile {
                             path: canonical_src.clone(),
-                            original_bytes,
+                            original_bytes: original_bytes.clone(),
                         });
+                        mutations.push(FileMutation {
+                            original_path: canonical_src.clone(),
+                            new_path: None,
+                            before_bytes: Some(original_bytes),
+                            before_mode,
+                            after_hash: Some(sha256_hex(rendered.as_bytes())),
+                            deleted: false,
+                        });
+                        touched_files.push(canonical_src.clone());
                         store_updates.push(StoreUpdate::Put {
                             path: canonical_src,
                             snapshot,
@@ -2149,8 +2240,17 @@ pub async fn run_edit(
                         rollback_log.push(RollbackEntry::UndoMove {
                             src: canonical_src.clone(),
                             dest: canonical_dest.clone(),
-                            original_bytes,
+                            original_bytes: original_bytes.clone(),
                         });
+                        mutations.push(FileMutation {
+                            original_path: canonical_src.clone(),
+                            new_path: Some(canonical_dest.clone()),
+                            before_bytes: Some(original_bytes),
+                            before_mode,
+                            after_hash: Some(sha256_hex(rendered.as_bytes())),
+                            deleted: false,
+                        });
+                        touched_files.push(canonical_dest.clone());
                         let final_display = format_display_path(&canonical_cwd, &canonical_dest);
                         store_updates.push(StoreUpdate::Move {
                             old_path: canonical_src,
@@ -2174,8 +2274,17 @@ pub async fn run_edit(
                     }
                     rollback_log.push(RollbackEntry::RestoreFile {
                         path: canonical_src.clone(),
-                        original_bytes,
+                        original_bytes: original_bytes.clone(),
                     });
+                    mutations.push(FileMutation {
+                        original_path: canonical_src.clone(),
+                        new_path: None,
+                        before_bytes: Some(original_bytes),
+                        before_mode,
+                        after_hash: Some(sha256_hex(rendered.as_bytes())),
+                        deleted: false,
+                    });
+                    touched_files.push(canonical_src.clone());
                     store_updates.push(StoreUpdate::Put {
                         path: canonical_src,
                         snapshot,
@@ -2194,7 +2303,27 @@ pub async fn run_edit(
     }
 
     store.commit_updates(store_updates, sim_registers);
-    Ok(ToolResult::text(output_sections.join("\n\n")))
+    Ok(BlockEditOutcome {
+        tool_result: ToolResult::text(output_sections.join("\n\n")),
+        mutations,
+        touched_files,
+    })
+}
+
+/// Apply snapshot-verified hashline and structural block edits under `cwd`.
+///
+/// Validates ALL sections, tags against current disk contents, seen-line provenance,
+/// block boundaries, register availability, overlaps, and `REM`/`MV` constraints
+/// BEFORE mutating any file on disk.
+pub async fn run_edit(
+    cwd: &Path,
+    store: &EditStore,
+    args: EditArgs,
+    cancel: CancellationToken,
+) -> DevkitResult<ToolResult> {
+    run_edit_detailed(cwd, store, args, cancel)
+        .await
+        .map(|outcome| outcome.tool_result)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2347,6 +2476,7 @@ mod tests {
             store,
             EditArgs {
                 input: input.to_string(),
+                diagnostics: false,
             },
             CancellationToken::new(),
         )
@@ -2361,6 +2491,7 @@ mod tests {
             store,
             EditArgs {
                 input: input.to_string(),
+                diagnostics: false,
             },
             CancellationToken::new(),
         )
@@ -2854,5 +2985,168 @@ mod tests {
 
         edit_ok(dir.path(), &store, &format!("{tag_a}\nPUT 1.=1:\n+final a")).await;
         assert_eq!(tokio::fs::read_to_string(&file_a).await.unwrap(), "final a\n");
+    }
+
+    #[tokio::test]
+    async fn run_edit_detailed_captures_mutations_for_modify_rem_and_mv_and_invalidates_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let mod_path = dir.path().join("mod.txt");
+        let gone_path = dir.path().join("gone.txt");
+        let move_src_path = dir.path().join("move_src.txt");
+        let keep_path = dir.path().join("keep.txt");
+
+        tokio::fs::write(&mod_path, "hello\nworld\n").await.unwrap();
+        tokio::fs::write(&gone_path, "remove me\n").await.unwrap();
+        tokio::fs::write(&move_src_path, "alpha\nbeta\n")
+            .await
+            .unwrap();
+        tokio::fs::write(&keep_path, "stay\n").await.unwrap();
+
+        let canonical_mod = tokio::fs::canonicalize(&mod_path).await.unwrap();
+        let canonical_gone = tokio::fs::canonicalize(&gone_path).await.unwrap();
+        let canonical_move_src = tokio::fs::canonicalize(&move_src_path).await.unwrap();
+        let canonical_keep = tokio::fs::canonicalize(&keep_path).await.unwrap();
+
+        let store = EditStore::new();
+        let tag_mod = extract_header(&read_ok(dir.path(), &store, "mod.txt").await);
+        let tag_gone = extract_header(&read_ok(dir.path(), &store, "gone.txt").await);
+        let tag_move = extract_header(&read_ok(dir.path(), &store, "move_src.txt").await);
+        let _ = read_ok(dir.path(), &store, "keep.txt").await;
+
+        let patch = format!(
+            "{tag_mod}\nPUT 2.=2:\n+WORLD\n\n{tag_gone}\nREM\n\n{tag_move}\nPUT 1.=1:\n+ALPHA\nMV moved/dest.txt"
+        );
+        let outcome = run_edit_detailed(
+            dir.path(),
+            &store,
+            EditArgs {
+                input: patch,
+                diagnostics: true,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let dest_path = dir.path().join("moved/dest.txt");
+        let canonical_dest = tokio::fs::canonicalize(&dest_path).await.unwrap();
+
+        assert_eq!(outcome.mutations.len(), 3);
+        assert_eq!(
+            outcome.touched_files,
+            vec![canonical_mod.clone(), canonical_dest.clone()]
+        );
+
+        // 1. Normal modify mutation
+        let m_mod = &outcome.mutations[0];
+        assert_eq!(m_mod.original_path, canonical_mod);
+        assert!(m_mod.new_path.is_none());
+        assert_eq!(
+            m_mod.before_bytes.as_deref(),
+            Some(b"hello\nworld\n".as_slice())
+        );
+        assert_eq!(
+            m_mod.after_hash.as_deref(),
+            Some(sha256_hex(b"hello\nWORLD\n").as_str())
+        );
+        assert!(!m_mod.deleted);
+        #[cfg(unix)]
+        assert!(m_mod.before_mode.is_some());
+
+        // 2. REM mutation (deleted: true, after_hash: None, excluded from touched_files)
+        let m_rem = &outcome.mutations[1];
+        assert_eq!(m_rem.original_path, canonical_gone);
+        assert!(m_rem.new_path.is_none());
+        assert_eq!(
+            m_rem.before_bytes.as_deref(),
+            Some(b"remove me\n".as_slice())
+        );
+        assert!(m_rem.after_hash.is_none());
+        assert!(m_rem.deleted);
+        #[cfg(unix)]
+        assert!(m_rem.before_mode.is_some());
+
+        // 3. MV mutation (new_path: Some(canonical_dest), after_hash matches destination bytes)
+        let m_mv = &outcome.mutations[2];
+        assert_eq!(m_mv.original_path, canonical_move_src);
+        assert_eq!(m_mv.new_path.as_deref(), Some(canonical_dest.as_path()));
+        assert_eq!(
+            m_mv.before_bytes.as_deref(),
+            Some(b"alpha\nbeta\n".as_slice())
+        );
+        assert_eq!(
+            m_mv.after_hash.as_deref(),
+            Some(sha256_hex(b"ALPHA\nbeta\n").as_str())
+        );
+        assert!(!m_mv.deleted);
+        #[cfg(unix)]
+        assert!(m_mv.before_mode.is_some());
+
+        // Verify EditJournal reverses all three mutations cleanly.
+        let journal = crate::journal::EditJournal::new();
+        let tx_id = journal
+            .record("block_edit", "modify + rem + mv", outcome.mutations)
+            .expect("mutations should be recorded");
+        assert_eq!(tx_id, "tx_1");
+        let undo_out = journal
+            .undo(dir.path(), &crate::journal::UndoArgs::default())
+            .unwrap();
+        assert!(!undo_out.dry_run);
+        assert_eq!(
+            tokio::fs::read_to_string(&mod_path).await.unwrap(),
+            "hello\nworld\n"
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(&gone_path).await.unwrap(),
+            "remove me\n"
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(&move_src_path).await.unwrap(),
+            "alpha\nbeta\n"
+        );
+        assert!(!dest_path.exists());
+
+        // Store still holds snapshots for canonical_mod, canonical_dest, and canonical_keep until invalidated.
+        assert!(store.get_snapshot(&canonical_mod).is_some());
+        assert!(store.get_snapshot(&canonical_dest).is_some());
+        assert!(store.get_snapshot(&canonical_keep).is_some());
+
+        // Invalidate using lexical / uncanonicalized paths (including already-deleted dest_path).
+        store.invalidate_paths(&[
+            dir.path().join("sub/../mod.txt"),
+            dir.path().join("moved/../moved/dest.txt"),
+        ]);
+        assert!(store.get_snapshot(&canonical_mod).is_none());
+        assert!(store.get_snapshot(&canonical_dest).is_none());
+        assert!(store.get_snapshot(&canonical_keep).is_some());
+
+        // Undone file now requires a fresh snapshot_read before editing.
+        let err = edit_err(dir.path(), &store, &format!("{tag_mod}\nPUT 1.=1:\n+HELLO")).await;
+        assert!(
+            err.to_string().contains("No snapshot recorded"),
+            "unexpected error: {err}"
+        );
+        let refreshed_tag = extract_header(&read_ok(dir.path(), &store, "mod.txt").await);
+        edit_ok(
+            dir.path(),
+            &store,
+            &format!("{refreshed_tag}\nPUT 1.=1:\n+HELLO"),
+        )
+        .await;
+        assert_eq!(
+            tokio::fs::read_to_string(&mod_path).await.unwrap(),
+            "HELLO\nworld\n"
+        );
+
+        // Verify EditArgs accepts omitted, null, and boolean `diagnostics`.
+        let parsed_default: EditArgs =
+            serde_json::from_str(r#"{"input":"[a#0000]\nREM"}"#).unwrap();
+        assert!(!parsed_default.diagnostics);
+        let parsed_null: EditArgs =
+            serde_json::from_str(r#"{"input":"[a#0000]\nREM","diagnostics":null}"#).unwrap();
+        assert!(!parsed_null.diagnostics);
+        let parsed_true: EditArgs =
+            serde_json::from_str(r#"{"input":"[a#0000]\nREM","diagnostics":true}"#).unwrap();
+        assert!(parsed_true.diagnostics);
     }
 }

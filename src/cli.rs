@@ -9,7 +9,11 @@ use crate::install::{
     DiscoveryRoots, InstallOptions, ProfileStatus, TargetFilter, UninstallOptions,
 };
 use crate::mcp::McpServer;
-use crate::types::DevkitResult;
+use crate::stats::{
+    clear_stats, default_stats_file_path, format_stats_report, parse_since_duration,
+    summarize_stats, unix_timestamp_secs, CATALOG_TOOLS,
+};
+use crate::types::{DevkitError, DevkitResult};
 
 /// Standalone MCP server for persistent eval, LSP navigation/rename, AST search/rewrite,
 /// and snapshot-verified block edits.
@@ -69,6 +73,24 @@ pub enum Command {
         /// Show what would be removed without deleting any files.
         #[arg(long)]
         dry_run: bool,
+        /// Output machine-readable JSON instead of human-readable text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect personal tool usage statistics from the local usage ledger.
+    Stats {
+        /// Time window to summarize (e.g. 7d, 30d, 24h, 30m, 60s, or all).
+        #[arg(long, default_value = "30d")]
+        since: String,
+        /// Always show the per-client breakdown table (auto-shown when multiple clients appear).
+        #[arg(long)]
+        by_client: bool,
+        /// Delete the local usage ledger file.
+        #[arg(long)]
+        reset: bool,
+        /// Override the ledger file path (defaults to AGY_DEVKIT_STATS_FILE or <data_local_dir>/agy-devkit/usage.jsonl).
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
         /// Output machine-readable JSON instead of human-readable text.
         #[arg(long)]
         json: bool,
@@ -355,6 +377,51 @@ pub async fn run() -> DevkitResult<()> {
             }
             Ok(())
         }
+        Command::Stats {
+            since,
+            by_client,
+            reset,
+            file,
+            json,
+        } => {
+            let ledger_path = file.or_else(default_stats_file_path).ok_or_else(|| {
+                DevkitError::Internal(
+                    "Could not determine local usage ledger path; pass --file <PATH>.".to_string(),
+                )
+            })?;
+            if reset {
+                let removed = clear_stats(&ledger_path)?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "log_path": ledger_path.display().to_string(),
+                            "removed": removed,
+                        }))?
+                    );
+                } else if removed {
+                    println!("Cleared usage ledger: {}", ledger_path.display());
+                } else {
+                    println!("No usage ledger found at {}", ledger_path.display());
+                }
+                return Ok(());
+            }
+
+            let since_secs = parse_since_duration(&since)?;
+            let report = summarize_stats(
+                &ledger_path,
+                CATALOG_TOOLS,
+                since_secs,
+                unix_timestamp_secs(),
+                &since,
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", format_stats_report(&report, by_client));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -363,7 +430,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_parses_default_serve_doctor_install_and_uninstall() {
+    fn cli_parses_default_serve_doctor_install_uninstall_and_stats() {
         let default_cli = Cli::parse_from(["agy-devkit"]);
         assert_eq!(default_cli.command, None);
 
@@ -405,6 +472,39 @@ mod tests {
                 profiles: vec![],
                 dry_run: true,
                 json: false,
+            })
+        );
+
+        let stats_default = Cli::parse_from(["agy-devkit", "stats"]);
+        assert_eq!(
+            stats_default.command,
+            Some(Command::Stats {
+                since: "30d".to_string(),
+                by_client: false,
+                reset: false,
+                file: None,
+                json: false,
+            })
+        );
+
+        let stats_flags = Cli::parse_from([
+            "agy-devkit",
+            "stats",
+            "--since",
+            "7d",
+            "--by-client",
+            "--json",
+            "--file",
+            "/tmp/usage.jsonl",
+        ]);
+        assert_eq!(
+            stats_flags.command,
+            Some(Command::Stats {
+                since: "7d".to_string(),
+                by_client: true,
+                reset: false,
+                file: Some(PathBuf::from("/tmp/usage.jsonl")),
+                json: true,
             })
         );
     }

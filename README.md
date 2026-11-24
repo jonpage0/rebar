@@ -23,6 +23,7 @@ Antigravity keeps its own agent loop and permissions. The server runs as your OS
 - **Instant post-edit diagnostics:** Pass `diagnostics: true` on `block_edit`, `ast_edit` (`apply: true`), or `lsp_rename` (`apply: true`) to receive LSP errors and warnings on touched files in the same tool call.
 - **Transactional `undo`:** Every committed `block_edit`, `ast_edit`, and `lsp_rename` records a `tx_N` transaction; reverse multi-file edits safely in dirty worktrees using `undo` (`list: true`, `dry_run: true`, `tx_id`, `force`).
 - **Searchable result handles (`res_N`):** Large `ast_grep` and `lsp` queries return a concise preview plus a `res_N` handle so `eval` cells can inspect, filter, or group the complete dataset via `await tool.result("res_N")` and `await tool.results()` without rerunning or flooding context.
+- **Personal usage stats & optional OpenTelemetry:** Local NDJSON usage ledger (`agy-devkit stats`) surfaces per-tool calls, error rates, p50/p95 latencies, MCP client breakdown, and unused tools (`0 calls`), plus dormant OTLP/HTTP JSON trace export when `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
 
 ## Install
 
@@ -133,6 +134,25 @@ Optionally include [rules/devkit.md](rules/devkit.md) in your Antigravity rules.
    Start a new local Antigravity thread. In `/mcp`, look for the plugin server `agy-devkit_tools` (or `agy-devkit` for a direct install). Ask the agent to open your project, set a Python or JavaScript variable in `eval`, then print it in the next turn. A live second result proves the kernel persisted. If MCP approval is requested, review the specific call.
 
 The plugin ships its own always-on rules (`rules/AGENTS.md`) and eager declarations for all 10 coding tools; it does not edit global `AGENTS.md`, change permissions, or configure other agents. If you already registered a direct `agy-devkit` server, keep only one registration for the same workspace. T3 may use a separate Antigravity profile: a stock CLI installation is not proof that tools are loaded in T3. Install the plugin in the profile that runs the agent and verify in a fresh thread there.
+
+## Personal Usage Stats & Optional OpenTelemetry
+
+Every MCP tool call is appended as a compact local NDJSON record to a single unified ledger (`~/Library/Application Support/agy-devkit/usage.jsonl` on macOS, `~/.local/share/agy-devkit/usage.jsonl` on Linux) — zero network traffic, zero file contents, zero code snippets, and only the workspace directory basename (never full paths).
+
+Inspect which agents/clients call `agy-devkit`, p50/p95 latencies, error rates, and which tools are unused (`0 calls`):
+
+```sh
+agy-devkit stats                  # last 30 days (default)
+agy-devkit stats --since 7d       # 7d, 24h, 30m, 60s, or all
+agy-devkit stats --by-client      # always show per-client MCP clientInfo table
+agy-devkit stats --json           # machine-readable JSON output
+agy-devkit stats --reset          # delete the local usage ledger
+```
+
+Environment controls:
+- `AGY_DEVKIT_STATS=0` (`false` / `off` / `no`) — disable local usage logging completely.
+- `AGY_DEVKIT_STATS_FILE=/path/to/usage.jsonl` — override the local ledger file path.
+- `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` — optional dormant OTLP/HTTP JSON trace export (for example `http://127.0.0.1:4318` for Grafana Tempo, Jaeger, SigNoz, or Honeycomb). Stays 100% off unless set. Also honors `OTEL_EXPORTER_OTLP_HEADERS` (`key=value,...`) and `OTEL_SERVICE_NAME`.
 
 ## Packaging & Releases (Maintainers)
 
