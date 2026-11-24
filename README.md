@@ -1,29 +1,146 @@
 # Agy Devkit
 
-A local Antigravity plugin that gives the agent persistent Python and Bun/JS kernels, tagged file reads and edits, LSP navigation and diagnostics, AST search, and previewable AST rewrites and symbol renames. Antigravity keeps its own agent loop and permissions. The server runs as your OS user; an eval cell can execute local code. Only enable it for agents and work you trust.
+A standalone Rust MCP server and Antigravity plugin focused on local code intelligence and execution. It complements Antigravity's native `read_file`, `edit_file`, and `write_file` (which stay best for everyday reads, small targeted edits, and new files) with cross-file LSP navigation and shadow-safe symbol renames, structural AST search and rewrites, persistent Python and JavaScript/Bun kernels, and snapshot-verified large/block/multi-file edits.
 
-## Install the shared ZIP
+Antigravity keeps its own agent loop and permissions. The server runs as your OS user; an `eval` cell can execute local code. Only enable it for agents and work you trust.
 
-Install [Bun](https://bun.sh) 1.4.4 or newer and make sure `bun` is on the **Antigravity process's PATH**. You do not need OMP, this repository, or an API key for the devkit. Python eval requires Python 3.9+; TypeScript 7 is included in the pinned dependencies. Other languages need their own compatible language server. The first connection needs network access to fetch public packages for your OS/CPU. The ZIP is not an offline binary distribution.
+`agy-devkit` ships as a single native binary with **no Bun or Node dependency to run the MCP server itself**. Local `python3` (3.9+) and `bun` or `node` are only required if you use the `eval` tool (`py` / `js` persistent kernels).
 
-1. Extract the ZIP. It contains an `agy-devkit/` directory.
-2. From the directory containing that folder, run:
+## Tools
+
+`agy-devkit` exposes nine local coding tools:
+
+- `open_workspace`, `close_workspace` — manage isolated workspace handles, snapshots, registers, and persistent eval kernels
+- `lsp`, `lsp_rename` — cross-file semantic navigation/diagnostics and shadow-safe previewable symbol renames
+- `ast_grep`, `ast_edit` — structural syntax search and previewable AST rewrites
+- `eval` — persistent stateful Python (`py`) and JavaScript/Bun (`js`) kernels with in-cell `tool.lsp`, `tool.ast_grep`, and `tool.snapshot_read` (`tool.read`) bridges
+- `snapshot_read`, `block_edit` — verified `[path#TAG]` range/tail reads and stale-safe edits for large line ranges (`PUT N.=M:`), whole AST/Markdown blocks (`PUT N*:`), multi-file batches, and cross-file cut-and-move (`CUT N* @reg` → `PUT <M @reg`) without re-emitting large target blocks
+
+## Install
+
+### Option 1: One-Command Auto-Install for Antigravity & T3 Code (recommended)
+
+The `agy-devkit` binary embeds the entire Antigravity plugin bundle (`plugin.json`, `mcp_config.json`, `rules/AGENTS.md`, `bin/launch.sh`) and auto-detects both **stock Antigravity** (`~/.gemini/config`) and **every T3 Code Antigravity provider profile** (`~/.t3/userdata/providers/antigravity/*/config`):
+
+```sh
+# Build from source (or download the prebuilt binary from GitHub Releases):
+cargo build --release
+
+# Preview detected Antigravity & T3 Code profiles first:
+./target/release/agy-devkit install --dry-run
+
+# Install the self-contained plugin into all detected profiles:
+./target/release/agy-devkit install
+
+# Useful flags:
+#   --clean-legacy         Remove legacy standalone `mcpServers.agy-devkit` entries & old `devkit.md` symlinks
+#   --target antigravity   Install only into ~/.gemini/config
+#   --target t3            Install only into T3 Code Antigravity profiles
+#   --profile <DIR>        Install into a custom config root (e.g. a workspace `.agents` folder)
+#   --symlink              Symlink the binary instead of copying (handy during local dev)
+#
+# Remove cleanly later:
+./target/release/agy-devkit uninstall
+```
+
+### Option 2: Antigravity Plugin — Offline Platform ZIP (zero network on first run)
+
+Download the archive for your platform (`darwin-arm64`, `darwin-x64`, `linux-x64`, or `linux-arm64`) from GitHub Releases (`agy-devkit-<version>-<target>.zip`):
+
+1. Extract the ZIP. It contains an `agy-devkit/` directory with the native `bin/agy-devkit` binary bundled alongside `bin/launch.sh`.
+2. Validate and install it:
 
    ```sh
    agy plugin validate --strict ./agy-devkit
    agy plugin install ./agy-devkit
    ```
 
-3. Start a new local Antigravity thread. In `/mcp`, look for the plugin server `agy-devkit_tools`. Ask the agent to open your project, set a Python variable in `eval`, then print it in the next turn. A live second result proves the kernel persisted. If MCP approval is requested, review the specific call.
+No network access is required on first launch.
 
-The plugin installs its dependencies once into its own writable plugin data directory. Later launches reuse the installed runtime. It ships its own always-on rules and eager tool declarations; it does not edit global `AGENTS.md`, change permissions, or configure Codex or Claude Code. If you already registered a standalone `agy-devkit` server, keep just one registration for the same workspace. T3 may use a separate Antigravity profile: a stock CLI installation is not proof that tools are loaded in T3. Use the plugin in the profile that runs the agent and verify in a fresh thread there.
+### Option 3: Antigravity Plugin — Universal Package & Release Marketplace
 
-## Optional: connect your own index
+Each GitHub Release publishes both:
+- `agy-devkit-<version>-universal.zip` — packages the tiny POSIX `/bin/sh` launcher (`bin/launch.sh`) together with the release's pinned `checksums.sha256`. On first launch it checks for a bundled binary at `${PLUGIN_ROOT}/bin/agy-devkit`, then reuses `${PLUGIN_DATA}/bin/agy-devkit-<version>` if cached, or downloads the release binary for your OS/CPU (`darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`), verifies its pinned SHA-256 against `checksums.sha256`, and atomically caches it into `${PLUGIN_DATA}/bin/`.
+- `marketplace.json` — a strict-validated marketplace manifest referencing the release's `agy-devkit-<version>-universal.zip` URL and pinned 64-hex `sha256`.
 
-The default catalog contains nine tools, counting `open_workspace` and `close_workspace`. No index is created or scanned. If you operate a compatible `agent-context` service, set `AGY_DEVKIT_CONTEXT_COMMAND` to the absolute path of **your** launcher in the environment that starts Antigravity. It must accept `mcp` and select your data directory. Alternatively, set that environment variable under `mcpServers.tools.env` in the unpacked `mcp_config.json` before installing. The six read-only connectors then expose indexed code search, conversation search/browse/read, source inventory and status. Their results are visible to the agent; enable them only for data you intend to share with it. No launcher, index, model weights, or conversations accompany the plugin.
+Install from an extracted universal release ZIP:
 
-## How it is packaged
+```sh
+agy plugin validate --strict ./agy-devkit
+agy plugin install ./agy-devkit
+```
 
-The ZIP includes devkit source, the MCP and plugin definitions, routing rules, the Bun lockfile, and a small patch to the pinned OMP library for rename previews. Public dependency packages retain their own licenses and notices; the OMP license for the patch is in `notices/OMP-LICENSE.txt` in the ZIP. No provider sign-in or proxy is used by the package.
+Or validate/install via the GitHub Release's `marketplace.json` URL (for example, `https://github.com/jonpage/agy-devkit/releases/download/v0.2.0/marketplace.json`).
 
-Maintainers: from the **source checkout**, run `bun install --frozen-lockfile`, then `bun run pack:plugin` (requires `zip`). The shareable artifact is written under `dist/`. Packaging takes only named runtime inputs, never an installed profile or a data directory.
+If a release's `checksums.sha256` (matching `packaging/plugin.json`'s `version`) has been committed into `packaging/checksums.sha256`, you can also install directly from GitHub:
+
+```sh
+agy plugin install https://github.com/jonpage/agy-devkit/tree/main/packaging
+```
+
+Without a committed `packaging/checksums.sha256` (or bundled `bin/agy-devkit`), `bin/launch.sh` intentionally fails closed rather than executing an unverified download; install from a GitHub Release offline ZIP, universal ZIP, or release `marketplace.json` instead.
+
+> Note: If you publish or fork this repository under a different GitHub owner/org, update `jonpage/agy-devkit` in `packaging/plugin.json` and `packaging/bin/launch.sh` (or set `AGY_DEVKIT_REPO=<owner>/<repo>` when packing). At runtime, `bin/launch.sh` also honors `AGY_DEVKIT_REPO` and `AGY_DEVKIT_RELEASE_BASE_URL` overrides (for internal mirrors or local testing).
+
+### Option 4: Direct Binary Install (`cargo` or Homebrew prefix)
+
+Requires Rust (`cargo` 1.85+):
+
+```sh
+cargo build --release
+install -m 0755 target/release/agy-devkit ~/.local/bin/agy-devkit
+# Or install into your Homebrew bin directory on macOS:
+# install -m 0755 target/release/agy-devkit "$(brew --prefix)/bin/agy-devkit"
+```
+
+Register the binary directly in `~/.gemini/config/mcp_config.json` (only if you are not using the plugin install):
+
+```json
+{
+  "mcpServers": {
+    "agy-devkit": {
+      "command": "/Users/<you>/.local/bin/agy-devkit"
+    }
+  }
+}
+```
+
+Optionally include [rules/devkit.md](rules/devkit.md) in your Antigravity rules.
+
+## Verify Your Setup
+
+1. **Check language servers and eval runtimes:**
+
+   ```sh
+   agy-devkit doctor
+   ```
+
+   `agy-devkit doctor` checks for installed language servers (`tsgo`, `tsc`, `typescript-language-server`, `basedpyright-langserver`, `pyright-langserver`, `rust-analyzer`, `gopls`, `clangd`, `zls`) and optional `eval` runtimes (`python3`, `bun`, `node`), printing status and install hints.
+   - `snapshot_read`, `block_edit`, `ast_grep`, `ast_edit`, and workspace management work out of the box with no external runtime.
+   - `eval` uses local `python3` for `py` cells and `bun` (or `node`) for `js` cells.
+   - `lsp` and `lsp_rename` use whichever compatible language server is installed for your project's language.
+
+2. **Verify inside Antigravity:**
+
+   Start a new local Antigravity thread. In `/mcp`, look for the plugin server `agy-devkit_tools` (or `agy-devkit` for a direct install). Ask the agent to open your project, set a Python or JavaScript variable in `eval`, then print it in the next turn. A live second result proves the kernel persisted. If MCP approval is requested, review the specific call.
+
+The plugin ships its own always-on rules (`rules/AGENTS.md`) and eager declarations for all 9 coding tools; it does not edit global `AGENTS.md`, change permissions, or configure other agents. If you already registered a direct `agy-devkit` server, keep only one registration for the same workspace. T3 may use a separate Antigravity profile: a stock CLI installation is not proof that tools are loaded in T3. Install the plugin in the profile that runs the agent and verify in a fresh thread there.
+
+## Packaging & Releases (Maintainers)
+
+`scripts/pack-plugin.sh` is a pure POSIX `/bin/sh` script with zero Bun or Node dependency (requires `zip`; runs `agy plugin validate --strict` automatically when `agy` is on `PATH`):
+
+```sh
+# Build an offline platform-specific plugin ZIP:
+sh scripts/pack-plugin.sh --offline darwin-arm64 target/release/agy-devkit
+
+# Build the universal plugin ZIP and strict-validated dist/marketplace.json:
+sh scripts/pack-plugin.sh --universal checksums.sha256
+```
+
+Artifacts are written under `dist/`:
+- `dist/agy-devkit-<version>-<target>.zip` (offline, native `bin/agy-devkit` bundled)
+- `dist/agy-devkit-<version>-universal.zip` (universal POSIX launcher + `checksums.sha256`)
+- `dist/marketplace.json` (generated by `--universal` with the release ZIP URL and pinned 64-hex `sha256`)
+
+Tagging `v<version>` (for example, `git tag v0.2.0 && git push origin v0.2.0`) triggers `.github/workflows/release.yml`, which builds release binaries for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu`, generates `checksums.sha256`, packs all four offline plugin ZIPs plus the universal plugin ZIP and `marketplace.json`, and attaches every artifact to the GitHub Release. To also enable direct GitHub installs from `tree/main/packaging`, commit the published release's `checksums.sha256` to `packaging/checksums.sha256` matching `packaging/plugin.json`'s `version`.

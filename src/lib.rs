@@ -1,0 +1,9 @@
+pub mod ast;
+pub mod cli;
+pub mod edit;
+pub mod eval;
+pub mod install;
+pub mod lsp;
+pub mod mcp;
+pub mod types;
+pub mod workspace;

@@ -1,0 +1,454 @@
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+use serde::Serialize;
+
+use crate::install::{
+    format_install_report, format_uninstall_report, inspect_profiles, run_install, run_uninstall,
+    DiscoveryRoots, InstallOptions, ProfileStatus, TargetFilter, UninstallOptions,
+};
+use crate::mcp::McpServer;
+use crate::types::DevkitResult;
+
+/// Standalone MCP server for persistent eval, LSP navigation/rename, AST search/rewrite,
+/// and snapshot-verified block edits.
+#[derive(Parser, Debug)]
+#[command(
+    name = "agy-devkit",
+    version,
+    about = "Standalone MCP server and plugin installer for Antigravity and T3 Code"
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum Command {
+    /// Run the MCP stdio server (default when no subcommand is given).
+    Serve,
+    /// Check available language servers, eval runtimes, and Antigravity/T3 Code profiles.
+    Doctor {
+        /// Output machine-readable JSON instead of human-readable text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install the standalone agy-devkit plugin into detected Antigravity and T3 Code profiles.
+    Install {
+        /// Which targets to install into (default: auto-detect Antigravity + T3 Code).
+        #[arg(long, value_enum, default_value_t = TargetFilter::Auto)]
+        target: TargetFilter,
+        /// Additional or explicit Antigravity config directory (repeatable, e.g. ~/.gemini/config or .agents).
+        #[arg(long = "profile", value_name = "DIR")]
+        profiles: Vec<PathBuf>,
+        /// Symlink the current agy-devkit binary instead of copying it (handy during local development).
+        #[arg(long)]
+        symlink: bool,
+        /// Remove legacy standalone `mcpServers.agy-devkit` entries and old `agy-devkit/rules/devkit.md` symlinks.
+        #[arg(long)]
+        clean_legacy: bool,
+        /// Show detected targets and planned actions without modifying any files.
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip running `agy plugin validate --strict` after installing.
+        #[arg(long)]
+        no_validate: bool,
+        /// Output machine-readable JSON instead of human-readable text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Uninstall the agy-devkit plugin from detected Antigravity and T3 Code profiles.
+    Uninstall {
+        /// Which targets to uninstall from (default: auto-detect Antigravity + T3 Code).
+        #[arg(long, value_enum, default_value_t = TargetFilter::Auto)]
+        target: TargetFilter,
+        /// Additional or explicit Antigravity config directory (repeatable).
+        #[arg(long = "profile", value_name = "DIR")]
+        profiles: Vec<PathBuf>,
+        /// Show what would be removed without deleting any files.
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON instead of human-readable text.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BinaryCheck {
+    pub name: String,
+    pub category: String,
+    pub language: String,
+    pub found: bool,
+    pub path: Option<String>,
+    pub hint: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorReport {
+    pub version: String,
+    pub eval_runtimes: Vec<BinaryCheck>,
+    pub language_servers: Vec<BinaryCheck>,
+    pub profiles: Vec<ProfileStatus>,
+}
+
+struct CheckSpec {
+    name: &'static str,
+    category: &'static str,
+    language: &'static str,
+    hint: &'static str,
+}
+
+const EVAL_CHECKS: &[CheckSpec] = &[
+    CheckSpec {
+        name: "python3",
+        category: "eval",
+        language: "Python",
+        hint: "Install Python 3.9+ for persistent Python eval cells.",
+    },
+    CheckSpec {
+        name: "bun",
+        category: "eval",
+        language: "JavaScript/TypeScript",
+        hint: "Install Bun (https://bun.sh) for fast JS eval cells (or install node 20+).",
+    },
+    CheckSpec {
+        name: "node",
+        category: "eval",
+        language: "JavaScript",
+        hint: "Install Node.js 20+ as a fallback runtime for JS eval cells when bun is absent.",
+    },
+];
+
+const LSP_CHECKS: &[CheckSpec] = &[
+    CheckSpec {
+        name: "tsgo",
+        category: "lsp",
+        language: "TypeScript/JavaScript",
+        hint: "npm i -g @typescript/native-preview (native TypeScript 7 LSP)",
+    },
+    CheckSpec {
+        name: "tsc",
+        category: "lsp",
+        language: "TypeScript/JavaScript",
+        hint: "npm i -g typescript (TypeScript 7+ compiler/LSP)",
+    },
+    CheckSpec {
+        name: "typescript-language-server",
+        category: "lsp",
+        language: "TypeScript/JavaScript",
+        hint: "npm i -g typescript-language-server typescript",
+    },
+    CheckSpec {
+        name: "basedpyright-langserver",
+        category: "lsp",
+        language: "Python",
+        hint: "uv tool install basedpyright (or pip install basedpyright)",
+    },
+    CheckSpec {
+        name: "pyright-langserver",
+        category: "lsp",
+        language: "Python",
+        hint: "npm i -g pyright",
+    },
+    CheckSpec {
+        name: "rust-analyzer",
+        category: "lsp",
+        language: "Rust",
+        hint: "rustup component add rust-analyzer",
+    },
+    CheckSpec {
+        name: "gopls",
+        category: "lsp",
+        language: "Go",
+        hint: "go install golang.org/x/tools/gopls@latest",
+    },
+    CheckSpec {
+        name: "clangd",
+        category: "lsp",
+        language: "C/C++",
+        hint: "xcode-select --install (macOS) or install clangd via your package manager",
+    },
+    CheckSpec {
+        name: "zls",
+        category: "lsp",
+        language: "Zig",
+        hint: "Install zls matching your Zig toolchain (https://zigtools.org/zls)",
+    },
+];
+
+fn probe_spec(spec: &CheckSpec) -> BinaryCheck {
+    let found_path: Option<PathBuf> = which::which(spec.name).ok();
+    BinaryCheck {
+        name: spec.name.to_string(),
+        category: spec.category.to_string(),
+        language: spec.language.to_string(),
+        found: found_path.is_some(),
+        path: found_path.map(|p| p.display().to_string()),
+        hint: spec.hint.to_string(),
+    }
+}
+
+/// Inspect the host PATH and Antigravity/T3 profiles and return a structured [`DoctorReport`].
+pub fn run_doctor() -> DoctorReport {
+    let roots = DiscoveryRoots::from_env();
+    DoctorReport {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        eval_runtimes: EVAL_CHECKS.iter().map(probe_spec).collect(),
+        language_servers: LSP_CHECKS.iter().map(probe_spec).collect(),
+        profiles: inspect_profiles(&roots),
+    }
+}
+
+/// Format a [`DoctorReport`] for human-readable terminal display.
+pub fn format_doctor_report(report: &DoctorReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "agy-devkit {} doctor", report.version);
+    let _ = writeln!(out);
+
+    let _ = writeln!(out, "Eval runtimes:");
+    for check in &report.eval_runtimes {
+        if let Some(ref path) = check.path {
+            let _ = writeln!(
+                out,
+                "  [ok]      {:<28} ({}) -> {}",
+                check.name, check.language, path
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  [missing] {:<28} ({}) — {}",
+                check.name, check.language, check.hint
+            );
+        }
+    }
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Language servers:");
+    for check in &report.language_servers {
+        if let Some(ref path) = check.path {
+            let _ = writeln!(
+                out,
+                "  [ok]      {:<28} ({}) -> {}",
+                check.name, check.language, path
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  [missing] {:<28} ({}) — {}",
+                check.name, check.language, check.hint
+            );
+        }
+    }
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Antigravity / T3 Code profiles:");
+    if report.profiles.is_empty() {
+        let _ = writeln!(out, "  [none]    No Antigravity or T3 Code profiles detected.");
+    } else {
+        for profile in &report.profiles {
+            let status = if profile.plugin_installed {
+                if profile.plugin_disabled_in_config {
+                    "disabled"
+                } else {
+                    "installed"
+                }
+            } else {
+                "not installed"
+            };
+            let mut notes = Vec::new();
+            if profile.legacy_mcp_entry {
+                notes.push("legacy mcpServers.agy-devkit present");
+            }
+            if profile.legacy_agents_symlink.is_some() {
+                notes.push("legacy AGENTS.md symlink present");
+            }
+            if notes.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "  [{:<13}] {:<30} -> {}",
+                    status, profile.label, profile.plugin_dir
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  [{:<13}] {:<30} -> {} ({})",
+                    status,
+                    profile.label,
+                    profile.plugin_dir,
+                    notes.join("; ")
+                );
+            }
+        }
+    }
+
+    out
+}
+
+/// CLI entrypoint called from `main()`.
+pub async fn run() -> DevkitResult<()> {
+    let cli = Cli::parse();
+    match cli.command.unwrap_or(Command::Serve) {
+        Command::Serve => {
+            let server = McpServer::new();
+            server.run_stdio().await
+        }
+        Command::Doctor { json } => {
+            let report = run_doctor();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", format_doctor_report(&report));
+            }
+            Ok(())
+        }
+        Command::Install {
+            target,
+            profiles,
+            symlink,
+            clean_legacy,
+            dry_run,
+            no_validate,
+            json,
+        } => {
+            let roots = DiscoveryRoots::from_env();
+            let current_exe = std::env::current_exe()?;
+            let report = run_install(
+                &roots,
+                &current_exe,
+                &InstallOptions {
+                    target,
+                    profiles,
+                    symlink,
+                    clean_legacy,
+                    dry_run,
+                    validate: !no_validate,
+                },
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", format_install_report(&report));
+            }
+            Ok(())
+        }
+        Command::Uninstall {
+            target,
+            profiles,
+            dry_run,
+            json,
+        } => {
+            let roots = DiscoveryRoots::from_env();
+            let report = run_uninstall(
+                &roots,
+                &UninstallOptions {
+                    target,
+                    profiles,
+                    dry_run,
+                },
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", format_uninstall_report(&report));
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_default_serve_doctor_install_and_uninstall() {
+        let default_cli = Cli::parse_from(["agy-devkit"]);
+        assert_eq!(default_cli.command, None);
+
+        let serve_cli = Cli::parse_from(["agy-devkit", "serve"]);
+        assert_eq!(serve_cli.command, Some(Command::Serve));
+
+        let doctor_cli = Cli::parse_from(["agy-devkit", "doctor"]);
+        assert_eq!(doctor_cli.command, Some(Command::Doctor { json: false }));
+
+        let doctor_json = Cli::parse_from(["agy-devkit", "doctor", "--json"]);
+        assert_eq!(doctor_json.command, Some(Command::Doctor { json: true }));
+
+        let install_cli = Cli::parse_from([
+            "agy-devkit",
+            "install",
+            "--target",
+            "t3",
+            "--clean-legacy",
+            "--dry-run",
+        ]);
+        assert_eq!(
+            install_cli.command,
+            Some(Command::Install {
+                target: TargetFilter::T3,
+                profiles: vec![],
+                symlink: false,
+                clean_legacy: true,
+                dry_run: true,
+                no_validate: false,
+                json: false,
+            })
+        );
+
+        let uninstall_cli = Cli::parse_from(["agy-devkit", "uninstall", "--dry-run"]);
+        assert_eq!(
+            uninstall_cli.command,
+            Some(Command::Uninstall {
+                target: TargetFilter::Auto,
+                profiles: vec![],
+                dry_run: true,
+                json: false,
+            })
+        );
+    }
+
+    #[test]
+    fn doctor_checks_all_required_binaries_and_formats() {
+        let report = run_doctor();
+
+        let eval_names: Vec<&str> = report
+            .eval_runtimes
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(eval_names, vec!["python3", "bun", "node"]);
+
+        let lsp_names: Vec<&str> = report
+            .language_servers
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(
+            lsp_names,
+            vec![
+                "tsgo",
+                "tsc",
+                "typescript-language-server",
+                "basedpyright-langserver",
+                "pyright-langserver",
+                "rust-analyzer",
+                "gopls",
+                "clangd",
+                "zls",
+            ]
+        );
+
+        let rendered = format_doctor_report(&report);
+        assert!(rendered.contains("Eval runtimes:"));
+        assert!(rendered.contains("Language servers:"));
+        assert!(rendered.contains("rust-analyzer"));
+        assert!(rendered.contains("python3"));
+        assert!(rendered.contains("bun"));
+        assert!(rendered.contains("node"));
+
+        let json_val = serde_json::to_value(&report).unwrap();
+        assert_eq!(json_val["language_servers"].as_array().unwrap().len(), 9);
+    }
+}

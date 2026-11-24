@@ -1,0 +1,4558 @@
+//! Language Server Protocol client pool (`LspManager`), read-only `lsp`, and `lsp_rename`.
+//!
+//! Manages lazy, reusable stdio LSP clients keyed by `(language_family, root_dir)`, speaks
+//! LSP JSON-RPC 2.0 (`Content-Length` framing), supports both LSP 3.17 pull diagnostics
+//! (`textDocument/diagnostic`) and push diagnostics (`textDocument/publishDiagnostics`),
+//! and implements previewable/applicable `lsp_rename` with rich source-snippet previews.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::{self, Write as _};
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use lsp_types::{
+    CallHierarchyIncomingCall, CallHierarchyItem, CallHierarchyOutgoingCall, Diagnostic,
+    DiagnosticSeverity, DocumentChangeOperation, DocumentChanges, DocumentSymbol,
+    DocumentSymbolResponse, GotoDefinitionResponse, Hover, HoverContents, Location, MarkedString,
+    NumberOrString, OneOf, Position, PublishDiagnosticsParams, Range, ResourceOp,
+    SymbolInformation, SymbolKind, TextEdit, Url, WorkspaceEdit,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{oneshot, Mutex, Notify, RwLock};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use crate::types::{DevkitError, DevkitResult, ToolResult};
+
+/// Read-only actions exposed by the `lsp` tool (used for MCP `tools/list` and runtime enforcement).
+pub const LSP_READONLY_ACTIONS: &[&str] = &[
+    "diagnostics",
+    "definition",
+    "type_definition",
+    "implementation",
+    "references",
+    "hover",
+    "symbols",
+    "incoming_calls",
+    "outgoing_calls",
+    "status",
+];
+
+/// Return `true` when `action` is allowed on the read-only `lsp` tool.
+pub fn is_readonly_action(action: &str) -> bool {
+    LSP_READONLY_ACTIONS.contains(&action) || action == "typeDefinition"
+}
+
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(20);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const EXIT_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
+const DIAGNOSTICS_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
+const DIAGNOSTICS_SETTLE_WINDOW: Duration = Duration::from_millis(250);
+const PROGRESS_WAIT_TIMEOUT: Duration = Duration::from_secs(4);
+const MAX_LSP_FRAME_BYTES: usize = 64 * 1024 * 1024;
+const STDERR_TAIL_LIMIT: usize = 4096;
+const RENAME_PREVIEW_EDIT_LIMIT: usize = 40;
+const WORKSPACE_SYMBOL_DEFAULT_LIMIT: usize = 200;
+const REFERENCE_SNIPPET_LIMIT: usize = 50;
+
+/// Arguments for the read-only `lsp` tool (excluding `workspace`).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LspArgs {
+    /// Read-only LSP action (one of [`LSP_READONLY_ACTIONS`]).
+    pub action: String,
+    /// File path relative to workspace or absolute. Pass `"*"` with `query` for workspace symbols.
+    #[serde(default)]
+    pub file: Option<String>,
+    /// 1-based line number for position lookups.
+    #[serde(default)]
+    pub line: Option<u32>,
+    /// Optional 1-based column number.
+    #[serde(default)]
+    pub column: Option<u32>,
+    /// Symbol text on `line` used to resolve the column position.
+    #[serde(default)]
+    pub symbol: Option<String>,
+    /// 1-based occurrence of `symbol` on `line` (defaults to 1).
+    #[serde(default)]
+    pub occurrence: Option<usize>,
+    /// Workspace symbol query when `action == "symbols"` and `file == "*"`.
+    #[serde(default)]
+    pub query: Option<String>,
+    /// Optional maximum number of results to return.
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// Arguments for the `lsp_rename` tool (excluding `workspace`).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LspRenameArgs {
+    /// Target file path relative to workspace or absolute.
+    pub file: String,
+    /// 1-based line number of the symbol.
+    pub line: u32,
+    /// Symbol text on `line`.
+    pub symbol: String,
+    /// New identifier name.
+    pub new_name: String,
+    /// Omit or pass `false` to preview; pass `true` to recompute and apply workspace edits.
+    #[serde(default)]
+    pub apply: bool,
+}
+
+// =============================================================================
+// Built-in Language Server Registry & Discovery
+// =============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum LanguageFamily {
+    TypeScript,
+    Rust,
+    Python,
+    Go,
+    Cpp,
+    Zig,
+}
+
+impl LanguageFamily {
+    const ALL: &'static [LanguageFamily] = &[
+        LanguageFamily::TypeScript,
+        LanguageFamily::Rust,
+        LanguageFamily::Python,
+        LanguageFamily::Go,
+        LanguageFamily::Cpp,
+        LanguageFamily::Zig,
+    ];
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::TypeScript => "typescript",
+            Self::Rust => "rust",
+            Self::Python => "python",
+            Self::Go => "go",
+            Self::Cpp => "cpp",
+            Self::Zig => "zig",
+        }
+    }
+
+    fn display_name(self) -> &'static str {
+        match self {
+            Self::TypeScript => "TypeScript/JavaScript",
+            Self::Rust => "Rust",
+            Self::Python => "Python",
+            Self::Go => "Go",
+            Self::Cpp => "C/C++",
+            Self::Zig => "Zig",
+        }
+    }
+
+    fn root_markers(self) -> &'static [&'static str] {
+        match self {
+            Self::TypeScript => &["tsconfig.json", "jsconfig.json", "package.json"],
+            Self::Rust => &["Cargo.toml", "rust-analyzer.toml"],
+            Self::Python => &[
+                "pyproject.toml",
+                "pyrightconfig.json",
+                "ty.toml",
+                "setup.py",
+                "setup.cfg",
+                "requirements.txt",
+            ],
+            Self::Go => &["go.work", "go.mod"],
+            Self::Cpp => &[
+                "compile_commands.json",
+                "CMakeLists.txt",
+                ".clangd",
+                "Makefile",
+            ],
+            Self::Zig => &["build.zig", "build.zig.zon", "zls.json"],
+        }
+    }
+
+    fn install_hint(self) -> &'static str {
+        match self {
+            Self::TypeScript => {
+                "Install `tsgo`, `typescript@7+` (`tsc --lsp`), or `typescript-language-server`."
+            }
+            Self::Rust => "Run `rustup component add rust-analyzer`.",
+            Self::Python => {
+                "Install `basedpyright-langserver`, `pyright-langserver`, or `ty`."
+            }
+            Self::Go => "Run `go install golang.org/x/tools/gopls@latest`.",
+            Self::Cpp => "Install `clangd` (e.g. `xcode-select --install` on macOS).",
+            Self::Zig => "Install `zls` matching your Zig toolchain.",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ServerCandidate {
+    server_id: String,
+    command: PathBuf,
+    args: Vec<String>,
+    init_options: Value,
+    settings: Value,
+}
+
+fn detect_language(path: &Path) -> Option<(LanguageFamily, &'static str)> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "ts" | "mts" | "cts" => Some((LanguageFamily::TypeScript, "typescript")),
+        "tsx" => Some((LanguageFamily::TypeScript, "typescriptreact")),
+        "js" | "mjs" | "cjs" => Some((LanguageFamily::TypeScript, "javascript")),
+        "jsx" => Some((LanguageFamily::TypeScript, "javascriptreact")),
+        "rs" => Some((LanguageFamily::Rust, "rust")),
+        "py" | "pyi" => Some((LanguageFamily::Python, "python")),
+        "go" => Some((LanguageFamily::Go, "go")),
+        "c" => Some((LanguageFamily::Cpp, "c")),
+        "cpp" | "cc" | "cxx" | "h" | "hpp" | "hxx" | "hh" => Some((LanguageFamily::Cpp, "cpp")),
+        "zig" => Some((LanguageFamily::Zig, "zig")),
+        _ => None,
+    }
+}
+
+fn has_any_marker(dir: &Path, markers: &[&str]) -> bool {
+    markers.iter().any(|m| dir.join(m).exists())
+}
+
+/// Walk upward from `target_file`'s parent directory to the nearest directory containing
+/// one of `markers`, clamped at `cwd` when `target_file` is inside `cwd`.
+fn find_project_root(target_file: &Path, cwd: &Path, markers: &[&str]) -> PathBuf {
+    let norm_cwd = canonicalize_or_normalize(cwd);
+    let norm_file = canonicalize_or_normalize(target_file);
+    let start_dir = norm_file
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| norm_cwd.clone());
+
+    let clamped_to_cwd = start_dir.starts_with(&norm_cwd);
+    let mut current = start_dir.as_path();
+
+    loop {
+        if has_any_marker(current, markers) {
+            return current.to_path_buf();
+        }
+        if clamped_to_cwd && current == norm_cwd.as_path() {
+            break;
+        }
+        match current.parent() {
+            Some(parent) if parent != current => current = parent,
+            _ => break,
+        }
+    }
+
+    if clamped_to_cwd {
+        norm_cwd
+    } else {
+        start_dir
+    }
+}
+
+fn find_local_executable(bin_dir: &Path, name: &str) -> Option<PathBuf> {
+    let direct = bin_dir.join(name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    #[cfg(windows)]
+    {
+        for ext in [".exe", ".cmd", ".bat"] {
+            let candidate = bin_dir.join(format!("{name}{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn collect_bundled_node_bin_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
+        for _ in 0..5 {
+            let Some(dir) = cur else { break };
+            let candidate = dir.join("node_modules").join(".bin");
+            if candidate.is_dir() && seen.insert(candidate.clone()) {
+                dirs.push(candidate);
+            }
+            cur = dir.parent();
+        }
+    }
+
+    if let Ok(proc_cwd) = std::env::current_dir() {
+        let candidate = proc_cwd.join("node_modules").join(".bin");
+        if candidate.is_dir() && seen.insert(candidate.clone()) {
+            dirs.push(candidate);
+        }
+    }
+
+    dirs
+}
+
+/// Locate the npm package directory owning a `tsc` launcher, if it lives in an npm layout.
+fn typescript_package_dir(tsc_path: &Path) -> Option<PathBuf> {
+    let real = std::fs::canonicalize(tsc_path).unwrap_or_else(|_| tsc_path.to_path_buf());
+    let mut candidates = Vec::new();
+
+    if let Some(parent) = real.parent() {
+        if parent.file_name().and_then(|n| n.to_str()) == Some("bin") {
+            if let Some(pkg) = parent.parent() {
+                candidates.push(pkg.to_path_buf());
+            }
+        }
+    }
+
+    if let Some(bin_dir) = tsc_path.parent() {
+        if let Some(nm) = bin_dir.parent() {
+            candidates.push(nm.join("typescript"));
+        }
+        candidates.push(bin_dir.join("node_modules").join("typescript"));
+    }
+
+    candidates
+        .into_iter()
+        .find(|dir| dir.join("package.json").is_file())
+}
+
+/// Check whether a `tsc` binary supports TypeScript 7+ native LSP (`tsc --lsp --stdio`).
+///
+/// TypeScript 7 removed `lib/tsserver.js` and exposes `--lsp --stdio` directly; earlier
+/// TypeScript releases reject `--lsp` with TS5023.
+async fn tsc_supports_lsp(tsc_path: &Path, root_dir: &Path) -> bool {
+    if let Some(pkg_dir) = typescript_package_dir(tsc_path) {
+        return !pkg_dir.join("lib").join("tsserver.js").exists();
+    }
+
+    let fut = Command::new(tsc_path)
+        .arg("--version")
+        .current_dir(root_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output();
+
+    match tokio::time::timeout(Duration::from_secs(3), fut).await {
+        Ok(Ok(output)) if output.status.success() => {
+            let text = String::from_utf8_lossy(&output.stdout);
+            parse_tsc_major_version(&text).is_some_and(|major| major >= 7)
+        }
+        _ => false,
+    }
+}
+
+fn parse_tsc_major_version(version_output: &str) -> Option<u32> {
+    for token in version_output.split_whitespace() {
+        if let Some((major_str, rest)) = token.split_once('.') {
+            if rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                if let Ok(major) = major_str.parse::<u32>() {
+                    return Some(major);
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn discover_candidates(
+    family: LanguageFamily,
+    root_dir: &Path,
+    cwd: &Path,
+) -> Vec<ServerCandidate> {
+    let mut candidates = Vec::new();
+    let mut seen_paths = HashSet::new();
+
+    let mut push_unique =
+        |server_id: &str, command: PathBuf, args: &[&str], init_options: Value, settings: Value| {
+            let dedup_key = canonicalize_or_normalize(&command);
+            if seen_paths.insert(dedup_key) {
+                candidates.push(ServerCandidate {
+                    server_id: server_id.to_string(),
+                    command,
+                    args: args.iter().map(|s| (*s).to_string()).collect(),
+                    init_options,
+                    settings,
+                });
+            }
+        };
+
+    match family {
+        LanguageFamily::TypeScript => {
+            // Collect local node_modules/.bin directories: project root, workspace cwd, then bundled fallback.
+            let mut local_bin_dirs = Vec::new();
+            let root_nm = root_dir.join("node_modules").join(".bin");
+            if root_nm.is_dir() {
+                local_bin_dirs.push(root_nm);
+            }
+            let cwd_nm = cwd.join("node_modules").join(".bin");
+            if cwd_nm.is_dir() && !local_bin_dirs.contains(&cwd_nm) {
+                local_bin_dirs.push(cwd_nm);
+            }
+            let bundled_bin_dirs = collect_bundled_node_bin_dirs();
+
+            let ts_ls_init = json!({ "hostInfo": "agy-devkit" });
+
+            // 1. Project-local binaries first.
+            for bin_dir in &local_bin_dirs {
+                if let Some(p) = find_local_executable(bin_dir, "tsgo") {
+                    push_unique("tsgo", p, &["--lsp", "--stdio"], json!({}), json!({}));
+                }
+                if let Some(p) = find_local_executable(bin_dir, "tsc") {
+                    if tsc_supports_lsp(&p, root_dir).await {
+                        push_unique("tsc-lsp", p, &["--lsp", "--stdio"], json!({}), json!({}));
+                    }
+                }
+                if let Some(p) = find_local_executable(bin_dir, "typescript-language-server") {
+                    push_unique(
+                        "typescript-language-server",
+                        p,
+                        &["--stdio"],
+                        ts_ls_init.clone(),
+                        json!({}),
+                    );
+                }
+            }
+
+            // 2. PATH binaries.
+            if let Ok(p) = which::which("tsgo") {
+                push_unique("tsgo", p, &["--lsp", "--stdio"], json!({}), json!({}));
+            }
+            if let Ok(p) = which::which("tsc") {
+                if tsc_supports_lsp(&p, root_dir).await {
+                    push_unique("tsc-lsp", p, &["--lsp", "--stdio"], json!({}), json!({}));
+                }
+            }
+            if let Ok(p) = which::which("typescript-language-server") {
+                push_unique(
+                    "typescript-language-server",
+                    p,
+                    &["--stdio"],
+                    ts_ls_init.clone(),
+                    json!({}),
+                );
+            }
+
+            // 3. Fallback: agy-devkit's own bundled node_modules/.bin (e.g. TS 7 `tsc`).
+            for bin_dir in &bundled_bin_dirs {
+                if let Some(p) = find_local_executable(bin_dir, "tsgo") {
+                    push_unique("tsgo", p, &["--lsp", "--stdio"], json!({}), json!({}));
+                }
+                if let Some(p) = find_local_executable(bin_dir, "tsc") {
+                    if tsc_supports_lsp(&p, root_dir).await {
+                        push_unique("tsc-lsp", p, &["--lsp", "--stdio"], json!({}), json!({}));
+                    }
+                }
+                if let Some(p) = find_local_executable(bin_dir, "typescript-language-server") {
+                    push_unique(
+                        "typescript-language-server",
+                        p,
+                        &["--stdio"],
+                        ts_ls_init.clone(),
+                        json!({}),
+                    );
+                }
+            }
+        }
+        LanguageFamily::Rust => {
+            if let Ok(p) = which::which("rust-analyzer") {
+                push_unique("rust-analyzer", p, &[], json!({}), json!({}));
+            }
+        }
+        LanguageFamily::Python => {
+            let mut venv_dirs = Vec::new();
+            for base in [root_dir, cwd] {
+                for rel in [
+                    ".venv/bin",
+                    ".venv/Scripts",
+                    "venv/bin",
+                    "venv/Scripts",
+                    ".env/bin",
+                    ".env/Scripts",
+                ] {
+                    let dir = base.join(rel);
+                    if dir.is_dir() && !venv_dirs.contains(&dir) {
+                        venv_dirs.push(dir);
+                    }
+                }
+            }
+
+            let basedpyright_settings = json!({
+                "basedpyright": {
+                    "analysis": {
+                        "autoSearchPaths": true,
+                        "diagnosticMode": "openFilesOnly",
+                        "useLibraryCodeForTypes": true
+                    }
+                }
+            });
+            let pyright_settings = json!({
+                "python": {
+                    "analysis": {
+                        "autoSearchPaths": true,
+                        "diagnosticMode": "openFilesOnly",
+                        "useLibraryCodeForTypes": true
+                    }
+                }
+            });
+
+            let specs: &[(&str, &str, &[&str], &Value)] = &[
+                (
+                    "basedpyright",
+                    "basedpyright-langserver",
+                    &["--stdio"],
+                    &basedpyright_settings,
+                ),
+                ("pyright", "pyright-langserver", &["--stdio"], &pyright_settings),
+                ("ty", "ty", &["server"], &Value::Null),
+            ];
+
+            for (id, bin, args, settings) in specs {
+                let effective_settings = if settings.is_null() {
+                    json!({})
+                } else {
+                    (*settings).clone()
+                };
+                for dir in &venv_dirs {
+                    if let Some(p) = find_local_executable(dir, bin) {
+                        push_unique(id, p, args, json!({}), effective_settings.clone());
+                    }
+                }
+                if let Ok(p) = which::which(bin) {
+                    push_unique(id, p, args, json!({}), effective_settings);
+                }
+            }
+        }
+        LanguageFamily::Go => {
+            for base in [root_dir, cwd] {
+                let dir = base.join("bin");
+                if let Some(p) = find_local_executable(&dir, "gopls") {
+                    push_unique("gopls", p, &["serve"], json!({}), json!({}));
+                }
+            }
+            if let Ok(p) = which::which("gopls") {
+                push_unique("gopls", p, &["serve"], json!({}), json!({}));
+            }
+        }
+        LanguageFamily::Cpp => {
+            if let Ok(p) = which::which("clangd") {
+                push_unique("clangd", p, &["--background-index"], json!({}), json!({}));
+            }
+        }
+        LanguageFamily::Zig => {
+            if let Ok(p) = which::which("zls") {
+                push_unique("zls", p, &[], json!({}), json!({}));
+            }
+        }
+    }
+
+    candidates
+}
+
+// =============================================================================
+// JSON-RPC 2.0 Content-Length Framing
+// =============================================================================
+
+/// Encode a JSON-RPC payload with an LSP `Content-Length` header.
+fn encode_lsp_frame(body: &[u8]) -> Vec<u8> {
+    let header = format!("Content-Length: {}\r\n\r\n", body.len());
+    let mut frame = Vec::with_capacity(header.len() + body.len());
+    frame.extend_from_slice(header.as_bytes());
+    frame.extend_from_slice(body);
+    frame
+}
+
+/// Read one `Content-Length`-framed LSP message from an async buffered reader.
+/// Returns `Ok(None)` on clean EOF before the start of a frame.
+async fn read_lsp_frame<R: AsyncBufRead + Unpin>(reader: &mut R) -> std::io::Result<Option<Vec<u8>>> {
+    let mut content_length: Option<usize> = None;
+    let mut saw_any_header = false;
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            if !saw_any_header && content_length.is_none() {
+                return Ok(None);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "Unexpected EOF while reading LSP headers",
+            ));
+        }
+
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            if let Some(len) = content_length {
+                if len > MAX_LSP_FRAME_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("LSP frame exceeds maximum size ({len} bytes)"),
+                    ));
+                }
+                let mut body = vec![0u8; len];
+                reader.read_exact(&mut body).await?;
+                return Ok(Some(body));
+            }
+            // Ignore leading blank lines or non-protocol lines before a real header block.
+            saw_any_header = false;
+            continue;
+        }
+
+        saw_any_header = true;
+        if let Some((name, value)) = trimmed.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                let parsed = value.trim().parse::<usize>().map_err(|err| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("Invalid Content-Length header '{}': {err}", value.trim()),
+                    )
+                })?;
+                content_length = Some(parsed);
+            }
+        }
+    }
+}
+
+async fn write_json_message(writer: &Arc<Mutex<ChildStdin>>, message: &Value) -> DevkitResult<()> {
+    let body = serde_json::to_vec(message)?;
+    let frame = encode_lsp_frame(&body);
+    let mut guard = writer.lock().await;
+    guard
+        .write_all(&frame)
+        .await
+        .map_err(|err| DevkitError::External(format!("Failed writing to LSP stdin: {err}")))?;
+    guard
+        .flush()
+        .await
+        .map_err(|err| DevkitError::External(format!("Failed flushing LSP stdin: {err}")))?;
+    Ok(())
+}
+
+// =============================================================================
+// LSP Client & Manager Pool
+// =============================================================================
+
+#[derive(Debug, Clone)]
+struct RpcError {
+    code: i64,
+    message: String,
+    data: Option<Value>,
+}
+
+impl fmt::Display for RpcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "LSP error {}: {}", self.code, self.message)
+    }
+}
+
+impl RpcError {
+    fn is_method_not_found(&self) -> bool {
+        let lower = self.message.to_ascii_lowercase();
+        self.code == -32601
+            || lower.contains("method not found")
+            || lower.contains("unhandled method")
+            || lower.contains("not supported")
+    }
+
+    fn is_content_modified(&self) -> bool {
+        self.code == -32801
+    }
+
+    fn should_retrigger_diagnostic_pull(&self) -> bool {
+        if self.code == -32801 {
+            return true;
+        }
+        if self.code == -32802 {
+            let explicitly_false = self
+                .data
+                .as_ref()
+                .and_then(|d| d.get("retriggerRequest"))
+                .and_then(Value::as_bool)
+                == Some(false);
+            return !explicitly_false;
+        }
+        false
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PublishedDiagnosticsRecord {
+    diagnostics: Vec<Diagnostic>,
+    version: Option<i32>,
+    revision: u64,
+}
+
+#[derive(Debug, Default)]
+struct DiagnosticsStore {
+    revision: u64,
+    published: HashMap<String, PublishedDiagnosticsRecord>,
+    pulled: HashMap<String, Vec<Diagnostic>>,
+}
+
+#[derive(Debug, Clone)]
+struct OpenDocState {
+    path: PathBuf,
+    language_id: String,
+    version: i32,
+    content_hash: [u8; 32],
+}
+
+type RpcResponseTx = oneshot::Sender<Result<Value, RpcError>>;
+type PendingRequestMap = HashMap<i64, RpcResponseTx>;
+type ClientKey = (String, PathBuf);
+type StartLockMap = HashMap<ClientKey, Arc<Mutex<()>>>;
+
+struct LspClient {
+    server_id: String,
+    command_display: String,
+    root_dir: PathBuf,
+    language_family: LanguageFamily,
+    writer: Arc<Mutex<ChildStdin>>,
+    child: Mutex<Child>,
+    next_id: AtomicI64,
+    pending: Arc<Mutex<PendingRequestMap>>,
+    diagnostics: Arc<Mutex<DiagnosticsStore>>,
+    diagnostics_notify: Arc<Notify>,
+    open_docs: Mutex<HashMap<String, OpenDocState>>,
+    server_capabilities: RwLock<Value>,
+    dynamic_capabilities: Arc<Mutex<HashMap<String, String>>>,
+    active_progress: Arc<Mutex<HashSet<String>>>,
+    progress_notify: Arc<Notify>,
+    alive: Arc<AtomicBool>,
+    reader_task: std::sync::Mutex<Option<JoinHandle<()>>>,
+    stderr_task: std::sync::Mutex<Option<JoinHandle<()>>>,
+    stderr_tail: Arc<Mutex<String>>,
+    settings: Value,
+}
+
+impl Drop for LspClient {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        if let Some(handle) = self
+            .reader_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+        if let Some(handle) = self
+            .stderr_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+    }
+}
+
+impl fmt::Debug for LspClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LspClient")
+            .field("server_id", &self.server_id)
+            .field("command", &self.command_display)
+            .field("root_dir", &self.root_dir)
+            .field("language_family", &self.language_family)
+            .field("alive", &self.alive.load(Ordering::Acquire))
+            .finish()
+    }
+}
+
+impl LspClient {
+    async fn spawn_and_initialize(
+        candidate: &ServerCandidate,
+        root_dir: &Path,
+        family: LanguageFamily,
+        cancel: &CancellationToken,
+    ) -> DevkitResult<Arc<Self>> {
+        let mut child = Command::new(&candidate.command)
+            .args(&candidate.args)
+            .current_dir(root_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|err| {
+                DevkitError::Unavailable(format!(
+                    "Failed to spawn LSP server '{}' ({}): {err}",
+                    candidate.server_id,
+                    candidate.command.display()
+                ))
+            })?;
+
+        let stdin = child.stdin.take().ok_or_else(|| {
+            DevkitError::Internal("LSP child stdin pipe was not captured.".to_string())
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            DevkitError::Internal("LSP child stdout pipe was not captured.".to_string())
+        })?;
+        let stderr = child.stderr.take();
+
+        let writer = Arc::new(Mutex::new(stdin));
+        let pending: Arc<Mutex<PendingRequestMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let diagnostics = Arc::new(Mutex::new(DiagnosticsStore::default()));
+        let diagnostics_notify = Arc::new(Notify::new());
+        let dynamic_capabilities = Arc::new(Mutex::new(HashMap::new()));
+        let active_progress = Arc::new(Mutex::new(HashSet::new()));
+        let progress_notify = Arc::new(Notify::new());
+        let alive = Arc::new(AtomicBool::new(true));
+        let stderr_tail = Arc::new(Mutex::new(String::new()));
+
+        let stderr_task = stderr.map(|err_stream| {
+            let tail = Arc::clone(&stderr_tail);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(err_stream);
+                let mut buf = [0u8; 1024];
+                loop {
+                    match reader.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let chunk = String::from_utf8_lossy(&buf[..n]);
+                            let mut guard = tail.lock().await;
+                            guard.push_str(&chunk);
+                            if guard.len() > STDERR_TAIL_LIMIT {
+                                let trim_from = guard.len() - STDERR_TAIL_LIMIT;
+                                let mut boundary = trim_from;
+                                while boundary < guard.len() && !guard.is_char_boundary(boundary) {
+                                    boundary += 1;
+                                }
+                                guard.drain(..boundary);
+                            }
+                        }
+                    }
+                }
+            })
+        });
+
+        let root_uri = path_to_url(root_dir)?;
+        let root_name = root_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("workspace")
+            .to_string();
+
+        let reader_handle = {
+            let writer = Arc::clone(&writer);
+            let pending = Arc::clone(&pending);
+            let diagnostics = Arc::clone(&diagnostics);
+            let diagnostics_notify = Arc::clone(&diagnostics_notify);
+            let dynamic_capabilities = Arc::clone(&dynamic_capabilities);
+            let active_progress = Arc::clone(&active_progress);
+            let progress_notify = Arc::clone(&progress_notify);
+            let alive = Arc::clone(&alive);
+            let stderr_tail = Arc::clone(&stderr_tail);
+            let settings = candidate.settings.clone();
+            let root_uri_str = root_uri.as_str().to_string();
+            let root_name = root_name.clone();
+
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stdout);
+                loop {
+                    let frame = match read_lsp_frame(&mut reader).await {
+                        Ok(Some(bytes)) => bytes,
+                        Ok(None) => break,
+                        Err(_) => break,
+                    };
+
+                    let msg: Value = match serde_json::from_slice(&frame) {
+                        Ok(v) => v,
+                        Err(_) => continue,
+                    };
+
+                    // Disambiguate on `method` FIRST: server request IDs live in their own
+                    // ID space and can collide with our pending client request IDs.
+                    if let Some(method) = msg.get("method").and_then(Value::as_str) {
+                        if let Some(req_id) = msg.get("id").filter(|v| !v.is_null()).cloned() {
+                            let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                            handle_server_request(
+                                &writer,
+                                &dynamic_capabilities,
+                                &settings,
+                                &root_uri_str,
+                                &root_name,
+                                req_id,
+                                method,
+                                params,
+                            )
+                            .await;
+                        } else {
+                            let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                            handle_server_notification(
+                                &diagnostics,
+                                &diagnostics_notify,
+                                &active_progress,
+                                &progress_notify,
+                                method,
+                                params,
+                            )
+                            .await;
+                        }
+                    } else if let Some(id_val) = msg.get("id") {
+                        let maybe_id = id_val
+                            .as_i64()
+                            .or_else(|| id_val.as_str().and_then(|s| s.parse::<i64>().ok()));
+                        if let Some(id) = maybe_id {
+                            if let Some(tx) = pending.lock().await.remove(&id) {
+                                if let Some(err_obj) = msg.get("error").filter(|v| !v.is_null()) {
+                                    let code = err_obj
+                                        .get("code")
+                                        .and_then(Value::as_i64)
+                                        .unwrap_or(-32603);
+                                    let message = err_obj
+                                        .get("message")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("Unknown LSP error")
+                                        .to_string();
+                                    let data = err_obj.get("data").cloned();
+                                    let _ = tx.send(Err(RpcError {
+                                        code,
+                                        message,
+                                        data,
+                                    }));
+                                } else {
+                                    let result =
+                                        msg.get("result").cloned().unwrap_or(Value::Null);
+                                    let _ = tx.send(Ok(result));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let tail_text = stderr_tail.lock().await.trim().to_string();
+                let exit_msg = if tail_text.is_empty() {
+                    "LSP server connection closed unexpectedly.".to_string()
+                } else {
+                    format!("LSP server connection closed: {tail_text}")
+                };
+
+                {
+                    let mut pending_guard = pending.lock().await;
+                    alive.store(false, Ordering::Release);
+                    for (_, tx) in pending_guard.drain() {
+                        let _ = tx.send(Err(RpcError {
+                            code: -32099,
+                            message: exit_msg.clone(),
+                            data: None,
+                        }));
+                    }
+                }
+                diagnostics_notify.notify_waiters();
+                progress_notify.notify_waiters();
+            })
+        };
+
+        let client = Arc::new(Self {
+            server_id: candidate.server_id.clone(),
+            command_display: candidate.command.display().to_string(),
+            root_dir: root_dir.to_path_buf(),
+            language_family: family,
+            writer,
+            child: Mutex::new(child),
+            next_id: AtomicI64::new(1),
+            pending,
+            diagnostics,
+            diagnostics_notify,
+            open_docs: Mutex::new(HashMap::new()),
+            server_capabilities: RwLock::new(json!({})),
+            dynamic_capabilities,
+            active_progress,
+            progress_notify,
+            alive,
+            reader_task: std::sync::Mutex::new(Some(reader_handle)),
+            stderr_task: std::sync::Mutex::new(stderr_task),
+            stderr_tail,
+            settings: candidate.settings.clone(),
+        });
+
+        let init_params = json!({
+            "processId": std::process::id(),
+            "rootUri": root_uri.as_str(),
+            "rootPath": root_dir.to_string_lossy(),
+            "workspaceFolders": [{
+                "uri": root_uri.as_str(),
+                "name": root_name,
+            }],
+            "capabilities": {
+                "textDocument": {
+                    "synchronization": {
+                        "dynamicRegistration": false,
+                        "willSave": false,
+                        "willSaveWaitUntil": false,
+                        "didSave": true
+                    },
+                    "hover": {
+                        "dynamicRegistration": false,
+                        "contentFormat": ["markdown", "plaintext"]
+                    },
+                    "definition": {
+                        "dynamicRegistration": false,
+                        "linkSupport": true
+                    },
+                    "typeDefinition": {
+                        "dynamicRegistration": false,
+                        "linkSupport": true
+                    },
+                    "implementation": {
+                        "dynamicRegistration": false,
+                        "linkSupport": true
+                    },
+                    "references": {
+                        "dynamicRegistration": false
+                    },
+                    "documentSymbol": {
+                        "dynamicRegistration": false,
+                        "hierarchicalDocumentSymbolSupport": true
+                    },
+                    "callHierarchy": {
+                        "dynamicRegistration": false
+                    },
+                    "rename": {
+                        "dynamicRegistration": false,
+                        "prepareSupport": true
+                    },
+                    "publishDiagnostics": {
+                        "relatedInformation": true,
+                        "versionSupport": true,
+                        "codeDescriptionSupport": true,
+                        "dataSupport": true
+                    },
+                    "diagnostic": {
+                        "dynamicRegistration": true,
+                        "relatedDocumentSupport": false
+                    }
+                },
+                "workspace": {
+                    "applyEdit": false,
+                    "workspaceEdit": {
+                        "documentChanges": true,
+                        "resourceOperations": ["create", "rename", "delete"],
+                        "failureHandling": "abort"
+                    },
+                    "configuration": true,
+                    "workspaceFolders": true,
+                    "symbol": {
+                        "dynamicRegistration": false
+                    }
+                },
+                "window": {
+                    "workDoneProgress": true
+                }
+            },
+            "initializationOptions": candidate.init_options
+        });
+
+        let init_res = client
+            .request_raw("initialize", init_params, INITIALIZE_TIMEOUT, cancel)
+            .await;
+
+        match init_res {
+            Ok(result) => {
+                let caps = result
+                    .get("capabilities")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                *client.server_capabilities.write().await = caps;
+                if let Err(err) = client.notify("initialized", json!({})).await {
+                    client.shutdown().await;
+                    return Err(err);
+                }
+                let _ = client
+                    .notify(
+                        "workspace/didChangeConfiguration",
+                        json!({ "settings": client.settings }),
+                    )
+                    .await;
+                Ok(client)
+            }
+            Err(err) => {
+                client.shutdown().await;
+                Err(err)
+            }
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    async fn notify(&self, method: &str, params: Value) -> DevkitResult<()> {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params
+        });
+        write_json_message(&self.writer, &msg).await
+    }
+
+    async fn request_rpc(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<Result<Value, RpcError>, DevkitError> {
+        if cancel.is_cancelled() {
+            return Err(DevkitError::Cancelled(format!("LSP '{method}' cancelled.")));
+        }
+
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut pending_guard = self.pending.lock().await;
+            if !self.is_alive() {
+                drop(pending_guard);
+                let tail = self.stderr_tail.lock().await.trim().to_string();
+                return Err(DevkitError::External(if tail.is_empty() {
+                    format!("LSP server '{}' is no longer running.", self.server_id)
+                } else {
+                    format!("LSP server '{}' exited: {tail}", self.server_id)
+                }));
+            }
+            pending_guard.insert(id, tx);
+        }
+
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params
+        });
+
+        if let Err(err) = write_json_message(&self.writer, &msg).await {
+            self.pending.lock().await.remove(&id);
+            return Err(err);
+        }
+
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                self.pending.lock().await.remove(&id);
+                let _ = self.notify("$/cancelRequest", json!({ "id": id })).await;
+                Err(DevkitError::Cancelled(format!("LSP '{method}' cancelled.")))
+            }
+            res = rx => {
+                match res {
+                    Ok(rpc_res) => Ok(rpc_res),
+                    Err(_) => Err(DevkitError::External(format!(
+                        "LSP server '{}' closed while handling '{method}'.",
+                        self.server_id
+                    ))),
+                }
+            }
+            _ = tokio::time::sleep(timeout) => {
+                self.pending.lock().await.remove(&id);
+                let _ = self.notify("$/cancelRequest", json!({ "id": id })).await;
+                Err(DevkitError::External(format!(
+                    "LSP request '{method}' on '{}' timed out after {}s.",
+                    self.server_id,
+                    timeout.as_secs()
+                )))
+            }
+        }
+    }
+
+    async fn request_raw(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> DevkitResult<Value> {
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            match self.request_rpc(method, params.clone(), timeout, cancel).await? {
+                Ok(val) => return Ok(val),
+                Err(rpc_err)
+                    if rpc_err.is_content_modified() && method != "shutdown" && attempts < 3 =>
+                {
+                    tokio::select! {
+                        _ = cancel.cancelled() => {
+                            return Err(DevkitError::Cancelled(format!("LSP '{method}' cancelled.")));
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                    }
+                }
+                Err(rpc_err) => {
+                    return Err(DevkitError::External(format!(
+                        "{} ({}): {}",
+                        self.server_id, method, rpc_err
+                    )));
+                }
+            }
+        }
+    }
+
+    async fn supports_capability(&self, cap_key: &str, dynamic_method: &str) -> bool {
+        let static_supported = {
+            let caps = self.server_capabilities.read().await;
+            match caps.get(cap_key) {
+                Some(Value::Bool(b)) => *b,
+                Some(Value::Null) | None => false,
+                Some(_) => true,
+            }
+        };
+        if static_supported {
+            return true;
+        }
+        let dyn_caps = self.dynamic_capabilities.lock().await;
+        dyn_caps.values().any(|m| m == dynamic_method)
+    }
+
+    async fn supports_pull_diagnostics(&self) -> bool {
+        self.supports_capability("diagnosticProvider", "textDocument/diagnostic")
+            .await
+    }
+
+    async fn save_includes_text(&self) -> bool {
+        let caps = self.server_capabilities.read().await;
+        caps.get("textDocumentSync")
+            .and_then(|sync| sync.get("save"))
+            .and_then(|save| save.get("includeText"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    async fn wait_for_progress_idle(&self, budget: Duration, cancel: &CancellationToken) {
+        let deadline = Instant::now() + budget;
+        loop {
+            let notified = self.progress_notify.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+
+            let is_busy = !self.active_progress.lock().await.is_empty();
+            if !is_busy || !self.is_alive() {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = &mut notified => {}
+                _ = tokio::time::sleep(remaining) => return,
+            }
+        }
+    }
+
+    /// Ensure `file_path` is open and synchronized with its current disk content.
+    /// Returns `(uri, version, changed_or_opened)`.
+    async fn sync_file_from_disk(
+        &self,
+        file_path: &Path,
+        language_id: &str,
+        force_republish: bool,
+    ) -> DevkitResult<(Url, i32, bool)> {
+        let content = tokio::fs::read_to_string(file_path).await.map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                DevkitError::NotFound(format!("File not found: {}", file_path.display()))
+            } else {
+                DevkitError::Io(err)
+            }
+        })?;
+        self.sync_file_content(file_path, language_id, &content, force_republish)
+            .await
+    }
+
+    /// Push explicit in-memory text for `file_path` to the LSP (`didOpen` or `didChange`).
+    async fn sync_file_content(
+        &self,
+        file_path: &Path,
+        language_id: &str,
+        content: &str,
+        force_republish: bool,
+    ) -> DevkitResult<(Url, i32, bool)> {
+        let uri = path_to_url(file_path)?;
+        let key = uri_norm_key(&uri);
+        let hash = sha256_bytes(content);
+
+        let mut docs = self.open_docs.lock().await;
+        if let Some(existing) = docs.get_mut(&key) {
+            if existing.content_hash == hash && !force_republish {
+                return Ok((uri, existing.version, false));
+            }
+            existing.version += 1;
+            let version = existing.version;
+            existing.content_hash = hash;
+            drop(docs);
+
+            {
+                let mut store = self.diagnostics.lock().await;
+                store.published.remove(&key);
+                store.pulled.remove(&key);
+            }
+
+            self.notify(
+                "textDocument/didChange",
+                json!({
+                    "textDocument": { "uri": uri.as_str(), "version": version },
+                    "contentChanges": [{ "text": content }]
+                }),
+            )
+            .await?;
+
+            let save_params = if self.save_includes_text().await {
+                json!({ "textDocument": { "uri": uri.as_str() }, "text": content })
+            } else {
+                json!({ "textDocument": { "uri": uri.as_str() } })
+            };
+            let _ = self.notify("textDocument/didSave", save_params).await;
+
+            Ok((uri, version, true))
+        } else {
+            let version = 1;
+            docs.insert(
+                key,
+                OpenDocState {
+                    path: file_path.to_path_buf(),
+                    language_id: language_id.to_string(),
+                    version,
+                    content_hash: hash,
+                },
+            );
+            drop(docs);
+
+            self.notify(
+                "textDocument/didOpen",
+                json!({
+                    "textDocument": {
+                        "uri": uri.as_str(),
+                        "languageId": language_id,
+                        "version": version,
+                        "text": content
+                    }
+                }),
+            )
+            .await?;
+
+            Ok((uri, version, true))
+        }
+    }
+
+    /// Reconcile every already-open document against current disk contents so external
+    /// edits (`block_edit`, `ast_edit`, or user writes) are never shadowed by stale overlays.
+    async fn reconcile_open_docs(&self, exclude_key: Option<&str>) {
+        let snapshot: Vec<(String, PathBuf, String, [u8; 32])> = {
+            let docs = self.open_docs.lock().await;
+            docs.iter()
+                .filter(|(k, _)| exclude_key != Some(k.as_str()))
+                .map(|(k, v)| (k.clone(), v.path.clone(), v.language_id.clone(), v.content_hash))
+                .collect()
+        };
+
+        for (key, path, language_id, prev_hash) in snapshot {
+            match tokio::fs::read_to_string(&path).await {
+                Ok(content) => {
+                    if sha256_bytes(&content) != prev_hash {
+                        let _ = self
+                            .sync_file_content(&path, &language_id, &content, false)
+                            .await;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    if let Ok(uri) = path_to_url(&path) {
+                        let _ = self
+                            .notify(
+                                "textDocument/didClose",
+                                json!({ "textDocument": { "uri": uri.as_str() } }),
+                            )
+                            .await;
+                    }
+                    self.open_docs.lock().await.remove(&key);
+                    let mut store = self.diagnostics.lock().await;
+                    store.published.remove(&key);
+                    store.pulled.remove(&key);
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// Close any open document at or under `target_path` (`didClose`) and clear its diagnostics.
+    async fn close_open_docs_under(&self, target_path: &Path) {
+        let norm_target = canonicalize_or_normalize(target_path);
+        let to_close: Vec<(String, PathBuf)> = {
+            let mut docs = self.open_docs.lock().await;
+            let keys: Vec<String> = docs
+                .iter()
+                .filter(|(_, state)| {
+                    let norm_doc = canonicalize_or_normalize(&state.path);
+                    norm_doc == norm_target || norm_doc.starts_with(&norm_target)
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            let mut removed = Vec::with_capacity(keys.len());
+            for k in keys {
+                if let Some(state) = docs.remove(&k) {
+                    removed.push((k, state.path));
+                }
+            }
+            removed
+        };
+
+        if to_close.is_empty() {
+            return;
+        }
+
+        {
+            let mut store = self.diagnostics.lock().await;
+            for (key, _) in &to_close {
+                store.published.remove(key);
+                store.pulled.remove(key);
+            }
+        }
+
+        for (_, path) in to_close {
+            if let Ok(uri) = path_to_url(&path) {
+                let _ = self
+                    .notify(
+                        "textDocument/didClose",
+                        json!({ "textDocument": { "uri": uri.as_str() } }),
+                    )
+                    .await;
+            }
+        }
+    }
+
+    async fn diagnostics_revision(&self) -> u64 {
+        self.diagnostics.lock().await.revision
+    }
+
+    async fn fetch_diagnostics(
+        &self,
+        uri: &Url,
+        expected_version: i32,
+        min_revision: u64,
+        cancel: &CancellationToken,
+    ) -> DevkitResult<Vec<Diagnostic>> {
+        let key = uri_norm_key(uri);
+
+        // Prefer LSP 3.17 pull diagnostics when advertised (e.g. TypeScript 7 `tsc --lsp` / `tsgo`).
+        if self.supports_pull_diagnostics().await {
+            self.wait_for_progress_idle(PROGRESS_WAIT_TIMEOUT, cancel)
+                .await;
+
+            let deadline = Instant::now() + DIAGNOSTICS_WAIT_TIMEOUT;
+            let mut pull_fallback = false;
+            loop {
+                if cancel.is_cancelled() {
+                    return Err(DevkitError::Cancelled("diagnostics cancelled.".to_string()));
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+
+                match self
+                    .request_rpc(
+                        "textDocument/diagnostic",
+                        json!({ "textDocument": { "uri": uri.as_str() } }),
+                        remaining,
+                        cancel,
+                    )
+                    .await?
+                {
+                    Ok(report) => {
+                        if report.is_null() {
+                            pull_fallback = true;
+                            break;
+                        }
+                        let kind = report.get("kind").and_then(Value::as_str).unwrap_or("");
+                        if kind == "full" {
+                            let items_val =
+                                report.get("items").cloned().unwrap_or_else(|| json!([]));
+                            let pulled: Vec<Diagnostic> =
+                                serde_json::from_value(items_val).unwrap_or_default();
+                            let merged = {
+                                let mut store = self.diagnostics.lock().await;
+                                store.pulled.insert(key.clone(), pulled.clone());
+                                let published = store
+                                    .published
+                                    .get(&key)
+                                    .map(|r| r.diagnostics.clone())
+                                    .unwrap_or_default();
+                                merge_diagnostics(pulled, published)
+                            };
+                            return Ok(merged);
+                        } else if kind == "unchanged" {
+                            let store = self.diagnostics.lock().await;
+                            let pulled = store.pulled.get(&key).cloned().unwrap_or_default();
+                            let published = store
+                                .published
+                                .get(&key)
+                                .map(|r| r.diagnostics.clone())
+                                .unwrap_or_default();
+                            return Ok(merge_diagnostics(pulled, published));
+                        } else {
+                            pull_fallback = true;
+                            break;
+                        }
+                    }
+                    Err(rpc_err) if rpc_err.should_retrigger_diagnostic_pull() => {
+                        tokio::select! {
+                            _ = cancel.cancelled() => {
+                                return Err(DevkitError::Cancelled("diagnostics cancelled.".to_string()));
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                        }
+                    }
+                    Err(rpc_err) if rpc_err.is_method_not_found() => {
+                        pull_fallback = true;
+                        break;
+                    }
+                    Err(rpc_err) => {
+                        return Err(DevkitError::External(format!(
+                            "{} (textDocument/diagnostic): {rpc_err}",
+                            self.server_id
+                        )));
+                    }
+                }
+            }
+
+            if !pull_fallback {
+                let store = self.diagnostics.lock().await;
+                if let Some(rec) = store.published.get(&key) {
+                    return Ok(rec.diagnostics.clone());
+                }
+                if let Some(pulled) = store.pulled.get(&key) {
+                    return Ok(pulled.clone());
+                }
+                return Ok(Vec::new());
+            }
+        }
+
+        // Push diagnostics (`textDocument/publishDiagnostics`) wait with settle window.
+        let deadline = Instant::now() + DIAGNOSTICS_WAIT_TIMEOUT;
+        let mut last_seen_rev: Option<u64> = None;
+        let mut settled_since: Option<Instant> = None;
+
+        loop {
+            if cancel.is_cancelled() {
+                return Err(DevkitError::Cancelled("diagnostics cancelled.".to_string()));
+            }
+
+            let notified = self.diagnostics_notify.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+
+            if !self.is_alive() {
+                let store = self.diagnostics.lock().await;
+                return Ok(store
+                    .published
+                    .get(&key)
+                    .map(|r| r.diagnostics.clone())
+                    .unwrap_or_default());
+            }
+
+            let maybe_record = {
+                let store = self.diagnostics.lock().await;
+                store.published.get(&key).cloned()
+            };
+
+            if let Some(record) = maybe_record {
+                if record.revision > min_revision {
+                    if record.version == Some(expected_version) {
+                        return Ok(record.diagnostics);
+                    }
+                    let now = Instant::now();
+                    if last_seen_rev != Some(record.revision) {
+                        last_seen_rev = Some(record.revision);
+                        settled_since = Some(now);
+                    } else if let Some(since) = settled_since {
+                        if now.duration_since(since) >= DIAGNOSTICS_SETTLE_WINDOW {
+                            return Ok(record.diagnostics);
+                        }
+                    }
+                }
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                let store = self.diagnostics.lock().await;
+                return Ok(store
+                    .published
+                    .get(&key)
+                    .map(|r| r.diagnostics.clone())
+                    .unwrap_or_default());
+            }
+
+            let sleep_dur = match settled_since {
+                Some(since) => {
+                    let settle_rem = DIAGNOSTICS_SETTLE_WINDOW
+                        .saturating_sub(now.duration_since(since));
+                    settle_rem.min(deadline.saturating_duration_since(now))
+                }
+                None => Duration::from_millis(100).min(deadline.saturating_duration_since(now)),
+            };
+
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    return Err(DevkitError::Cancelled("diagnostics cancelled.".to_string()));
+                }
+                _ = &mut notified => {}
+                _ = tokio::time::sleep(sleep_dur) => {}
+            }
+        }
+    }
+
+    async fn capability_summary(&self) -> Vec<&'static str> {
+        let caps = self.server_capabilities.read().await;
+        let checks = [
+            ("definitionProvider", "definition"),
+            ("typeDefinitionProvider", "type_definition"),
+            ("implementationProvider", "implementation"),
+            ("referencesProvider", "references"),
+            ("hoverProvider", "hover"),
+            ("documentSymbolProvider", "document_symbols"),
+            ("workspaceSymbolProvider", "workspace_symbols"),
+            ("callHierarchyProvider", "call_hierarchy"),
+            ("renameProvider", "rename"),
+            ("diagnosticProvider", "pull_diagnostics"),
+        ];
+        let mut out = Vec::new();
+        for (key, label) in checks {
+            let supported = match caps.get(key) {
+                Some(Value::Bool(b)) => *b,
+                Some(Value::Null) | None => false,
+                Some(_) => true,
+            };
+            if supported {
+                out.push(label);
+            }
+        }
+        out
+    }
+
+    async fn shutdown(&self) {
+        if self.is_alive() {
+            let cancel = CancellationToken::new();
+            let _ = self
+                .request_rpc("shutdown", Value::Null, SHUTDOWN_TIMEOUT, &cancel)
+                .await;
+            let _ = self.notify("exit", Value::Null).await;
+        }
+
+        self.alive.store(false, Ordering::Release);
+
+        {
+            let mut child = self.child.lock().await;
+            let exited = tokio::time::timeout(EXIT_WAIT_TIMEOUT, child.wait())
+                .await
+                .is_ok();
+            if !exited {
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(EXIT_WAIT_TIMEOUT, child.wait()).await;
+            }
+        }
+
+        if let Some(handle) = self
+            .reader_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+        if let Some(handle) = self
+            .stderr_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_server_request(
+    writer: &Arc<Mutex<ChildStdin>>,
+    dynamic_capabilities: &Arc<Mutex<HashMap<String, String>>>,
+    settings: &Value,
+    root_uri: &str,
+    root_name: &str,
+    id: Value,
+    method: &str,
+    params: Value,
+) {
+    let response = match method {
+        "workspace/configuration" => {
+            let items = params
+                .get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let results: Vec<Value> = if items.is_empty() {
+                vec![json!({})]
+            } else {
+                items
+                    .into_iter()
+                    .map(|item| {
+                        let section = item.get("section").and_then(Value::as_str).unwrap_or("");
+                        if section.is_empty() {
+                            if settings.is_object() {
+                                settings.clone()
+                            } else {
+                                json!({})
+                            }
+                        } else {
+                            settings
+                                .get(section)
+                                .cloned()
+                                .unwrap_or_else(|| json!({}))
+                        }
+                    })
+                    .collect()
+            };
+            json!({ "jsonrpc": "2.0", "id": id, "result": results })
+        }
+        "workspace/workspaceFolders" => {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": [{ "uri": root_uri, "name": root_name }]
+            })
+        }
+        "client/registerCapability" => {
+            if let Some(regs) = params.get("registrations").and_then(Value::as_array) {
+                let mut guard = dynamic_capabilities.lock().await;
+                for reg in regs {
+                    if let (Some(reg_id), Some(reg_method)) = (
+                        reg.get("id").and_then(Value::as_str),
+                        reg.get("method").and_then(Value::as_str),
+                    ) {
+                        guard.insert(reg_id.to_string(), reg_method.to_string());
+                    }
+                }
+            }
+            json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null })
+        }
+        "client/unregisterCapability" => {
+            let unregs = params
+                .get("unregisterations")
+                .or_else(|| params.get("unregistrations"))
+                .and_then(Value::as_array);
+            if let Some(unregs) = unregs {
+                let mut guard = dynamic_capabilities.lock().await;
+                for reg in unregs {
+                    if let Some(reg_id) = reg.get("id").and_then(Value::as_str) {
+                        guard.remove(reg_id);
+                    }
+                }
+            }
+            json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null })
+        }
+        "window/workDoneProgress/create"
+        | "window/showMessageRequest"
+        | "workspace/semanticTokens/refresh"
+        | "workspace/inlayHint/refresh"
+        | "workspace/codeLens/refresh"
+        | "workspace/codeAction/refresh"
+        | "workspace/inlineValue/refresh"
+        | "workspace/foldingRange/refresh"
+        | "workspace/diagnostic/refresh" => {
+            json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null })
+        }
+        "window/showDocument" => {
+            json!({ "jsonrpc": "2.0", "id": id, "result": { "success": false } })
+        }
+        "workspace/applyEdit" => {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "applied": false, "failureReason": "Client manages workspace edits explicitly" }
+            })
+        }
+        _ => {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("Method not found: {method}") }
+            })
+        }
+    };
+
+    // Spawn the response write so the reader loop never stalls on stdin backpressure.
+    let writer = Arc::clone(writer);
+    tokio::spawn(async move {
+        let _ = write_json_message(&writer, &response).await;
+    });
+}
+
+async fn handle_server_notification(
+    diagnostics: &Arc<Mutex<DiagnosticsStore>>,
+    diagnostics_notify: &Arc<Notify>,
+    active_progress: &Arc<Mutex<HashSet<String>>>,
+    progress_notify: &Arc<Notify>,
+    method: &str,
+    params: Value,
+) {
+    match method {
+        "textDocument/publishDiagnostics" => {
+            if let Ok(parsed) = serde_json::from_value::<PublishDiagnosticsParams>(params) {
+                let key = uri_norm_key(&parsed.uri);
+                let mut store = diagnostics.lock().await;
+                store.revision += 1;
+                let rev = store.revision;
+                store.published.insert(
+                    key,
+                    PublishedDiagnosticsRecord {
+                        diagnostics: parsed.diagnostics,
+                        version: parsed.version,
+                        revision: rev,
+                    },
+                );
+                drop(store);
+                diagnostics_notify.notify_waiters();
+            }
+        }
+        "$/progress" => {
+            let token = params
+                .get("token")
+                .map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .unwrap_or_default();
+            let kind = params
+                .get("value")
+                .and_then(|v| v.get("kind"))
+                .and_then(Value::as_str);
+            match kind {
+                Some("begin") => {
+                    active_progress.lock().await.insert(token);
+                }
+                Some("end") => {
+                    let mut guard = active_progress.lock().await;
+                    guard.remove(&token);
+                    let empty = guard.is_empty();
+                    drop(guard);
+                    if empty {
+                        progress_notify.notify_waiters();
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Shared pool of running language server processes across workspace handles.
+pub struct LspManager {
+    clients: RwLock<HashMap<ClientKey, Arc<LspClient>>>,
+    start_locks: Mutex<StartLockMap>,
+    shutting_down: AtomicBool,
+}
+
+impl Default for LspManager {
+    fn default() -> Self {
+        Self {
+            clients: RwLock::new(HashMap::new()),
+            start_locks: Mutex::new(HashMap::new()),
+            shutting_down: AtomicBool::new(false),
+        }
+    }
+}
+
+impl fmt::Debug for LspManager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LspManager").finish()
+    }
+}
+
+impl LspManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    async fn get_or_start_for_family(
+        &self,
+        family: LanguageFamily,
+        root_dir: &Path,
+        cwd: &Path,
+        cancel: &CancellationToken,
+    ) -> DevkitResult<Arc<LspClient>> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(DevkitError::Cancelled(
+                "LSP manager is shutting down.".to_string(),
+            ));
+        }
+
+        let norm_root = canonicalize_or_normalize(root_dir);
+        let key = (family.id().to_string(), norm_root.clone());
+
+        // Fast path: check existing live client.
+        if let Some(existing) = self.clients.read().await.get(&key).cloned() {
+            if existing.is_alive() {
+                return Ok(existing);
+            }
+        }
+
+        // Serialize cold-start per (language_family, root_dir), respecting cancellation.
+        let lock = {
+            let mut locks = self.start_locks.lock().await;
+            locks
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let _guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err(DevkitError::Cancelled(
+                    "LSP server startup cancelled.".to_string(),
+                ));
+            }
+            guard = lock.lock() => guard,
+        };
+
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(DevkitError::Cancelled(
+                "LSP manager is shutting down.".to_string(),
+            ));
+        }
+
+        // Re-check after acquiring per-key lock.
+        if let Some(existing) = self.clients.read().await.get(&key).cloned() {
+            if existing.is_alive() {
+                return Ok(existing);
+            }
+            self.clients.write().await.remove(&key);
+        }
+
+        let candidates = discover_candidates(family, &norm_root, cwd).await;
+        if candidates.is_empty() {
+            return Err(DevkitError::Unavailable(format!(
+                "No language server found for {}. {} Run `agy-devkit doctor` to inspect detected servers.",
+                family.display_name(),
+                family.install_hint()
+            )));
+        }
+
+        let mut errors = Vec::new();
+        for candidate in &candidates {
+            if self.shutting_down.load(Ordering::Acquire) || cancel.is_cancelled() {
+                return Err(DevkitError::Cancelled(
+                    "LSP server startup cancelled.".to_string(),
+                ));
+            }
+            match LspClient::spawn_and_initialize(candidate, &norm_root, family, cancel).await {
+                Ok(client) => {
+                    let aborted = {
+                        let mut guard = self.clients.write().await;
+                        if self.shutting_down.load(Ordering::Acquire) || cancel.is_cancelled() {
+                            true
+                        } else {
+                            guard.insert(key, Arc::clone(&client));
+                            false
+                        }
+                    };
+                    if aborted {
+                        client.shutdown().await;
+                        return Err(DevkitError::Cancelled(
+                            "LSP server startup cancelled.".to_string(),
+                        ));
+                    }
+                    return Ok(client);
+                }
+                Err(DevkitError::Cancelled(msg)) => return Err(DevkitError::Cancelled(msg)),
+                Err(err) => {
+                    eprintln!(
+                        "agy-devkit: LSP candidate '{}' ({}) failed to initialize: {err}",
+                        candidate.server_id,
+                        candidate.command.display()
+                    );
+                    errors.push(format!("{}: {err}", candidate.server_id));
+                }
+            }
+        }
+
+        Err(DevkitError::Unavailable(format!(
+            "Failed to start any {} language server ({}).",
+            family.display_name(),
+            errors.join("; ")
+        )))
+    }
+
+    async fn get_or_start_for_file(
+        &self,
+        file_path: &Path,
+        cwd: &Path,
+        cancel: &CancellationToken,
+    ) -> DevkitResult<(Arc<LspClient>, &'static str)> {
+        let (family, language_id) = detect_language(file_path).ok_or_else(|| {
+            DevkitError::Unavailable(format!(
+                "No built-in language server mapping for '{}'.",
+                file_path.display()
+            ))
+        })?;
+        let root_dir = find_project_root(file_path, cwd, family.root_markers());
+        let client = self
+            .get_or_start_for_family(family, &root_dir, cwd, cancel)
+            .await?;
+        Ok((client, language_id))
+    }
+
+    async fn active_clients_snapshot(&self) -> Vec<Arc<LspClient>> {
+        self.clients.read().await.values().cloned().collect()
+    }
+
+    /// Gracefully shut down all running language servers (called during MCP server shutdown).
+    pub async fn shutdown_all(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let active: Vec<Arc<LspClient>> = {
+            let mut guard = self.clients.write().await;
+            guard.drain().map(|(_, client)| client).collect()
+        };
+        let mut tasks = Vec::with_capacity(active.len());
+        for client in active {
+            tasks.push(tokio::spawn(async move {
+                client.shutdown().await;
+            }));
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+    }
+}
+
+// =============================================================================
+// Path, URI, UTF-16, and Symbol Position Utilities
+// =============================================================================
+
+fn sha256_bytes(text: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    hasher.finalize().into()
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn canonicalize_or_normalize(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| lexical_normalize(path))
+}
+
+async fn resolve_target_file(cwd: &Path, raw_file: &str) -> DevkitResult<PathBuf> {
+    if raw_file.is_empty() {
+        return Err(DevkitError::InvalidInput(
+            "file must be non-empty.".to_string(),
+        ));
+    }
+    let candidate = if Path::new(raw_file).is_absolute() {
+        PathBuf::from(raw_file)
+    } else {
+        cwd.join(raw_file)
+    };
+    let canonical = tokio::fs::canonicalize(&candidate).await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            DevkitError::NotFound(format!("File not found: {raw_file}"))
+        } else {
+            DevkitError::Io(err)
+        }
+    })?;
+    let meta = tokio::fs::metadata(&canonical).await?;
+    if !meta.is_file() {
+        return Err(DevkitError::InvalidInput(format!(
+            "Target is not a regular file: {raw_file}"
+        )));
+    }
+    Ok(canonical)
+}
+
+fn path_to_url(path: &Path) -> DevkitResult<Url> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    Url::from_file_path(&abs).map_err(|()| {
+        DevkitError::InvalidInput(format!(
+            "Cannot convert path to file:// URI: {}",
+            abs.display()
+        ))
+    })
+}
+
+fn url_to_path(url: &Url) -> Option<PathBuf> {
+    url.to_file_path().ok()
+}
+
+fn uri_norm_key(url: &Url) -> String {
+    if let Some(path) = url_to_path(url) {
+        let norm = canonicalize_or_normalize(&path);
+        #[cfg(windows)]
+        {
+            return norm.to_string_lossy().to_ascii_lowercase();
+        }
+        #[cfg(not(windows))]
+        {
+            return norm.to_string_lossy().into_owned();
+        }
+    }
+    url.as_str().to_string()
+}
+
+fn format_rel_path(path: &Path, cwd: &Path) -> String {
+    if let Ok(rel) = path.strip_prefix(cwd) {
+        return rel.to_string_lossy().replace('\\', "/");
+    }
+    let norm_path = canonicalize_or_normalize(path);
+    let norm_cwd = canonicalize_or_normalize(cwd);
+    if let Ok(rel) = norm_path.strip_prefix(&norm_cwd) {
+        return rel.to_string_lossy().replace('\\', "/");
+    }
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn format_url_rel(url: &Url, cwd: &Path) -> String {
+    match url_to_path(url) {
+        Some(path) => format_rel_path(&path, cwd),
+        None => url.as_str().to_string(),
+    }
+}
+
+/// Convert a UTF-8 byte offset within `line` into an LSP UTF-16 code-unit offset.
+fn utf8_byte_to_utf16(line: &str, byte_idx: usize) -> u32 {
+    let clamped = byte_idx.min(line.len());
+    let mut utf16 = 0u32;
+    for (idx, ch) in line.char_indices() {
+        if idx >= clamped {
+            break;
+        }
+        utf16 += ch.len_utf16() as u32;
+    }
+    utf16
+}
+
+/// Convert an LSP UTF-16 code-unit offset within `line` into a UTF-8 byte offset (clamped at EOL).
+fn utf16_to_utf8_byte(line: &str, utf16_col: u32) -> usize {
+    let mut utf16 = 0u32;
+    for (idx, ch) in line.char_indices() {
+        if utf16 >= utf16_col {
+            return idx;
+        }
+        utf16 += ch.len_utf16() as u32;
+    }
+    line.len()
+}
+
+/// Strict variant returning `None` if `utf16_col` exceeds the line's UTF-16 length.
+fn utf16_to_utf8_byte_strict(line: &str, utf16_col: u32) -> Option<usize> {
+    let mut utf16 = 0u32;
+    for (idx, ch) in line.char_indices() {
+        if utf16 == utf16_col {
+            return Some(idx);
+        }
+        if utf16 > utf16_col {
+            // Landed inside a surrogate pair; snap to char boundary.
+            return Some(idx);
+        }
+        utf16 += ch.len_utf16() as u32;
+    }
+    if utf16 == utf16_col {
+        Some(line.len())
+    } else {
+        None
+    }
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+fn is_bare_identifier(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_alphabetic() || first == '_' || first == '$') {
+        return false;
+    }
+    chars.all(is_ident_char)
+}
+
+/// Parse `"name"` or `"name#N"` into `(symbol, occurrence)`.
+/// Explicit `occurrence_override` takes precedence when `Some`.
+fn parse_symbol_and_occurrence(
+    spec: &str,
+    occurrence_override: Option<usize>,
+) -> DevkitResult<(String, usize)> {
+    if let Some(occ) = occurrence_override {
+        if occ == 0 {
+            return Err(DevkitError::InvalidInput(
+                "occurrence must be >= 1 (1-based).".to_string(),
+            ));
+        }
+        return Ok((spec.to_string(), occ));
+    }
+
+    if let Some((head, tail)) = spec.rsplit_once('#') {
+        if !head.is_empty() && !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
+            let occ = tail.parse::<usize>().unwrap_or(1);
+            if occ == 0 {
+                return Err(DevkitError::InvalidInput(
+                    "symbol occurrence suffix must be >= 1.".to_string(),
+                ));
+            }
+            return Ok((head.to_string(), occ));
+        }
+    }
+
+    Ok((spec.to_string(), 1))
+}
+
+/// Find all UTF-8 byte offsets of `symbol` in `line`, enforcing identifier word boundaries
+/// when `symbol` is a bare identifier.
+fn find_symbol_byte_offsets(line: &str, symbol: &str, case_insensitive: bool) -> Vec<usize> {
+    if symbol.is_empty() {
+        return Vec::new();
+    }
+    let require_boundary = is_bare_identifier(symbol);
+    let mut matches = Vec::new();
+
+    if !case_insensitive {
+        let mut from = 0;
+        while from <= line.len().saturating_sub(symbol.len()) {
+            let Some(rel) = line[from..].find(symbol) else {
+                break;
+            };
+            let start = from + rel;
+            let end = start + symbol.len();
+            let boundary_ok = if require_boundary {
+                let before_ok = line[..start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !is_ident_char(c));
+                let after_ok = line[end..].chars().next().is_none_or(|c| !is_ident_char(c));
+                before_ok && after_ok
+            } else {
+                true
+            };
+            if boundary_ok {
+                matches.push(start);
+                from = end;
+            } else {
+                let step = line[start..].chars().next().map_or(1, char::len_utf8);
+                from = start + step;
+            }
+        }
+        return matches;
+    }
+
+    // Unicode-safe case-insensitive scan preserving exact UTF-8 byte offsets in `line`.
+    let needle_chars: Vec<char> = symbol.chars().flat_map(char::to_lowercase).collect();
+    if needle_chars.is_empty() {
+        return Vec::new();
+    }
+    let line_chars: Vec<(usize, char)> = line.char_indices().collect();
+    let mut i = 0;
+    while i < line_chars.len() {
+        let start_byte = line_chars[i].0;
+        let mut j = i;
+        let mut k = 0;
+        let mut matched = true;
+        while k < needle_chars.len() {
+            if j >= line_chars.len() {
+                matched = false;
+                break;
+            }
+            let lower_chunk: Vec<char> = line_chars[j].1.to_lowercase().collect();
+            if k + lower_chunk.len() > needle_chars.len()
+                || lower_chunk[..] != needle_chars[k..k + lower_chunk.len()]
+            {
+                matched = false;
+                break;
+            }
+            k += lower_chunk.len();
+            j += 1;
+        }
+
+        if matched {
+            let boundary_ok = if require_boundary {
+                let before_ok = i == 0 || !is_ident_char(line_chars[i - 1].1);
+                let after_ok = j >= line_chars.len() || !is_ident_char(line_chars[j].1);
+                before_ok && after_ok
+            } else {
+                true
+            };
+            if boundary_ok {
+                matches.push(start_byte);
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    matches
+}
+
+/// Resolve an LSP 0-based `Position` (line, UTF-16 character) from file contents and user args.
+fn resolve_position_in_text(
+    text: &str,
+    line_1based: Option<u32>,
+    column_1based: Option<u32>,
+    symbol_spec: Option<&str>,
+    occurrence: Option<usize>,
+) -> DevkitResult<Position> {
+    let lines: Vec<&str> = text
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+
+    if let Some(line_num) = line_1based {
+        if line_num == 0 || (line_num as usize) > lines.len() {
+            return Err(DevkitError::InvalidInput(format!(
+                "line {} is out of range (file has {} lines).",
+                line_num,
+                lines.len()
+            )));
+        }
+        let target_line = lines[(line_num - 1) as usize];
+
+        if let Some(spec) = symbol_spec {
+            let (sym, occ) = parse_symbol_and_occurrence(spec, occurrence)?;
+            let mut offsets = find_symbol_byte_offsets(target_line, &sym, false);
+            if offsets.is_empty() {
+                offsets = find_symbol_byte_offsets(target_line, &sym, true);
+            }
+            if offsets.is_empty() {
+                return Err(DevkitError::NotFound(format!(
+                    "Symbol '{sym}' not found on line {line_num}."
+                )));
+            }
+            if occ > offsets.len() {
+                return Err(DevkitError::InvalidInput(format!(
+                    "Symbol '{sym}' occurrence {occ} is out of bounds on line {line_num} (found {}).",
+                    offsets.len()
+                )));
+            }
+            let utf16_col = utf8_byte_to_utf16(target_line, offsets[occ - 1]);
+            return Ok(Position {
+                line: line_num - 1,
+                character: utf16_col,
+            });
+        }
+
+        if let Some(col) = column_1based {
+            if col == 0 {
+                return Err(DevkitError::InvalidInput(
+                    "column must be >= 1 (1-based).".to_string(),
+                ));
+            }
+            return Ok(Position {
+                line: line_num - 1,
+                character: col - 1,
+            });
+        }
+
+        let first_non_ws = target_line
+            .char_indices()
+            .find(|(_, c)| !c.is_whitespace())
+            .map_or(0, |(idx, _)| idx);
+        return Ok(Position {
+            line: line_num - 1,
+            character: utf8_byte_to_utf16(target_line, first_non_ws),
+        });
+    }
+
+    // No line specified: allow locating `symbol` across the file.
+    if let Some(spec) = symbol_spec {
+        let (sym, occ) = parse_symbol_and_occurrence(spec, occurrence)?;
+        for case_insensitive in [false, true] {
+            let mut seen = 0usize;
+            for (idx, line_text) in lines.iter().enumerate() {
+                for byte_off in find_symbol_byte_offsets(line_text, &sym, case_insensitive) {
+                    seen += 1;
+                    if seen == occ {
+                        return Ok(Position {
+                            line: idx as u32,
+                            character: utf8_byte_to_utf16(line_text, byte_off),
+                        });
+                    }
+                }
+            }
+            if seen > 0 {
+                return Err(DevkitError::InvalidInput(format!(
+                    "Symbol '{sym}' occurrence {occ} is out of bounds in file (found {seen})."
+                )));
+            }
+        }
+        return Err(DevkitError::NotFound(format!(
+            "Symbol '{sym}' not found in file."
+        )));
+    }
+
+    Err(DevkitError::InvalidInput(
+        "Position lookup requires `line` (1-based) or `symbol`.".to_string(),
+    ))
+}
+
+async fn resolve_position_in_file(
+    file_path: &Path,
+    line_1based: Option<u32>,
+    column_1based: Option<u32>,
+    symbol_spec: Option<&str>,
+    occurrence: Option<usize>,
+) -> DevkitResult<Position> {
+    let text = tokio::fs::read_to_string(file_path).await?;
+    resolve_position_in_text(&text, line_1based, column_1based, symbol_spec, occurrence)
+}
+
+// =============================================================================
+// Formatting Helpers
+// =============================================================================
+
+fn severity_rank(severity: Option<DiagnosticSeverity>) -> u8 {
+    match severity {
+        Some(s) if s == DiagnosticSeverity::ERROR => 1,
+        Some(s) if s == DiagnosticSeverity::WARNING => 2,
+        Some(s) if s == DiagnosticSeverity::INFORMATION => 3,
+        Some(s) if s == DiagnosticSeverity::HINT => 4,
+        _ => 1,
+    }
+}
+
+fn severity_label(severity: Option<DiagnosticSeverity>) -> &'static str {
+    match severity {
+        Some(s) if s == DiagnosticSeverity::ERROR => "error",
+        Some(s) if s == DiagnosticSeverity::WARNING => "warning",
+        Some(s) if s == DiagnosticSeverity::INFORMATION => "info",
+        Some(s) if s == DiagnosticSeverity::HINT => "hint",
+        _ => "error",
+    }
+}
+
+fn diagnostic_fingerprint(d: &Diagnostic) -> String {
+    format!(
+        "{}:{}:{}:{}:{}:{}",
+        d.range.start.line,
+        d.range.start.character,
+        d.range.end.line,
+        d.range.end.character,
+        d.source.as_deref().unwrap_or(""),
+        d.message
+    )
+}
+
+fn merge_diagnostics(primary: Vec<Diagnostic>, secondary: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    let mut seen = HashSet::new();
+    let mut merged = Vec::with_capacity(primary.len() + secondary.len());
+    for d in primary.into_iter().chain(secondary) {
+        if seen.insert(diagnostic_fingerprint(&d)) {
+            merged.push(d);
+        }
+    }
+    merged
+}
+
+fn sort_diagnostics(diags: &mut [Diagnostic]) {
+    diags.sort_by(|a, b| {
+        severity_rank(a.severity)
+            .cmp(&severity_rank(b.severity))
+            .then_with(|| a.range.start.line.cmp(&b.range.start.line))
+            .then_with(|| a.range.start.character.cmp(&b.range.start.character))
+            .then_with(|| a.message.cmp(&b.message))
+    });
+}
+
+fn format_diagnostic_line(d: &Diagnostic, rel_path: &str) -> String {
+    let line = d.range.start.line.saturating_add(1);
+    let col = d.range.start.character.saturating_add(1);
+    let sev = severity_label(d.severity);
+    let source = d
+        .source
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("[{s}] "))
+        .unwrap_or_default();
+    let code = match &d.code {
+        Some(NumberOrString::Number(n)) => format!(" ({n})"),
+        Some(NumberOrString::String(s)) if !s.is_empty() => format!(" ({s})"),
+        _ => String::new(),
+    };
+    let message = d.message.trim();
+    format!("{rel_path}:{line}:{col} [{sev}] {source}{message}{code}")
+}
+
+const SYMBOL_KIND_NAMES: &[(SymbolKind, &str)] = &[
+    (SymbolKind::FILE, "File"),
+    (SymbolKind::MODULE, "Module"),
+    (SymbolKind::NAMESPACE, "Namespace"),
+    (SymbolKind::PACKAGE, "Package"),
+    (SymbolKind::CLASS, "Class"),
+    (SymbolKind::METHOD, "Method"),
+    (SymbolKind::PROPERTY, "Property"),
+    (SymbolKind::FIELD, "Field"),
+    (SymbolKind::CONSTRUCTOR, "Constructor"),
+    (SymbolKind::ENUM, "Enum"),
+    (SymbolKind::INTERFACE, "Interface"),
+    (SymbolKind::FUNCTION, "Function"),
+    (SymbolKind::VARIABLE, "Variable"),
+    (SymbolKind::CONSTANT, "Constant"),
+    (SymbolKind::STRING, "String"),
+    (SymbolKind::NUMBER, "Number"),
+    (SymbolKind::BOOLEAN, "Boolean"),
+    (SymbolKind::ARRAY, "Array"),
+    (SymbolKind::OBJECT, "Object"),
+    (SymbolKind::KEY, "Key"),
+    (SymbolKind::NULL, "Null"),
+    (SymbolKind::ENUM_MEMBER, "EnumMember"),
+    (SymbolKind::STRUCT, "Struct"),
+    (SymbolKind::EVENT, "Event"),
+    (SymbolKind::OPERATOR, "Operator"),
+    (SymbolKind::TYPE_PARAMETER, "TypeParameter"),
+];
+
+fn symbol_kind_name(kind: SymbolKind) -> &'static str {
+    SYMBOL_KIND_NAMES
+        .iter()
+        .find(|(k, _)| *k == kind)
+        .map_or("Symbol", |(_, name)| *name)
+}
+
+fn normalize_goto_response(resp: Option<GotoDefinitionResponse>) -> Vec<Location> {
+    match resp {
+        None => Vec::new(),
+        Some(GotoDefinitionResponse::Scalar(loc)) => vec![loc],
+        Some(GotoDefinitionResponse::Array(locs)) => locs,
+        Some(GotoDefinitionResponse::Link(links)) => links
+            .into_iter()
+            .map(|link| Location {
+                uri: link.target_uri,
+                range: link.target_selection_range,
+            })
+            .collect(),
+    }
+}
+
+async fn read_source_line(path: &Path, line_0based: u32) -> Option<String> {
+    let text = tokio::fs::read_to_string(path).await.ok()?;
+    text.split('\n')
+        .nth(line_0based as usize)
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).trim().to_string())
+}
+
+async fn format_locations(
+    locations: &[Location],
+    cwd: &Path,
+    label_singular: &str,
+    limit: Option<usize>,
+) -> String {
+    if locations.is_empty() {
+        return format!("No {label_singular} found.");
+    }
+
+    let total = locations.len();
+    let shown = limit.map_or(total, |n| total.min(n));
+    let mut out = format!("Found {total} {label_singular}(s):");
+
+    for (idx, loc) in locations.iter().take(shown).enumerate() {
+        let rel = format_url_rel(&loc.uri, cwd);
+        let line = loc.range.start.line.saturating_add(1);
+        let col = loc.range.start.character.saturating_add(1);
+        let snippet = if idx < REFERENCE_SNIPPET_LIMIT {
+            match url_to_path(&loc.uri) {
+                Some(path) => read_source_line(&path, loc.range.start.line).await,
+                None => None,
+            }
+        } else {
+            None
+        };
+        match snippet {
+            Some(s) if !s.is_empty() => {
+                let _ = write!(out, "\n  {rel}:{line}:{col}  {s}");
+            }
+            _ => {
+                let _ = write!(out, "\n  {rel}:{line}:{col}");
+            }
+        }
+    }
+
+    if total > shown {
+        let _ = write!(out, "\n  ... {} more not shown.", total - shown);
+    }
+    out
+}
+
+fn extract_hover_text(hover: &Hover) -> String {
+    match &hover.contents {
+        HoverContents::Markup(markup) => markup.value.trim().to_string(),
+        HoverContents::Scalar(ms) => marked_string_to_text(ms),
+        HoverContents::Array(items) => items
+            .iter()
+            .map(marked_string_to_text)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    }
+}
+
+fn marked_string_to_text(ms: &MarkedString) -> String {
+    match ms {
+        MarkedString::String(s) => s.trim().to_string(),
+        MarkedString::LanguageString(ls) => {
+            if ls.language.is_empty() {
+                ls.value.trim().to_string()
+            } else {
+                format!("```{}\n{}\n```", ls.language, ls.value.trim())
+            }
+        }
+    }
+}
+
+fn format_document_symbol_tree(
+    sym: &DocumentSymbol,
+    indent: usize,
+    out: &mut Vec<String>,
+) {
+    let pad = "  ".repeat(indent);
+    let kind = symbol_kind_name(sym.kind);
+    let line = sym.selection_range.start.line.saturating_add(1);
+    let detail = sym
+        .detail
+        .as_deref()
+        .filter(|d| !d.is_empty())
+        .map(|d| format!(" {d}"))
+        .unwrap_or_default();
+    out.push(format!("{pad}[{kind}] {}{detail} @ line {line}", sym.name));
+    if let Some(children) = &sym.children {
+        for child in children {
+            format_document_symbol_tree(child, indent + 1, out);
+        }
+    }
+}
+
+fn format_matching_document_symbols(
+    symbols: &[DocumentSymbol],
+    needle_lower: &str,
+    containers: &mut Vec<String>,
+    out: &mut Vec<String>,
+) {
+    for sym in symbols {
+        if sym.name.to_ascii_lowercase().contains(needle_lower) {
+            let mut subtree = Vec::new();
+            format_document_symbol_tree(sym, 0, &mut subtree);
+            if let Some(first) = subtree.first_mut() {
+                if !containers.is_empty() {
+                    first.push_str(&format!(" (in {})", containers.join(".")));
+                }
+            }
+            out.extend(subtree);
+        } else if let Some(children) = &sym.children {
+            containers.push(sym.name.clone());
+            format_matching_document_symbols(children, needle_lower, containers, out);
+            containers.pop();
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ParsedWorkspaceSymbol {
+    name: String,
+    kind: SymbolKind,
+    container_name: Option<String>,
+    uri: Url,
+    line_0based: Option<u32>,
+    col_0based: Option<u32>,
+}
+
+fn parse_workspace_symbols(val: Value) -> Vec<ParsedWorkspaceSymbol> {
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        if let Ok(info) = serde_json::from_value::<SymbolInformation>(item.clone()) {
+            out.push(ParsedWorkspaceSymbol {
+                name: info.name,
+                kind: info.kind,
+                container_name: info.container_name,
+                uri: info.location.uri,
+                line_0based: Some(info.location.range.start.line),
+                col_0based: Some(info.location.range.start.character),
+            });
+            continue;
+        }
+        // LSP 3.17 WorkspaceSymbol allows `{ location: { uri } }` without `range`.
+        let Some(name) = item.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(uri_str) = item
+            .get("location")
+            .and_then(|l| l.get("uri"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let Ok(uri) = Url::parse(uri_str) else {
+            continue;
+        };
+        let kind: SymbolKind = item
+            .get("kind")
+            .cloned()
+            .and_then(|k| serde_json::from_value(k).ok())
+            .unwrap_or(SymbolKind::VARIABLE);
+        let container_name = item
+            .get("containerName")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let range_start = item
+            .get("location")
+            .and_then(|l| l.get("range"))
+            .and_then(|r| r.get("start"));
+        let line_0based = range_start
+            .and_then(|s| s.get("line"))
+            .and_then(Value::as_u64)
+            .map(|n| n as u32);
+        let col_0based = range_start
+            .and_then(|s| s.get("character"))
+            .and_then(Value::as_u64)
+            .map(|n| n as u32);
+        out.push(ParsedWorkspaceSymbol {
+            name: name.to_string(),
+            kind,
+            container_name,
+            uri,
+            line_0based,
+            col_0based,
+        });
+    }
+    out
+}
+
+fn is_only_queried_declaration(locations: &[Location], uri: &Url, pos: Position) -> bool {
+    if locations.len() != 1 {
+        return false;
+    }
+    let loc = &locations[0];
+    if uri_norm_key(&loc.uri) != uri_norm_key(uri) {
+        return false;
+    }
+    let after_start = (pos.line, pos.character) >= (loc.range.start.line, loc.range.start.character);
+    let before_end = (pos.line, pos.character) <= (loc.range.end.line, loc.range.end.character);
+    after_start && before_end
+}
+
+// =============================================================================
+// WorkspaceEdit Extraction, Snippet Preview, and Application
+// =============================================================================
+
+#[derive(Debug, Clone)]
+enum PlannedWorkspaceOp {
+    TextEdits {
+        uri: Url,
+        edits: Vec<TextEdit>,
+    },
+    CreateFile {
+        uri: Url,
+        overwrite: bool,
+        ignore_if_exists: bool,
+    },
+    RenameFile {
+        old_uri: Url,
+        new_uri: Url,
+        overwrite: bool,
+        ignore_if_exists: bool,
+    },
+    DeleteFile {
+        uri: Url,
+        recursive: bool,
+        ignore_if_not_exists: bool,
+    },
+}
+
+fn unwrap_text_edit(edit: &OneOf<TextEdit, lsp_types::AnnotatedTextEdit>) -> TextEdit {
+    match edit {
+        OneOf::Left(te) => te.clone(),
+        OneOf::Right(ate) => ate.text_edit.clone(),
+    }
+}
+
+/// Extract ordered operations from a `WorkspaceEdit`, preferring `documentChanges` over `changes`
+/// when both are provided (matching LSP specification).
+fn extract_workspace_ops(edit: &WorkspaceEdit) -> Vec<PlannedWorkspaceOp> {
+    let mut ops = Vec::new();
+    let mut pending_edits: BTreeMap<String, (Url, Vec<TextEdit>)> = BTreeMap::new();
+
+    let flush_uri = |uri: &Url,
+                     pending: &mut BTreeMap<String, (Url, Vec<TextEdit>)>,
+                     out: &mut Vec<PlannedWorkspaceOp>| {
+        let key = uri_norm_key(uri);
+        if let Some((_, edits)) = pending.remove(&key) {
+            if !edits.is_empty() {
+                out.push(PlannedWorkspaceOp::TextEdits {
+                    uri: uri.clone(),
+                    edits,
+                });
+            }
+        }
+    };
+
+    if let Some(doc_changes) = &edit.document_changes {
+        match doc_changes {
+            DocumentChanges::Edits(doc_edits) => {
+                for doc_edit in doc_edits {
+                    let uri = doc_edit.text_document.uri.clone();
+                    let key = uri_norm_key(&uri);
+                    let entry = pending_edits
+                        .entry(key)
+                        .or_insert_with(|| (uri, Vec::new()));
+                    entry
+                        .1
+                        .extend(doc_edit.edits.iter().map(unwrap_text_edit));
+                }
+            }
+            DocumentChanges::Operations(operations) => {
+                for op in operations {
+                    match op {
+                        DocumentChangeOperation::Edit(doc_edit) => {
+                            let uri = doc_edit.text_document.uri.clone();
+                            let key = uri_norm_key(&uri);
+                            let entry = pending_edits
+                                .entry(key)
+                                .or_insert_with(|| (uri, Vec::new()));
+                            entry
+                                .1
+                                .extend(doc_edit.edits.iter().map(unwrap_text_edit));
+                        }
+                        DocumentChangeOperation::Op(res_op) => match res_op {
+                            ResourceOp::Create(c) => {
+                                flush_uri(&c.uri, &mut pending_edits, &mut ops);
+                                ops.push(PlannedWorkspaceOp::CreateFile {
+                                    uri: c.uri.clone(),
+                                    overwrite: c
+                                        .options
+                                        .as_ref()
+                                        .and_then(|o| o.overwrite)
+                                        .unwrap_or(false),
+                                    ignore_if_exists: c
+                                        .options
+                                        .as_ref()
+                                        .and_then(|o| o.ignore_if_exists)
+                                        .unwrap_or(false),
+                                });
+                            }
+                            ResourceOp::Rename(r) => {
+                                flush_uri(&r.old_uri, &mut pending_edits, &mut ops);
+                                flush_uri(&r.new_uri, &mut pending_edits, &mut ops);
+                                ops.push(PlannedWorkspaceOp::RenameFile {
+                                    old_uri: r.old_uri.clone(),
+                                    new_uri: r.new_uri.clone(),
+                                    overwrite: r
+                                        .options
+                                        .as_ref()
+                                        .and_then(|o| o.overwrite)
+                                        .unwrap_or(false),
+                                    ignore_if_exists: r
+                                        .options
+                                        .as_ref()
+                                        .and_then(|o| o.ignore_if_exists)
+                                        .unwrap_or(false),
+                                });
+                            }
+                            ResourceOp::Delete(d) => {
+                                flush_uri(&d.uri, &mut pending_edits, &mut ops);
+                                ops.push(PlannedWorkspaceOp::DeleteFile {
+                                    uri: d.uri.clone(),
+                                    recursive: d
+                                        .options
+                                        .as_ref()
+                                        .and_then(|o| o.recursive)
+                                        .unwrap_or(false),
+                                    ignore_if_not_exists: d
+                                        .options
+                                        .as_ref()
+                                        .and_then(|o| o.ignore_if_not_exists)
+                                        .unwrap_or(false),
+                                });
+                            }
+                        },
+                    }
+                }
+            }
+        }
+    } else if let Some(changes) = &edit.changes {
+        for (uri, text_edits) in changes {
+            if !text_edits.is_empty() {
+                let key = uri_norm_key(uri);
+                let entry = pending_edits
+                    .entry(key)
+                    .or_insert_with(|| (uri.clone(), Vec::new()));
+                entry.1.extend(text_edits.iter().cloned());
+            }
+        }
+    }
+
+    for (_, (uri, edits)) in pending_edits {
+        if !edits.is_empty() {
+            ops.push(PlannedWorkspaceOp::TextEdits { uri, edits });
+        }
+    }
+
+    ops
+}
+
+fn clip_preview_text(text: &str) -> String {
+    let mut chars = text.chars();
+    let taken: String = chars.by_ref().take(79).collect();
+    if chars.next().is_some() {
+        format!("{taken}…")
+    } else {
+        text.to_string()
+    }
+}
+
+/// Take up to `max_chars` characters immediately before `byte_idx` in `line`,
+/// returning `(slice, truncated)`.
+fn prefix_context(line: &str, byte_idx: usize, max_chars: usize) -> (&str, bool) {
+    let before = &line[..byte_idx];
+    let char_starts: Vec<usize> = before.char_indices().map(|(i, _)| i).collect();
+    if char_starts.len() <= max_chars {
+        (before, false)
+    } else {
+        let start = char_starts[char_starts.len() - max_chars];
+        (&before[start..], true)
+    }
+}
+
+/// Take up to `max_chars` characters immediately after `byte_idx` in `line`,
+/// returning `(slice, truncated)`.
+fn suffix_context(line: &str, byte_idx: usize, max_chars: usize) -> (&str, bool) {
+    let after = &line[byte_idx..];
+    for (count, (i, _)) in after.char_indices().enumerate() {
+        if count == max_chars {
+            return (&after[..i], true);
+        }
+    }
+    (after, false)
+}
+
+/// Render a source-snippet preview of a `WorkspaceEdit` without modifying any files on disk.
+///
+/// Each edit line is formatted as:
+/// `<relpath>:<line>:<col>  "<prefix><old><suffix>" → "<prefix><new><suffix>"`
+async fn format_rename_preview(edit: &WorkspaceEdit, cwd: &Path) -> DevkitResult<String> {
+    let ops = extract_workspace_ops(edit);
+    if ops.is_empty() {
+        return Ok("Rename returned no edits.".to_string());
+    }
+
+    let mut summary_rows = Vec::new();
+    let mut file_edit_groups: Vec<(String, PathBuf, Vec<TextEdit>)> = Vec::new();
+
+    for op in &ops {
+        match op {
+            PlannedWorkspaceOp::TextEdits { uri, edits } => {
+                let rel = format_url_rel(uri, cwd);
+                let suffix = if edits.len() == 1 { "" } else { "s" };
+                summary_rows.push(format!("{rel}: {} edit{suffix}", edits.len()));
+                if let Some(path) = url_to_path(uri) {
+                    file_edit_groups.push((rel, path, edits.clone()));
+                }
+            }
+            PlannedWorkspaceOp::CreateFile { uri, .. } => {
+                summary_rows.push(format!("CREATE: {}", format_url_rel(uri, cwd)));
+            }
+            PlannedWorkspaceOp::RenameFile {
+                old_uri, new_uri, ..
+            } => {
+                summary_rows.push(format!(
+                    "RENAME: {} → {}",
+                    format_url_rel(old_uri, cwd),
+                    format_url_rel(new_uri, cwd)
+                ));
+            }
+            PlannedWorkspaceOp::DeleteFile { uri, .. } => {
+                summary_rows.push(format!("DELETE: {}", format_url_rel(uri, cwd)));
+            }
+        }
+    }
+
+    // Deterministic ordering by relative path for readable, stable previews.
+    file_edit_groups.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut rows = summary_rows;
+    let mut remaining = RENAME_PREVIEW_EDIT_LIMIT;
+    let mut omitted = 0usize;
+
+    for (rel_path, file_path, mut edits) in file_edit_groups {
+        edits.sort_by_key(|e| (e.range.start.line, e.range.start.character));
+        let count = remaining.min(edits.len());
+        omitted += edits.len() - count;
+        if count == 0 {
+            continue;
+        }
+        remaining -= count;
+
+        let lines: Vec<String> = match tokio::fs::read_to_string(&file_path).await {
+            Ok(text) => text
+                .split('\n')
+                .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+
+        for te in edits.iter().take(count) {
+            let start = te.range.start;
+            let end = te.range.end;
+            let location = format!(
+                "{rel_path}:{}:{}",
+                start.line.saturating_add(1),
+                start.character.saturating_add(1)
+            );
+
+            let first = lines.get(start.line as usize);
+            let last = lines.get(end.line as usize);
+            let snippet = match (first, last) {
+                (Some(first_line), Some(last_line)) => {
+                    match (
+                        utf16_to_utf8_byte_strict(first_line, start.character),
+                        utf16_to_utf8_byte_strict(last_line, end.character),
+                    ) {
+                        (Some(start_byte), Some(end_byte))
+                            if start.line < end.line || start_byte <= end_byte =>
+                        {
+                            let (pre_slice, pre_trunc) = prefix_context(first_line, start_byte, 32);
+                            let (suf_slice, suf_trunc) = suffix_context(last_line, end_byte, 32);
+                            let prefix = if pre_trunc {
+                                format!("…{pre_slice}")
+                            } else {
+                                pre_slice.to_string()
+                            };
+                            let suffix = if suf_trunc {
+                                format!("{suf_slice}…")
+                            } else {
+                                suf_slice.to_string()
+                            };
+                            let old = if start.line == end.line {
+                                first_line[start_byte..end_byte].to_string()
+                            } else {
+                                format!(
+                                    "{}\n…\n{}",
+                                    &first_line[start_byte..],
+                                    &last_line[..end_byte]
+                                )
+                            };
+                            let before = format!("{prefix}{}{suffix}", clip_preview_text(&old));
+                            let after =
+                                format!("{prefix}{}{suffix}", clip_preview_text(&te.new_text));
+                            let before_json = serde_json::to_string(&before)?;
+                            let after_json = serde_json::to_string(&after)?;
+                            format!("{location}  {before_json} → {after_json}")
+                        }
+                        _ => {
+                            let new_json = serde_json::to_string(&clip_preview_text(&te.new_text))?;
+                            format!("{location}  (source snippet unavailable) → {new_json}")
+                        }
+                    }
+                }
+                _ => {
+                    let new_json = serde_json::to_string(&clip_preview_text(&te.new_text))?;
+                    format!("{location}  (source snippet unavailable) → {new_json}")
+                }
+            };
+            rows.push(snippet);
+        }
+    }
+
+    if omitted > 0 {
+        rows.push(format!("{omitted} more edit locations not shown."));
+    }
+
+    let mut out = String::from("Rename preview (no writes):");
+    for row in rows {
+        let _ = write!(out, "\n  {row}");
+    }
+    Ok(out)
+}
+
+/// Compute byte start offsets of every 0-based line in `content`.
+fn compute_line_starts(content: &str) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    for (idx, byte) in content.bytes().enumerate() {
+        if byte == b'\n' {
+            starts.push(idx + 1);
+        }
+    }
+    starts
+}
+
+/// Resolve an LSP `Position` (0-based line, UTF-16 character) to a UTF-8 byte offset in `content`.
+fn position_to_byte_offset(content: &str, line_starts: &[usize], pos: Position) -> usize {
+    let line_idx = pos.line as usize;
+    if line_idx >= line_starts.len() {
+        return content.len();
+    }
+    let line_start = line_starts[line_idx];
+    let raw_end = line_starts
+        .get(line_idx + 1)
+        .copied()
+        .unwrap_or(content.len());
+    let mut line_end = raw_end;
+    if line_end > line_start && content.as_bytes()[line_end - 1] == b'\n' {
+        line_end -= 1;
+    }
+    if line_end > line_start && content.as_bytes()[line_end - 1] == b'\r' {
+        line_end -= 1;
+    }
+    let line_slice = &content[line_start..line_end];
+    line_start + utf16_to_utf8_byte(line_slice, pos.character)
+}
+
+/// Apply LSP `TextEdit`s to `content` in reverse `(line, character)` order, validating
+/// against overlapping ranges and preserving exact line endings and UTF-16 semantics.
+fn apply_text_edits_to_string(content: &str, edits: &[TextEdit]) -> DevkitResult<String> {
+    if edits.is_empty() {
+        return Ok(content.to_string());
+    }
+
+    let line_starts = compute_line_starts(content);
+
+    struct ResolvedEdit<'a> {
+        index: usize,
+        range: Range,
+        start_byte: usize,
+        end_byte: usize,
+        new_text: &'a str,
+    }
+
+    let mut resolved = Vec::with_capacity(edits.len());
+    for (index, edit) in edits.iter().enumerate() {
+        let start_byte = position_to_byte_offset(content, &line_starts, edit.range.start);
+        let end_byte = position_to_byte_offset(content, &line_starts, edit.range.end);
+        if start_byte > end_byte {
+            return Err(DevkitError::External(format!(
+                "Invalid LSP edit range: {}:{}..{}:{}",
+                edit.range.start.line.saturating_add(1),
+                edit.range.start.character.saturating_add(1),
+                edit.range.end.line.saturating_add(1),
+                edit.range.end.character.saturating_add(1),
+            )));
+        }
+        resolved.push(ResolvedEdit {
+            index,
+            range: edit.range,
+            start_byte,
+            end_byte,
+            new_text: &edit.new_text,
+        });
+    }
+
+    // Sort bottom-to-top, right-to-left; tiebreak equal start positions by original index
+    // descending so multiple zero-length insertions at the same position land in array order.
+    resolved.sort_by(|a, b| {
+        b.range
+            .start
+            .line
+            .cmp(&a.range.start.line)
+            .then_with(|| b.range.start.character.cmp(&a.range.start.character))
+            .then_with(|| b.index.cmp(&a.index))
+    });
+
+    // Collapse identical duplicate non-empty edits.
+    let mut unique: Vec<ResolvedEdit<'_>> = Vec::with_capacity(resolved.len());
+    for edit in resolved {
+        if let Some(prev) = unique.last() {
+            let non_empty = edit.start_byte < edit.end_byte;
+            if non_empty
+                && prev.start_byte == edit.start_byte
+                && prev.end_byte == edit.end_byte
+                && prev.new_text == edit.new_text
+            {
+                continue;
+            }
+        }
+        unique.push(edit);
+    }
+
+    // Validate no overlapping edits: in reverse order, `later.start_byte` must be >= `earlier.end_byte`.
+    for pair in unique.windows(2) {
+        let later = &pair[0];
+        let earlier = &pair[1];
+        if earlier.end_byte > later.start_byte {
+            return Err(DevkitError::External(format!(
+                "Overlapping LSP edits: {}:{}-{}:{} conflicts with {}:{}-{}:{}.",
+                earlier.range.start.line.saturating_add(1),
+                earlier.range.start.character.saturating_add(1),
+                earlier.range.end.line.saturating_add(1),
+                earlier.range.end.character.saturating_add(1),
+                later.range.start.line.saturating_add(1),
+                later.range.start.character.saturating_add(1),
+                later.range.end.line.saturating_add(1),
+                later.range.end.character.saturating_add(1),
+            )));
+        }
+    }
+
+    let mut out = content.to_string();
+    for edit in unique {
+        out.replace_range(edit.start_byte..edit.end_byte, edit.new_text);
+    }
+    Ok(out)
+}
+
+async fn apply_workspace_edit_to_disk(
+    client: &LspClient,
+    edit: &WorkspaceEdit,
+    cwd: &Path,
+) -> DevkitResult<String> {
+    let ops = extract_workspace_ops(edit);
+    if ops.is_empty() {
+        return Ok("Rename returned no edits.".to_string());
+    }
+
+    let has_resource_ops = ops
+        .iter()
+        .any(|op| !matches!(op, PlannedWorkspaceOp::TextEdits { .. }));
+
+    let mut summary_rows = Vec::new();
+    let mut live_modified: BTreeMap<PathBuf, String> = BTreeMap::new();
+    let mut paths_to_close: Vec<PathBuf> = Vec::new();
+
+    if !has_resource_ops {
+        // Pre-validate and compute every edited file in memory before writing anything to disk.
+        let mut staged: Vec<(PathBuf, String, String, usize)> = Vec::new();
+        for op in ops {
+            if let PlannedWorkspaceOp::TextEdits { uri, edits } = op {
+                let path = url_to_path(&uri).ok_or_else(|| {
+                    DevkitError::External(format!("Unsupported non-file URI in edit: {uri}"))
+                })?;
+                let original = tokio::fs::read_to_string(&path).await?;
+                let updated = apply_text_edits_to_string(&original, &edits)?;
+                let rel = format_rel_path(&path, cwd);
+                staged.push((path, rel, updated, edits.len()));
+            }
+        }
+        staged.sort_by(|a, b| a.1.cmp(&b.1));
+        for (path, rel, updated, count) in staged {
+            tokio::fs::write(&path, &updated).await?;
+            let suffix = if count == 1 { "" } else { "s" };
+            summary_rows.push(format!("{rel}: {count} edit{suffix}"));
+            live_modified.insert(canonicalize_or_normalize(&path), updated);
+        }
+    } else {
+        // Resource operations must execute in exact declared order per LSP §3.16.2.
+        for op in ops {
+            match op {
+                PlannedWorkspaceOp::TextEdits { uri, edits } => {
+                    let path = url_to_path(&uri).ok_or_else(|| {
+                        DevkitError::External(format!("Unsupported non-file URI in edit: {uri}"))
+                    })?;
+                    let original = tokio::fs::read_to_string(&path).await?;
+                    let updated = apply_text_edits_to_string(&original, &edits)?;
+                    tokio::fs::write(&path, &updated).await?;
+                    let rel = format_rel_path(&path, cwd);
+                    let suffix = if edits.len() == 1 { "" } else { "s" };
+                    summary_rows.push(format!("{rel}: {} edit{suffix}", edits.len()));
+                    live_modified.insert(canonicalize_or_normalize(&path), updated);
+                }
+                PlannedWorkspaceOp::CreateFile {
+                    uri,
+                    overwrite,
+                    ignore_if_exists,
+                } => {
+                    let path = url_to_path(&uri).ok_or_else(|| {
+                        DevkitError::External(format!("Unsupported non-file URI: {uri}"))
+                    })?;
+                    if path.exists() {
+                        if ignore_if_exists && !overwrite {
+                            continue;
+                        }
+                        if !overwrite {
+                            return Err(DevkitError::External(format!(
+                                "Cannot create existing file: {}",
+                                path.display()
+                            )));
+                        }
+                    }
+                    if let Some(parent) = path.parent() {
+                        tokio::fs::create_dir_all(parent).await?;
+                    }
+                    tokio::fs::write(&path, "").await?;
+                    summary_rows.push(format!("CREATE: {}", format_rel_path(&path, cwd)));
+                }
+                PlannedWorkspaceOp::RenameFile {
+                    old_uri,
+                    new_uri,
+                    overwrite,
+                    ignore_if_exists,
+                } => {
+                    let old_path = url_to_path(&old_uri).ok_or_else(|| {
+                        DevkitError::External(format!("Unsupported non-file URI: {old_uri}"))
+                    })?;
+                    let new_path = url_to_path(&new_uri).ok_or_else(|| {
+                        DevkitError::External(format!("Unsupported non-file URI: {new_uri}"))
+                    })?;
+                    if new_path.exists() {
+                        if ignore_if_exists && !overwrite {
+                            continue;
+                        }
+                        if !overwrite {
+                            return Err(DevkitError::External(format!(
+                                "Cannot overwrite existing rename target: {}",
+                                new_path.display()
+                            )));
+                        }
+                    }
+                    if let Some(parent) = new_path.parent() {
+                        tokio::fs::create_dir_all(parent).await?;
+                    }
+                    let old_norm = canonicalize_or_normalize(&old_path);
+                    tokio::fs::rename(&old_path, &new_path).await?;
+                    let new_norm = canonicalize_or_normalize(&new_path);
+                    paths_to_close.push(old_norm.clone());
+
+                    let moved_keys: Vec<PathBuf> = live_modified
+                        .keys()
+                        .filter(|p| p.starts_with(&old_norm))
+                        .cloned()
+                        .collect();
+                    let mut remapped_any = false;
+                    for old_key in moved_keys {
+                        if let Some(content) = live_modified.remove(&old_key) {
+                            let dest = if old_key == old_norm {
+                                new_norm.clone()
+                            } else if let Ok(rel) = old_key.strip_prefix(&old_norm) {
+                                new_norm.join(rel)
+                            } else {
+                                continue;
+                            };
+                            live_modified.insert(dest, content);
+                            remapped_any = true;
+                        }
+                    }
+                    if !remapped_any && new_norm.is_file() {
+                        if let Ok(content) = tokio::fs::read_to_string(&new_norm).await {
+                            live_modified.insert(new_norm.clone(), content);
+                        }
+                    }
+
+                    summary_rows.push(format!(
+                        "RENAME: {} → {}",
+                        format_rel_path(&old_path, cwd),
+                        format_rel_path(&new_path, cwd)
+                    ));
+                }
+                PlannedWorkspaceOp::DeleteFile {
+                    uri,
+                    recursive,
+                    ignore_if_not_exists,
+                } => {
+                    let path = url_to_path(&uri).ok_or_else(|| {
+                        DevkitError::External(format!("Unsupported non-file URI: {uri}"))
+                    })?;
+                    if !path.exists() {
+                        if ignore_if_not_exists {
+                            continue;
+                        }
+                        return Err(DevkitError::NotFound(format!(
+                            "Cannot delete missing path: {}",
+                            path.display()
+                        )));
+                    }
+                    let del_norm = canonicalize_or_normalize(&path);
+                    let meta = tokio::fs::metadata(&path).await?;
+                    if meta.is_dir() {
+                        if recursive {
+                            tokio::fs::remove_dir_all(&path).await?;
+                        } else {
+                            tokio::fs::remove_dir(&path).await?;
+                        }
+                    } else {
+                        tokio::fs::remove_file(&path).await?;
+                    }
+                    paths_to_close.push(del_norm.clone());
+                    live_modified.retain(|p, _| !p.starts_with(&del_norm));
+                    summary_rows.push(format!("DELETE: {}", format_rel_path(&path, cwd)));
+                }
+            }
+        }
+    }
+
+    // Close open documents removed or moved away from their old paths.
+    for closed_path in paths_to_close {
+        client.close_open_docs_under(&closed_path).await;
+    }
+
+    // Sync live modified files back to the LSP so subsequent queries observe the renamed symbols.
+    for (path, content) in live_modified {
+        if !path.is_file() {
+            continue;
+        }
+        let lang_id = detect_language(&path).map_or("plaintext", |(_, id)| id);
+        let _ = client
+            .sync_file_content(&path, lang_id, &content, false)
+            .await;
+    }
+
+    let mut out = String::from("Applied rename:");
+    for row in summary_rows {
+        let _ = write!(out, "\n  {row}");
+    }
+    Ok(out)
+}
+
+// =============================================================================
+// Public Tool Entrypoints: `run_lsp` and `run_lsp_rename`
+// =============================================================================
+
+/// Execute a read-only LSP navigation or diagnostics query.
+pub async fn run_lsp(
+    manager: &LspManager,
+    cwd: &Path,
+    args: LspArgs,
+    cancel: CancellationToken,
+) -> DevkitResult<ToolResult> {
+    if !is_readonly_action(&args.action) {
+        return Err(DevkitError::InvalidInput(format!(
+            "The lsp tool is read-only; action '{}' is not allowed. Use lsp_rename for symbol renames.",
+            args.action
+        )));
+    }
+    if cancel.is_cancelled() {
+        return Err(DevkitError::Cancelled("lsp cancelled.".to_string()));
+    }
+    if args.limit == Some(0) {
+        return Err(DevkitError::InvalidInput(
+            "limit must be >= 1.".to_string(),
+        ));
+    }
+
+    let action = match args.action.as_str() {
+        "typeDefinition" => "type_definition",
+        other => other,
+    };
+
+    if action == "status" {
+        return run_status(manager, cwd).await;
+    }
+
+    // Workspace symbols: `action == "symbols"` with `file == "*"` (or omitted with `query`).
+    if action == "symbols" && matches!(args.file.as_deref(), Some("*") | None) {
+        return run_workspace_symbols(manager, cwd, &args, &cancel).await;
+    }
+
+    // Workspace-level diagnostics fallback when `file == "*"`.
+    if action == "diagnostics" && args.file.as_deref() == Some("*") {
+        return run_workspace_cached_diagnostics(manager, cwd, args.limit).await;
+    }
+
+    let raw_file = args.file.as_deref().ok_or_else(|| {
+        DevkitError::InvalidInput(format!(
+            "file parameter is required for LSP action '{action}'."
+        ))
+    })?;
+    let target_file = resolve_target_file(cwd, raw_file).await?;
+    let (client, language_id) = manager
+        .get_or_start_for_file(&target_file, cwd, &cancel)
+        .await?;
+
+    let target_uri_preview = path_to_url(&target_file)?;
+    let target_key = uri_norm_key(&target_uri_preview);
+
+    // Sync any other open documents from disk so cross-file queries never see stale overlays.
+    client.reconcile_open_docs(Some(&target_key)).await;
+
+    match action {
+        "diagnostics" => {
+            let pull_supported = client.supports_pull_diagnostics().await;
+            let before_rev = client.diagnostics_revision().await;
+            let (uri, version, _) = client
+                .sync_file_from_disk(&target_file, language_id, !pull_supported)
+                .await?;
+            let mut diags = client
+                .fetch_diagnostics(&uri, version, before_rev, &cancel)
+                .await?;
+            sort_diagnostics(&mut diags);
+
+            let rel_path = format_rel_path(&target_file, cwd);
+            if diags.is_empty() {
+                return Ok(ToolResult::text(format!("{rel_path}: no issues")));
+            }
+            let total = diags.len();
+            let shown = args.limit.map_or(total, |n| total.min(n));
+            let mut lines = Vec::with_capacity(shown + 1);
+            for d in diags.iter().take(shown) {
+                lines.push(format_diagnostic_line(d, &rel_path));
+            }
+            if total > shown {
+                lines.push(format!("... {} more diagnostic(s) not shown.", total - shown));
+            }
+            Ok(ToolResult::text(lines.join("\n")))
+        }
+
+        "symbols" => {
+            let (uri, _, _) = client
+                .sync_file_from_disk(&target_file, language_id, false)
+                .await?;
+            let val = client
+                .request_raw(
+                    "textDocument/documentSymbol",
+                    json!({ "textDocument": { "uri": uri.as_str() } }),
+                    DEFAULT_REQUEST_TIMEOUT,
+                    &cancel,
+                )
+                .await?;
+
+            let parsed: Option<DocumentSymbolResponse> = if val.is_null() {
+                None
+            } else {
+                serde_json::from_value(val).map_err(|err| {
+                    DevkitError::External(format!("Failed parsing documentSymbol response: {err}"))
+                })?
+            };
+
+            let rel_path = format_rel_path(&target_file, cwd);
+            let needle = args
+                .query
+                .as_deref()
+                .map(str::trim)
+                .filter(|q| !q.is_empty())
+                .map(str::to_ascii_lowercase);
+
+            let mut lines = Vec::new();
+            match parsed {
+                None => {}
+                Some(DocumentSymbolResponse::Nested(syms)) => {
+                    if let Some(ref n) = needle {
+                        let mut containers = Vec::new();
+                        format_matching_document_symbols(&syms, n, &mut containers, &mut lines);
+                    } else {
+                        for sym in &syms {
+                            format_document_symbol_tree(sym, 0, &mut lines);
+                        }
+                    }
+                }
+                Some(DocumentSymbolResponse::Flat(syms)) => {
+                    for sym in &syms {
+                        if let Some(ref n) = needle {
+                            let name_match = sym.name.to_ascii_lowercase().contains(n);
+                            let container_match = sym
+                                .container_name
+                                .as_deref()
+                                .is_some_and(|c| c.to_ascii_lowercase().contains(n));
+                            if !name_match && !container_match {
+                                continue;
+                            }
+                        }
+                        let kind = symbol_kind_name(sym.kind);
+                        let line = sym.location.range.start.line.saturating_add(1);
+                        let container = sym
+                            .container_name
+                            .as_deref()
+                            .filter(|c| !c.is_empty())
+                            .map(|c| format!(" ({c})"))
+                            .unwrap_or_default();
+                        lines.push(format!("[{kind}] {}{container} @ line {line}", sym.name));
+                    }
+                }
+            }
+
+            if lines.is_empty() {
+                return Ok(ToolResult::text(match args.query.as_deref() {
+                    Some(q) if !q.trim().is_empty() => {
+                        format!("No symbols matching \"{}\" in {rel_path}.", q.trim())
+                    }
+                    _ => format!("No symbols found in {rel_path}."),
+                }));
+            }
+
+            let total = lines.len();
+            let shown = args.limit.map_or(total, |n| total.min(n));
+            let mut out = format!("Symbols in {rel_path}:");
+            for line in lines.iter().take(shown) {
+                let _ = write!(out, "\n  {line}");
+            }
+            if total > shown {
+                let _ = write!(out, "\n  ... {} more symbol(s) not shown.", total - shown);
+            }
+            Ok(ToolResult::text(out))
+        }
+
+        "definition" | "type_definition" | "implementation" => {
+            let (uri, _, _) = client
+                .sync_file_from_disk(&target_file, language_id, false)
+                .await?;
+            let position = resolve_position_in_file(
+                &target_file,
+                args.line,
+                args.column,
+                args.symbol.as_deref(),
+                args.occurrence,
+            )
+            .await?;
+            client
+                .wait_for_progress_idle(PROGRESS_WAIT_TIMEOUT, &cancel)
+                .await;
+
+            let (method, label) = match action {
+                "definition" => ("textDocument/definition", "definition"),
+                "type_definition" => ("textDocument/typeDefinition", "type definition"),
+                _ => ("textDocument/implementation", "implementation"),
+            };
+
+            let val = client
+                .request_raw(
+                    method,
+                    json!({ "textDocument": { "uri": uri.as_str() }, "position": position }),
+                    DEFAULT_REQUEST_TIMEOUT,
+                    &cancel,
+                )
+                .await?;
+
+            let resp: Option<GotoDefinitionResponse> = if val.is_null() {
+                None
+            } else {
+                serde_json::from_value(val).map_err(|err| {
+                    DevkitError::External(format!("Failed parsing {method} response: {err}"))
+                })?
+            };
+            let locations = normalize_goto_response(resp);
+            Ok(ToolResult::text(
+                format_locations(&locations, cwd, label, args.limit).await,
+            ))
+        }
+
+        "references" => {
+            let (uri, _, _) = client
+                .sync_file_from_disk(&target_file, language_id, false)
+                .await?;
+            let position = resolve_position_in_file(
+                &target_file,
+                args.line,
+                args.column,
+                args.symbol.as_deref(),
+                args.occurrence,
+            )
+            .await?;
+            client
+                .wait_for_progress_idle(PROGRESS_WAIT_TIMEOUT, &cancel)
+                .await;
+
+            let mut locations: Vec<Location> = Vec::new();
+            for attempt in 0..3 {
+                let val = client
+                    .request_raw(
+                        "textDocument/references",
+                        json!({
+                            "textDocument": { "uri": uri.as_str() },
+                            "position": position,
+                            "context": { "includeDeclaration": true }
+                        }),
+                        DEFAULT_REQUEST_TIMEOUT,
+                        &cancel,
+                    )
+                    .await?;
+
+                locations = if val.is_null() {
+                    Vec::new()
+                } else {
+                    serde_json::from_value(val).map_err(|err| {
+                        DevkitError::External(format!("Failed parsing references response: {err}"))
+                    })?
+                };
+
+                if attempt == 2
+                    || (!locations.is_empty()
+                        && !is_only_queried_declaration(&locations, &uri, position))
+                {
+                    break;
+                }
+
+                client
+                    .wait_for_progress_idle(Duration::from_secs(2), &cancel)
+                    .await;
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        return Err(DevkitError::Cancelled("lsp references cancelled.".to_string()));
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
+            }
+
+            Ok(ToolResult::text(
+                format_locations(&locations, cwd, "reference", args.limit).await,
+            ))
+        }
+
+        "hover" => {
+            let (uri, _, _) = client
+                .sync_file_from_disk(&target_file, language_id, false)
+                .await?;
+            let position = resolve_position_in_file(
+                &target_file,
+                args.line,
+                args.column,
+                args.symbol.as_deref(),
+                args.occurrence,
+            )
+            .await?;
+
+            let val = client
+                .request_raw(
+                    "textDocument/hover",
+                    json!({ "textDocument": { "uri": uri.as_str() }, "position": position }),
+                    DEFAULT_REQUEST_TIMEOUT,
+                    &cancel,
+                )
+                .await?;
+
+            if val.is_null() {
+                return Ok(ToolResult::text("No hover information."));
+            }
+            let hover: Hover = serde_json::from_value(val).map_err(|err| {
+                DevkitError::External(format!("Failed parsing hover response: {err}"))
+            })?;
+            let text = extract_hover_text(&hover);
+            if text.is_empty() {
+                Ok(ToolResult::text("No hover information."))
+            } else {
+                Ok(ToolResult::text(text))
+            }
+        }
+
+        "incoming_calls" | "outgoing_calls" => {
+            let (uri, _, _) = client
+                .sync_file_from_disk(&target_file, language_id, false)
+                .await?;
+            let position = resolve_position_in_file(
+                &target_file,
+                args.line,
+                args.column,
+                args.symbol.as_deref(),
+                args.occurrence,
+            )
+            .await?;
+            client
+                .wait_for_progress_idle(PROGRESS_WAIT_TIMEOUT, &cancel)
+                .await;
+
+            let prep_val = client
+                .request_raw(
+                    "textDocument/prepareCallHierarchy",
+                    json!({ "textDocument": { "uri": uri.as_str() }, "position": position }),
+                    DEFAULT_REQUEST_TIMEOUT,
+                    &cancel,
+                )
+                .await?;
+
+            let items: Vec<CallHierarchyItem> = if prep_val.is_null() {
+                Vec::new()
+            } else {
+                serde_json::from_value(prep_val).map_err(|err| {
+                    DevkitError::External(format!(
+                        "Failed parsing prepareCallHierarchy response: {err}"
+                    ))
+                })?
+            };
+
+            let Some(item) = items.into_iter().next() else {
+                return Ok(ToolResult::text(
+                    "No call hierarchy item found at this position.",
+                ));
+            };
+
+            let item_val = serde_json::to_value(&item)?;
+            if action == "incoming_calls" {
+                let val = client
+                    .request_raw(
+                        "callHierarchy/incomingCalls",
+                        json!({ "item": item_val }),
+                        DEFAULT_REQUEST_TIMEOUT,
+                        &cancel,
+                    )
+                    .await?;
+                let calls: Vec<CallHierarchyIncomingCall> = if val.is_null() {
+                    Vec::new()
+                } else {
+                    serde_json::from_value(val).map_err(|err| {
+                        DevkitError::External(format!(
+                            "Failed parsing incomingCalls response: {err}"
+                        ))
+                    })?
+                };
+                if calls.is_empty() {
+                    return Ok(ToolResult::text(format!(
+                        "No incoming calls for {}.",
+                        item.name
+                    )));
+                }
+                let total = calls.len();
+                let shown = args.limit.map_or(total, |n| total.min(n));
+                let mut out = format!("Found {total} incoming call(s) to {}:", item.name);
+                for call in calls.iter().take(shown) {
+                    let rel = format_url_rel(&call.from.uri, cwd);
+                    let pos = call
+                        .from_ranges
+                        .first()
+                        .map_or(call.from.selection_range.start, |r| r.start);
+                    let kind = symbol_kind_name(call.from.kind);
+                    let _ = write!(
+                        out,
+                        "\n  [{kind}] {} @ {rel}:{}:{}",
+                        call.from.name,
+                        pos.line.saturating_add(1),
+                        pos.character.saturating_add(1)
+                    );
+                }
+                if total > shown {
+                    let _ = write!(out, "\n  ... {} more not shown.", total - shown);
+                }
+                Ok(ToolResult::text(out))
+            } else {
+                let val = client
+                    .request_raw(
+                        "callHierarchy/outgoingCalls",
+                        json!({ "item": item_val }),
+                        DEFAULT_REQUEST_TIMEOUT,
+                        &cancel,
+                    )
+                    .await?;
+                let calls: Vec<CallHierarchyOutgoingCall> = if val.is_null() {
+                    Vec::new()
+                } else {
+                    serde_json::from_value(val).map_err(|err| {
+                        DevkitError::External(format!(
+                            "Failed parsing outgoingCalls response: {err}"
+                        ))
+                    })?
+                };
+                if calls.is_empty() {
+                    return Ok(ToolResult::text(format!(
+                        "No outgoing calls from {}.",
+                        item.name
+                    )));
+                }
+                let total = calls.len();
+                let shown = args.limit.map_or(total, |n| total.min(n));
+                let mut out = format!("Found {total} outgoing call(s) from {}:", item.name);
+                for call in calls.iter().take(shown) {
+                    let rel = format_url_rel(&call.to.uri, cwd);
+                    let pos = call.to.selection_range.start;
+                    let kind = symbol_kind_name(call.to.kind);
+                    let _ = write!(
+                        out,
+                        "\n  [{kind}] {} @ {rel}:{}:{}",
+                        call.to.name,
+                        pos.line.saturating_add(1),
+                        pos.character.saturating_add(1)
+                    );
+                }
+                if total > shown {
+                    let _ = write!(out, "\n  ... {} more not shown.", total - shown);
+                }
+                Ok(ToolResult::text(out))
+            }
+        }
+
+        other => Err(DevkitError::InvalidInput(format!(
+            "Unsupported LSP action: '{other}'."
+        ))),
+    }
+}
+
+async fn run_status(manager: &LspManager, cwd: &Path) -> DevkitResult<ToolResult> {
+    let active = manager.active_clients_snapshot().await;
+    let mut lines = Vec::new();
+
+    if active.is_empty() {
+        lines.push("Active language servers: none".to_string());
+    } else {
+        lines.push(format!("Active language servers ({}):", active.len()));
+        for client in &active {
+            let state = if client.is_alive() { "ready" } else { "exited" };
+            let open_count = client.open_docs.lock().await.len();
+            let caps = client.capability_summary().await;
+            lines.push(format!(
+                "  {} ({}) [{}] root={} open_docs={} command={}",
+                client.server_id,
+                client.language_family.display_name(),
+                state,
+                client.root_dir.display(),
+                open_count,
+                client.command_display
+            ));
+            if !caps.is_empty() {
+                lines.push(format!("    capabilities: {}", caps.join(", ")));
+            }
+        }
+    }
+
+    let mut detected = Vec::new();
+    for &family in LanguageFamily::ALL {
+        if has_any_marker(cwd, family.root_markers()) {
+            let cands = discover_candidates(family, cwd, cwd).await;
+            if let Some(first) = cands.first() {
+                detected.push(format!("{} -> {}", family.display_name(), first.server_id));
+            } else {
+                detected.push(format!("{} -> missing", family.display_name()));
+            }
+        }
+    }
+    if !detected.is_empty() {
+        lines.push(format!(
+            "Detected project servers for {}: {}",
+            cwd.display(),
+            detected.join(", ")
+        ));
+    }
+
+    Ok(ToolResult::text(lines.join("\n")))
+}
+
+async fn run_workspace_symbols(
+    manager: &LspManager,
+    cwd: &Path,
+    args: &LspArgs,
+    cancel: &CancellationToken,
+) -> DevkitResult<ToolResult> {
+    let query = args
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .ok_or_else(|| {
+            DevkitError::InvalidInput(
+                "query parameter must be non-empty for workspace symbol search (file: \"*\")."
+                    .to_string(),
+            )
+        })?;
+
+    let norm_cwd = canonicalize_or_normalize(cwd);
+    let mut clients: Vec<Arc<LspClient>> = manager
+        .active_clients_snapshot()
+        .await
+        .into_iter()
+        .filter(|c| {
+            c.is_alive()
+                && (c.root_dir.starts_with(&norm_cwd) || norm_cwd.starts_with(&c.root_dir))
+        })
+        .collect();
+
+    // If no clients are running yet for this workspace, start servers matching project markers in `cwd`.
+    if clients.is_empty() {
+        for &family in LanguageFamily::ALL {
+            if cancel.is_cancelled() {
+                return Err(DevkitError::Cancelled(
+                    "workspace symbols cancelled.".to_string(),
+                ));
+            }
+            if has_any_marker(&norm_cwd, family.root_markers()) {
+                match manager
+                    .get_or_start_for_family(family, &norm_cwd, &norm_cwd, cancel)
+                    .await
+                {
+                    Ok(client) => clients.push(client),
+                    Err(DevkitError::Cancelled(msg)) => return Err(DevkitError::Cancelled(msg)),
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
+    if clients.is_empty() {
+        return Err(DevkitError::Unavailable(format!(
+            "No language server active or detected for workspace '{}'.",
+            cwd.display()
+        )));
+    }
+
+    let mut all_symbols = Vec::new();
+    let mut errors = Vec::new();
+    let mut queried_any = false;
+    let needle_lower = query.to_ascii_lowercase();
+
+    for client in clients {
+        if cancel.is_cancelled() {
+            return Err(DevkitError::Cancelled("workspace symbols cancelled.".to_string()));
+        }
+        client.reconcile_open_docs(None).await;
+        client
+            .wait_for_progress_idle(PROGRESS_WAIT_TIMEOUT, cancel)
+            .await;
+
+        match client
+            .request_rpc(
+                "workspace/symbol",
+                json!({ "query": query }),
+                DEFAULT_REQUEST_TIMEOUT,
+                cancel,
+            )
+            .await?
+        {
+            Ok(val) => {
+                queried_any = true;
+                for sym in parse_workspace_symbols(val) {
+                    let rel = format_url_rel(&sym.uri, cwd);
+                    let matches_query = sym.name.to_ascii_lowercase().contains(&needle_lower)
+                        || sym
+                            .container_name
+                            .as_deref()
+                            .is_some_and(|c| c.to_ascii_lowercase().contains(&needle_lower))
+                        || rel.to_ascii_lowercase().contains(&needle_lower);
+                    if matches_query {
+                        all_symbols.push(sym);
+                    }
+                }
+            }
+            Err(rpc_err) if rpc_err.is_method_not_found() => {}
+            Err(rpc_err) => {
+                errors.push(format!("{}: {rpc_err}", client.server_id));
+            }
+        }
+    }
+
+    if !queried_any && !errors.is_empty() {
+        return Err(DevkitError::External(format!(
+            "Workspace symbol search failed: {}",
+            errors.join("; ")
+        )));
+    }
+
+    // Deduplicate.
+    let mut seen = HashSet::new();
+    let mut unique = Vec::new();
+    for sym in all_symbols {
+        let key = format!(
+            "{}:{}:{}:{:?}:{:?}",
+            sym.name,
+            sym.container_name.as_deref().unwrap_or(""),
+            uri_norm_key(&sym.uri),
+            sym.line_0based,
+            sym.col_0based
+        );
+        if seen.insert(key) {
+            unique.push(sym);
+        }
+    }
+
+    if unique.is_empty() {
+        return Ok(ToolResult::text(format!(
+            "No symbols matching \"{query}\"."
+        )));
+    }
+
+    let limit = args.limit.unwrap_or(WORKSPACE_SYMBOL_DEFAULT_LIMIT);
+    let total = unique.len();
+    let shown = total.min(limit);
+    let mut out = format!("Found {total} symbol(s) matching \"{query}\":");
+    for sym in unique.iter().take(shown) {
+        let kind = symbol_kind_name(sym.kind);
+        let rel = format_url_rel(&sym.uri, cwd);
+        let container = sym
+            .container_name
+            .as_deref()
+            .filter(|c| !c.is_empty())
+            .map(|c| format!(" ({c})"))
+            .unwrap_or_default();
+        let loc = match (sym.line_0based, sym.col_0based) {
+            (Some(l), Some(c)) => format!("{rel}:{}:{}", l.saturating_add(1), c.saturating_add(1)),
+            (Some(l), None) => format!("{rel}:{}", l.saturating_add(1)),
+            _ => rel,
+        };
+        let _ = write!(out, "\n  [{kind}] {}{container} @ {loc}", sym.name);
+    }
+    if total > shown {
+        let _ = write!(out, "\n  ... {} more symbol(s) not shown.", total - shown);
+    }
+    Ok(ToolResult::text(out))
+}
+
+async fn run_workspace_cached_diagnostics(
+    manager: &LspManager,
+    cwd: &Path,
+    limit: Option<usize>,
+) -> DevkitResult<ToolResult> {
+    let norm_cwd = canonicalize_or_normalize(cwd);
+    let clients = manager.active_clients_snapshot().await;
+    let mut lines = Vec::new();
+
+    for client in clients {
+        if !(client.root_dir.starts_with(&norm_cwd) || norm_cwd.starts_with(&client.root_dir)) {
+            continue;
+        }
+        let store = client.diagnostics.lock().await;
+        for (path_key, rec) in &store.published {
+            let mut diags = rec.diagnostics.clone();
+            sort_diagnostics(&mut diags);
+            let rel = format_rel_path(Path::new(path_key), cwd);
+            for d in &diags {
+                lines.push(format_diagnostic_line(d, &rel));
+            }
+        }
+    }
+
+    if lines.is_empty() {
+        return Ok(ToolResult::text("No workspace diagnostics reported."));
+    }
+    let total = lines.len();
+    let shown = limit.map_or(total, |n| total.min(n));
+    let mut out = lines[..shown].join("\n");
+    if total > shown {
+        let _ = write!(out, "\n... {} more diagnostic(s) not shown.", total - shown);
+    }
+    Ok(ToolResult::text(out))
+}
+
+/// Execute semantic symbol rename via LSP (preview by default; writes only when `args.apply` is true).
+///
+/// Preview output renders `textDocument/rename` edits as:
+/// `<path>:<line>:<col>  "<before>" → "<after>"`.
+pub async fn run_lsp_rename(
+    manager: &LspManager,
+    cwd: &Path,
+    args: LspRenameArgs,
+    cancel: CancellationToken,
+) -> DevkitResult<ToolResult> {
+    if args.line < 1 {
+        return Err(DevkitError::InvalidInput(
+            "line must be >= 1 (1-based).".to_string(),
+        ));
+    }
+    if args.file.is_empty() || args.symbol.is_empty() || args.new_name.is_empty() {
+        return Err(DevkitError::InvalidInput(
+            "file, symbol, and new_name must be non-empty.".to_string(),
+        ));
+    }
+    if cancel.is_cancelled() {
+        return Err(DevkitError::Cancelled("lsp_rename cancelled.".to_string()));
+    }
+
+    let target_file = resolve_target_file(cwd, &args.file).await?;
+    let (client, language_id) = manager
+        .get_or_start_for_file(&target_file, cwd, &cancel)
+        .await?;
+
+    let target_uri_preview = path_to_url(&target_file)?;
+    let target_key = uri_norm_key(&target_uri_preview);
+
+    // Sync all open documents and the target file from disk before computing rename edits.
+    client.reconcile_open_docs(Some(&target_key)).await;
+    let (uri, _, _) = client
+        .sync_file_from_disk(&target_file, language_id, false)
+        .await?;
+
+    let position = resolve_position_in_file(
+        &target_file,
+        Some(args.line),
+        None,
+        Some(&args.symbol),
+        None,
+    )
+    .await?;
+
+    client
+        .wait_for_progress_idle(PROGRESS_WAIT_TIMEOUT, &cancel)
+        .await;
+
+    let val = client
+        .request_raw(
+            "textDocument/rename",
+            json!({
+                "textDocument": { "uri": uri.as_str() },
+                "position": position,
+                "newName": args.new_name
+            }),
+            DEFAULT_REQUEST_TIMEOUT,
+            &cancel,
+        )
+        .await?;
+
+    if val.is_null() {
+        return Ok(ToolResult::text("Rename returned no edits."));
+    }
+
+    let workspace_edit: WorkspaceEdit = serde_json::from_value(val).map_err(|err| {
+        DevkitError::External(format!("Failed parsing textDocument/rename response: {err}"))
+    })?;
+
+    if !args.apply {
+        let preview = format_rename_preview(&workspace_edit, cwd).await?;
+        Ok(ToolResult::text(preview))
+    } else {
+        let applied = apply_workspace_edit_to_disk(&client, &workspace_edit, cwd).await?;
+        Ok(ToolResult::text(applied))
+    }
+}
+
+// =============================================================================
+// Unit Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[tokio::test]
+    async fn lsp_frame_roundtrip_handles_utf8_headers_and_eof() {
+        let msg1 = br#"{"jsonrpc":"2.0","id":1,"result":{"text":"caf\u00e9"}}"#;
+        let msg2 = "{\"jsonrpc\":\"2.0\",\"method\":\"test\",\"params\":{\"s\":\"日本語🚀\"}}"
+            .as_bytes();
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&encode_lsp_frame(msg1));
+        // Lowercase header + extra Content-Type header + LF-only separator.
+        let extra = format!(
+            "Content-Type: application/vscode-jsonrpc; charset=utf-8\ncontent-length: {}\n\n",
+            msg2.len()
+        );
+        stream.extend_from_slice(extra.as_bytes());
+        stream.extend_from_slice(msg2);
+
+        let mut reader = BufReader::new(Cursor::new(stream));
+        assert_eq!(
+            read_lsp_frame(&mut reader).await.unwrap().as_deref(),
+            Some(&msg1[..])
+        );
+        assert_eq!(
+            read_lsp_frame(&mut reader).await.unwrap().as_deref(),
+            Some(msg2)
+        );
+        assert_eq!(read_lsp_frame(&mut reader).await.unwrap(), None);
+
+        // Truncated body errors cleanly.
+        let mut truncated =
+            BufReader::new(Cursor::new(b"Content-Length: 20\r\n\r\nshort".to_vec()));
+        assert!(read_lsp_frame(&mut truncated).await.is_err());
+    }
+
+    #[test]
+    fn utf16_offset_conversions_handle_ascii_bmp_and_surrogate_pairs() {
+        // "a" (1B, 1 u16) + "é" (2B, 1 u16) + "🚀" (4B, 2 u16) + "中" (3B, 1 u16) + "z" (1B, 1 u16)
+        let line = "aé🚀中z";
+        let idx_a = 0;
+        let idx_e = "a".len();
+        let idx_rocket = "aé".len();
+        let idx_zhong = "aé🚀".len();
+        let idx_z = "aé🚀中".len();
+        let idx_end = line.len();
+
+        assert_eq!(utf8_byte_to_utf16(line, idx_a), 0);
+        assert_eq!(utf8_byte_to_utf16(line, idx_e), 1);
+        assert_eq!(utf8_byte_to_utf16(line, idx_rocket), 2);
+        assert_eq!(utf8_byte_to_utf16(line, idx_zhong), 4);
+        assert_eq!(utf8_byte_to_utf16(line, idx_z), 5);
+        assert_eq!(utf8_byte_to_utf16(line, idx_end), 6);
+
+        assert_eq!(utf16_to_utf8_byte(line, 0), idx_a);
+        assert_eq!(utf16_to_utf8_byte(line, 1), idx_e);
+        assert_eq!(utf16_to_utf8_byte(line, 2), idx_rocket);
+        assert_eq!(utf16_to_utf8_byte(line, 4), idx_zhong);
+        assert_eq!(utf16_to_utf8_byte(line, 5), idx_z);
+        assert_eq!(utf16_to_utf8_byte(line, 6), idx_end);
+        assert_eq!(utf16_to_utf8_byte(line, 99), idx_end);
+        assert_eq!(utf16_to_utf8_byte_strict(line, 7), None);
+    }
+
+    #[test]
+    fn symbol_column_resolution_respects_word_boundaries_occurrence_and_utf16() {
+        let src =
+            "const account = counter(count) + count;\nconst label = \"🚀\" + foo(bar);\n";
+
+        // Word-boundary match skips `account` and `counter`, picks first `count`.
+        let p1 = resolve_position_in_text(src, Some(1), None, Some("count"), None).unwrap();
+        assert_eq!(
+            p1,
+            Position {
+                line: 0,
+                character: 24
+            }
+        );
+
+        // Second occurrence via explicit `occurrence`.
+        let p2 = resolve_position_in_text(src, Some(1), None, Some("count"), Some(2)).unwrap();
+        assert_eq!(
+            p2,
+            Position {
+                line: 0,
+                character: 33
+            }
+        );
+
+        // Second occurrence via `symbol#N` syntax.
+        let p2_hash =
+            resolve_position_in_text(src, Some(1), None, Some("count#2"), None).unwrap();
+        assert_eq!(p2_hash, p2);
+
+        // UTF-16 column after surrogate-pair emoji 🚀 (takes 2 UTF-16 units).
+        // Line 2: `const label = "` (15) + `🚀` (2) + `" + ` (4) = 21 for `foo`.
+        let p_utf16 = resolve_position_in_text(src, Some(2), None, Some("foo"), None).unwrap();
+        assert_eq!(
+            p_utf16,
+            Position {
+                line: 1,
+                character: 21
+            }
+        );
+
+        // Explicit 1-based column fallback.
+        let p_col = resolve_position_in_text(src, Some(1), Some(7), None, None).unwrap();
+        assert_eq!(
+            p_col,
+            Position {
+                line: 0,
+                character: 6
+            }
+        );
+
+        // Out-of-bounds occurrence fails.
+        assert!(resolve_position_in_text(src, Some(1), None, Some("count"), Some(3)).is_err());
+        assert!(resolve_position_in_text(src, Some(1), None, Some("missing"), None).is_err());
+    }
+
+    #[tokio::test]
+    async fn rename_preview_renders_exact_snippets_without_modifying_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = canonicalize_or_normalize(dir.path());
+        let math_path = cwd.join("math.ts");
+        let main_path = cwd.join("main.ts");
+
+        let math_src = "export function sum(a: number, b: number) { return a + b; }\n";
+        let main_src = "import { sum } from \"./math\";\nconst value = sum(2, 1);\nfunction shadow(sum: number) { return sum; }\nconst example = \"sum(1, 2)\";\n";
+        tokio::fs::write(&math_path, math_src).await.unwrap();
+        tokio::fs::write(&main_path, main_src).await.unwrap();
+
+        let math_uri = path_to_url(&math_path).unwrap();
+        let main_uri = path_to_url(&main_path).unwrap();
+
+        // Include both `documentChanges` and bogus `changes` to verify `documentChanges` wins.
+        let edit: WorkspaceEdit = serde_json::from_value(json!({
+            "changes": {
+                main_uri.as_str(): [
+                    { "range": { "start": { "line": 3, "character": 0 }, "end": { "line": 3, "character": 5 } }, "newText": "BOGUS" }
+                ]
+            },
+            "documentChanges": [
+                {
+                    "textDocument": { "uri": math_uri.as_str(), "version": 1 },
+                    "edits": [
+                        { "range": { "start": { "line": 0, "character": 16 }, "end": { "line": 0, "character": 19 } }, "newText": "add" }
+                    ]
+                },
+                {
+                    "textDocument": { "uri": main_uri.as_str(), "version": 1 },
+                    "edits": [
+                        { "range": { "start": { "line": 0, "character": 9 }, "end": { "line": 0, "character": 12 } }, "newText": "add" },
+                        { "range": { "start": { "line": 1, "character": 14 }, "end": { "line": 1, "character": 17 } }, "newText": "add" }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+
+        let preview = format_rename_preview(&edit, &cwd).await.unwrap();
+        let re1 = regex::Regex::new(
+            r"main\.ts:1:\d+[^\n]*import \{ sum \}[^\n]*→[^\n]*import \{ add \}",
+        )
+        .unwrap();
+        let re2 =
+            regex::Regex::new(r"main\.ts:2:\d+[^\n]*sum\(2, 1\)[^\n]*→[^\n]*add\(2, 1\)").unwrap();
+        let re_shadow = regex::Regex::new(r"main\.ts:[34]:").unwrap();
+
+        assert!(re1.is_match(&preview), "preview was:\n{preview}");
+        assert!(re2.is_match(&preview), "preview was:\n{preview}");
+        assert!(!re_shadow.is_match(&preview), "preview was:\n{preview}");
+
+        // Preview must never modify files on disk.
+        assert_eq!(tokio::fs::read_to_string(&main_path).await.unwrap(), main_src);
+        assert_eq!(tokio::fs::read_to_string(&math_path).await.unwrap(), math_src);
+    }
+
+    #[test]
+    fn apply_text_edits_handles_reverse_order_utf16_multiline_crlf_and_overlaps() {
+        // Multiple edits on one line given in forward order, plus UTF-16 emoji offset.
+        let src = "const x = \"🚀\" + sum(sum(1, 2), 3);\r\nconst y = sum(4, 5);\r\n";
+        // Line 0 UTF-16: `const x = "` (11) + `🚀` (2) + `" + ` (4) = 17 (`sum`), 21 (`sum`)
+        let edits = vec![
+            TextEdit {
+                range: Range::new(Position::new(0, 17), Position::new(0, 20)),
+                new_text: "add".to_string(),
+            },
+            TextEdit {
+                range: Range::new(Position::new(0, 21), Position::new(0, 24)),
+                new_text: "add".to_string(),
+            },
+            TextEdit {
+                range: Range::new(Position::new(1, 10), Position::new(1, 13)),
+                new_text: "add".to_string(),
+            },
+        ];
+        let applied = apply_text_edits_to_string(src, &edits).unwrap();
+        assert_eq!(
+            applied,
+            "const x = \"🚀\" + add(add(1, 2), 3);\r\nconst y = add(4, 5);\r\n"
+        );
+
+        // Two zero-width insertions at the same position must land in array order.
+        let inserts = vec![
+            TextEdit {
+                range: Range::new(Position::new(0, 0), Position::new(0, 0)),
+                new_text: "first ".to_string(),
+            },
+            TextEdit {
+                range: Range::new(Position::new(0, 0), Position::new(0, 0)),
+                new_text: "second ".to_string(),
+            },
+        ];
+        assert_eq!(
+            apply_text_edits_to_string("world", &inserts).unwrap(),
+            "first second world"
+        );
+
+        // Duplicate identical edits collapse cleanly.
+        let dupes = vec![
+            TextEdit {
+                range: Range::new(Position::new(0, 0), Position::new(0, 3)),
+                new_text: "bar".to_string(),
+            },
+            TextEdit {
+                range: Range::new(Position::new(0, 0), Position::new(0, 3)),
+                new_text: "bar".to_string(),
+            },
+        ];
+        assert_eq!(apply_text_edits_to_string("foo()", &dupes).unwrap(), "bar()");
+
+        // Overlapping edits are rejected.
+        let overlapping = vec![
+            TextEdit {
+                range: Range::new(Position::new(0, 0), Position::new(0, 4)),
+                new_text: "a".to_string(),
+            },
+            TextEdit {
+                range: Range::new(Position::new(0, 2), Position::new(0, 6)),
+                new_text: "b".to_string(),
+            },
+        ];
+        assert!(apply_text_edits_to_string("abcdef", &overlapping).is_err());
+    }
+
+    #[tokio::test]
+    async fn run_lsp_enforces_readonly_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = LspManager::new();
+        let args = LspArgs {
+            action: "rename".to_string(),
+            file: Some("main.ts".to_string()),
+            line: Some(1),
+            column: None,
+            symbol: Some("sum".to_string()),
+            occurrence: None,
+            query: None,
+            limit: None,
+        };
+        let err = run_lsp(&manager, dir.path(), args, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("read-only"));
+        assert!(is_readonly_action("typeDefinition"));
+        assert!(is_readonly_action("incoming_calls"));
+        assert!(!is_readonly_action("rename"));
+    }
+
+    #[test]
+    fn project_root_and_language_detection_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = canonicalize_or_normalize(dir.path());
+        let pkg = cwd.join("packages").join("web");
+        let src_dir = pkg.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(pkg.join("tsconfig.json"), "{}").unwrap();
+        let ts_file = src_dir.join("app.tsx");
+        std::fs::write(&ts_file, "export const x = 1;\n").unwrap();
+
+        let (family, lang_id) = detect_language(&ts_file).unwrap();
+        assert_eq!(family, LanguageFamily::TypeScript);
+        assert_eq!(lang_id, "typescriptreact");
+
+        let root = find_project_root(&ts_file, &cwd, family.root_markers());
+        assert_eq!(root, pkg);
+
+        assert_eq!(parse_tsc_major_version("Version 7.0.2\n"), Some(7));
+        assert_eq!(parse_tsc_major_version("Version 5.8.3\n"), Some(5));
+    }
+
+    #[tokio::test]
+    async fn eol_sentinel_u32_max_formatting_does_not_overflow() {
+        let diag: Diagnostic = serde_json::from_value(json!({
+            "range": {
+                "start": { "line": u32::MAX, "character": u32::MAX },
+                "end": { "line": u32::MAX, "character": u32::MAX }
+            },
+            "severity": 1,
+            "message": "eof sentinel"
+        }))
+        .unwrap();
+        let line = format_diagnostic_line(&diag, "file.ts");
+        assert!(line.contains("eof sentinel"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = canonicalize_or_normalize(dir.path());
+        let file = cwd.join("a.ts");
+        tokio::fs::write(&file, "const x = 1;\n").await.unwrap();
+        let uri = path_to_url(&file).unwrap();
+        let edit: WorkspaceEdit = serde_json::from_value(json!({
+            "changes": {
+                uri.as_str(): [
+                    {
+                        "range": {
+                            "start": { "line": u32::MAX, "character": u32::MAX },
+                            "end": { "line": u32::MAX, "character": u32::MAX }
+                        },
+                        "newText": "y"
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+        let preview = format_rename_preview(&edit, &cwd).await.unwrap();
+        assert!(preview.contains("source snippet unavailable"));
+    }
+
+    #[tokio::test]
+    async fn lsp_manager_shutdown_rejects_new_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = LspManager::new();
+        manager.shutdown_all().await;
+
+        let err = manager
+            .get_or_start_for_family(
+                LanguageFamily::TypeScript,
+                dir.path(),
+                dir.path(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DevkitError::Cancelled(_)));
+    }
+}

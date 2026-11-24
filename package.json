@@ -1,24 +1,18 @@
 {
   "name": "agy-devkit",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "start": "bun server.ts",
-    "test": "bun test",
-    "pack:plugin": "bun scripts/pack-plugin.ts"
-  },
-  "dependencies": {
-    "@modelcontextprotocol/sdk": "1.32.2",
-    "@oh-my-pi/omptype": "19.1.0",
-    "@oh-my-pi/pi-coding-agent": "19.1.0",
-    "@oh-my-pi/pi-natives": "19.1.0",
-    "typescript": "7.0.2"
-  },
-  "patchedDependencies": {
-    "@oh-my-pi/pi-coding-agent@19.1.0": "patches/@oh-my-pi%2Fpi-coding-agent@19.1.0.patch"
+    "build": "cargo build --release",
+    "test:rust": "cargo test",
+    "test:runners": "bun test runners/runners.test.ts",
+    "test:e2e": "bun test tests/mcp_e2e.test.ts",
+    "test": "cargo test && bun test",
+    "doctor": "cargo run -- doctor"
   },
   "devDependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
     "@types/bun": "1.4.5"
   }
 }

@@ -1,0 +1,39 @@
+{
+  "mcpServers": {
+    "tools": {
+      "command": "/bin/sh",
+      "args": [
+        "${PLUGIN_ROOT}/bin/launch.sh"
+      ],
+      "tools": {
+        "open_workspace": {
+          "eager": true
+        },
+        "close_workspace": {
+          "eager": true
+        },
+        "lsp": {
+          "eager": true
+        },
+        "lsp_rename": {
+          "eager": true
+        },
+        "ast_grep": {
+          "eager": true
+        },
+        "ast_edit": {
+          "eager": true
+        },
+        "eval": {
+          "eager": true
+        },
+        "snapshot_read": {
+          "eager": true
+        },
+        "block_edit": {
+          "eager": true
+        }
+      }
+    }
+  }
+}
