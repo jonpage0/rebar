@@ -1,6 +1,6 @@
 # Agy Devkit
 
-A standalone Rust MCP server and Antigravity plugin focused on local code intelligence and execution. It complements Antigravity's native `read_file`, `edit_file`, and `write_file` (which stay best for everyday reads, small targeted edits, and new files) with cross-file LSP navigation and shadow-safe symbol renames, structural AST search and rewrites, persistent Python and JavaScript/Bun kernels, and snapshot-verified large/block/multi-file edits.
+A standalone Rust MCP server and Antigravity plugin focused on local code intelligence and execution. It complements Antigravity's native `read_file`, `edit_file`, and `write_file` (which stay best for everyday reads, small targeted edits, and new files) with cross-file LSP navigation, blast-radius impact analysis, and shadow-safe symbol renames; structural AST search and rewrites; persistent Python and JavaScript/Bun kernels; and snapshot-verified large/block/multi-file edits with instant post-edit diagnostics and transactional undo.
 
 Antigravity keeps its own agent loop and permissions. The server runs as your OS user; an `eval` cell can execute local code. Only enable it for agents and work you trust.
 
@@ -8,19 +8,27 @@ Antigravity keeps its own agent loop and permissions. The server runs as your OS
 
 ## Tools
 
-`agy-devkit` exposes nine local coding tools:
+`agy-devkit` exposes ten local coding tools:
 
-- `open_workspace`, `close_workspace` — manage isolated workspace handles, snapshots, registers, and persistent eval kernels
-- `lsp`, `lsp_rename` — cross-file semantic navigation/diagnostics and shadow-safe previewable symbol renames
+- `open_workspace`, `close_workspace` — manage isolated workspace handles, snapshots, registers, edit transaction journals, stored result handles, and persistent eval kernels
+- `lsp`, `lsp_rename` — cross-file semantic navigation, diagnostics, blast-radius `impact` analysis, and shadow-safe previewable symbol renames
 - `ast_grep`, `ast_edit` — structural syntax search and previewable AST rewrites
-- `eval` — persistent stateful Python (`py`) and JavaScript/Bun (`js`) kernels with in-cell `tool.lsp`, `tool.ast_grep`, and `tool.snapshot_read` (`tool.read`) bridges
+- `eval` — persistent stateful Python (`py`) and JavaScript/Bun (`js`) kernels with in-cell `tool.lsp`, `tool.ast_grep`, `tool.snapshot_read` (`tool.read`), and `tool.result` / `tool.results` bridges
 - `snapshot_read`, `block_edit` — verified `[path#TAG]` range/tail reads and stale-safe edits for large line ranges (`PUT N.=M:`), whole AST/Markdown blocks (`PUT N*:`), multi-file batches, and cross-file cut-and-move (`CUT N* @reg` → `PUT <M @reg`) without re-emitting large target blocks
+- `undo` — list, dry-run, and conflict-checked rollback of committed `tx_N` transactions from `block_edit`, `ast_edit`, and `lsp_rename` without `git checkout`
+
+### Highlights (v0.3.0)
+
+- **Blast-radius impact:** Run `lsp` with `action: "impact"` before refactoring shared symbols to inspect a bounded caller/reference tree along with affected test files.
+- **Instant post-edit diagnostics:** Pass `diagnostics: true` on `block_edit`, `ast_edit` (`apply: true`), or `lsp_rename` (`apply: true`) to receive LSP errors and warnings on touched files in the same tool call.
+- **Transactional `undo`:** Every committed `block_edit`, `ast_edit`, and `lsp_rename` records a `tx_N` transaction; reverse multi-file edits safely in dirty worktrees using `undo` (`list: true`, `dry_run: true`, `tx_id`, `force`).
+- **Searchable result handles (`res_N`):** Large `ast_grep` and `lsp` queries return a concise preview plus a `res_N` handle so `eval` cells can inspect, filter, or group the complete dataset via `await tool.result("res_N")` and `await tool.results()` without rerunning or flooding context.
 
 ## Install
 
 ### Option 1: One-Command Auto-Install for Antigravity & T3 Code (recommended)
 
-The `agy-devkit` binary embeds the entire Antigravity plugin bundle (`plugin.json`, `mcp_config.json`, `rules/AGENTS.md`, `bin/launch.sh`) and auto-detects both **stock Antigravity** (`~/.gemini/config`) and **every T3 Code Antigravity provider profile** (`~/.t3/userdata/providers/antigravity/*/config`):
+The `agy-devkit` binary embeds the entire Antigravity plugin bundle (`plugin.json`, `mcp_config.json`, `assets/logo.svg`, `rules/AGENTS.md`, `bin/launch.sh`) and auto-detects both **stock Antigravity** (`~/.gemini/config`) and **every T3 Code Antigravity provider profile** (`~/.t3/userdata/providers/antigravity/*/config`):
 
 ```sh
 # Build from source (or download the prebuilt binary from GitHub Releases):
@@ -70,7 +78,7 @@ agy plugin validate --strict ./agy-devkit
 agy plugin install ./agy-devkit
 ```
 
-Or validate/install via the GitHub Release's `marketplace.json` URL (for example, `https://github.com/jonpage/agy-devkit/releases/download/v0.2.0/marketplace.json`).
+Or validate/install via the GitHub Release's `marketplace.json` URL (for example, `https://github.com/jonpage/agy-devkit/releases/download/v0.3.0/marketplace.json`).
 
 If a release's `checksums.sha256` (matching `packaging/plugin.json`'s `version`) has been committed into `packaging/checksums.sha256`, you can also install directly from GitHub:
 
@@ -116,7 +124,7 @@ Optionally include [rules/devkit.md](rules/devkit.md) in your Antigravity rules.
    ```
 
    `agy-devkit doctor` checks for installed language servers (`tsgo`, `tsc`, `typescript-language-server`, `basedpyright-langserver`, `pyright-langserver`, `rust-analyzer`, `gopls`, `clangd`, `zls`) and optional `eval` runtimes (`python3`, `bun`, `node`), printing status and install hints.
-   - `snapshot_read`, `block_edit`, `ast_grep`, `ast_edit`, and workspace management work out of the box with no external runtime.
+   - `snapshot_read`, `block_edit`, `undo`, `ast_grep`, `ast_edit`, and workspace management work out of the box with no external runtime.
    - `eval` uses local `python3` for `py` cells and `bun` (or `node`) for `js` cells.
    - `lsp` and `lsp_rename` use whichever compatible language server is installed for your project's language.
 
@@ -124,7 +132,7 @@ Optionally include [rules/devkit.md](rules/devkit.md) in your Antigravity rules.
 
    Start a new local Antigravity thread. In `/mcp`, look for the plugin server `agy-devkit_tools` (or `agy-devkit` for a direct install). Ask the agent to open your project, set a Python or JavaScript variable in `eval`, then print it in the next turn. A live second result proves the kernel persisted. If MCP approval is requested, review the specific call.
 
-The plugin ships its own always-on rules (`rules/AGENTS.md`) and eager declarations for all 9 coding tools; it does not edit global `AGENTS.md`, change permissions, or configure other agents. If you already registered a direct `agy-devkit` server, keep only one registration for the same workspace. T3 may use a separate Antigravity profile: a stock CLI installation is not proof that tools are loaded in T3. Install the plugin in the profile that runs the agent and verify in a fresh thread there.
+The plugin ships its own always-on rules (`rules/AGENTS.md`) and eager declarations for all 10 coding tools; it does not edit global `AGENTS.md`, change permissions, or configure other agents. If you already registered a direct `agy-devkit` server, keep only one registration for the same workspace. T3 may use a separate Antigravity profile: a stock CLI installation is not proof that tools are loaded in T3. Install the plugin in the profile that runs the agent and verify in a fresh thread there.
 
 ## Packaging & Releases (Maintainers)
 
@@ -143,4 +151,4 @@ Artifacts are written under `dist/`:
 - `dist/agy-devkit-<version>-universal.zip` (universal POSIX launcher + `checksums.sha256`)
 - `dist/marketplace.json` (generated by `--universal` with the release ZIP URL and pinned 64-hex `sha256`)
 
-Tagging `v<version>` (for example, `git tag v0.2.0 && git push origin v0.2.0`) triggers `.github/workflows/release.yml`, which builds release binaries for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu`, generates `checksums.sha256`, packs all four offline plugin ZIPs plus the universal plugin ZIP and `marketplace.json`, and attaches every artifact to the GitHub Release. To also enable direct GitHub installs from `tree/main/packaging`, commit the published release's `checksums.sha256` to `packaging/checksums.sha256` matching `packaging/plugin.json`'s `version`.
+Tagging `v<version>` (for example, `git tag v0.3.0 && git push origin v0.3.0`) triggers `.github/workflows/release.yml`, which builds release binaries for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu`, generates `checksums.sha256`, packs all four offline plugin ZIPs plus the universal plugin ZIP and `marketplace.json`, and attaches every artifact to the GitHub Release. To also enable direct GitHub installs from `tree/main/packaging`, commit the published release's `checksums.sha256` to `packaging/checksums.sha256` matching `packaging/plugin.json`'s `version`.

@@ -2,8 +2,9 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agy-devkit",
   "displayName": "Agy Devkit",
-  "version": "0.2.0",
-  "description": "Standalone local coding toolkit with persistent Python and JavaScript kernels, snapshot-based file edits, language-server navigation, AST search, and previewable refactors.",
+  "version": "0.3.0",
+  "description": "Standalone local coding toolkit with persistent Python and JavaScript kernels, snapshot-based edits with transactional undo, language-server navigation and impact analysis, AST search, and previewable refactors.",
+  "logo": "assets/logo.svg",
   "author": {
     "name": "Jon Page"
   },

@@ -1,6 +1,12 @@
 # Agy Devkit Plugin
 
-Standalone Antigravity plugin complementing native `read_file`, `edit_file`, and `write_file` with semantic LSP navigation and renames (`lsp`, `lsp_rename`), structural AST search and rewrites (`ast_grep`, `ast_edit`), persistent Python and JavaScript kernels (`eval`), and large/block/multi-file edits (`snapshot_read`, `block_edit`) via the native `agy-devkit` binary.
+Standalone Antigravity plugin complementing native `read_file`, `edit_file`, and `write_file` with 10 eager local coding tools via the native `agy-devkit` binary:
+
+- **Workspace & undo:** `open_workspace`, `close_workspace`, `undo` (conflict-checked rollback of committed `tx_N` multi-file transactions without `git checkout`)
+- **Semantic LSP intelligence:** `lsp` (definitions, references, hover, symbols, diagnostics, and blast-radius `impact` trees with affected test files) and `lsp_rename`
+- **Structural AST search & rewrites:** `ast_grep`, `ast_edit`
+- **Snapshot-verified block edits:** `snapshot_read`, `block_edit` (pass `diagnostics: true` on `block_edit`, `ast_edit`, or `lsp_rename` for immediate post-edit LSP diagnostics)
+- **Persistent execution & result inspection:** `eval` (stateful Python and JavaScript kernels that can inspect full `res_N` datasets from large `ast_grep`/`lsp` queries via `await tool.result("res_N")` and `await tool.results()`)
 
 ## Runtime & Launch
 

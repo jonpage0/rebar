@@ -1,18 +1,20 @@
 import { describe, expect, test } from 'bun:test';
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { copyFile, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { copyFile, mkdtemp, realpath, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+
+type ToolName = 'snapshot_read' | 'read' | 'lsp' | 'ast_grep' | 'result' | 'results';
 
 type OutboundFrame =
   | { type: 'ready' }
   | { type: 'stdout'; id: string; data: string }
   | { type: 'stderr'; id: string; data: string }
-  | { type: 'tool_call'; id: string; evalId: string; name: 'snapshot_read' | 'read' | 'lsp' | 'ast_grep'; args: Record<string, unknown> }
+  | { type: 'tool_call'; id: string; evalId: string; name: ToolName; args: Record<string, unknown> }
   | { type: 'done'; id: string; ok: boolean; value?: string; error?: string };
 
 type ToolHandler = (
-  call: { id: string; evalId: string; name: 'snapshot_read' | 'read' | 'lsp' | 'ast_grep'; args: Record<string, unknown> },
+  call: { id: string; evalId: string; name: ToolName; args: Record<string, unknown> },
 ) => Promise<{ text: string; isError?: boolean }> | { text: string; isError?: boolean };
 
 interface EvalOutcome {
@@ -229,6 +231,34 @@ async function withWorker(
   }
 }
 
+const PACKAGE_COUNTS: ReadonlyArray<readonly [string, number]> = [
+  ['pkg-a', 1000],
+  ['pkg-b', 800],
+  ['pkg-c', 600],
+  ['pkg-d', 500],
+  ['pkg-e', 400],
+  ['pkg-f', 350],
+  ['pkg-g', 200],
+  ['pkg-h', 150],
+];
+
+function buildSyntheticAstMatches() {
+  const items: Array<{ package: string; file: string; line: number; text: string }> = [];
+  let seq = 0;
+  for (const [pkg, count] of PACKAGE_COUNTS) {
+    for (let i = 0; i < count; i++) {
+      seq++;
+      items.push({
+        package: pkg,
+        file: `packages/${pkg}/src/file_${i % 20}.ts`,
+        line: (i % 200) + 1,
+        text: `callTarget(arg_${seq})`,
+      });
+    }
+  }
+  return items;
+}
+
 describe('Python runner (runners/runner.py)', () => {
   test('persists state, isolates workers, and handles imports/functions/dataclasses', async () => {
     const w1 = new RunnerClient('python3', [PY_RUNNER]);
@@ -426,6 +456,233 @@ print(a.text + "|" + b.text)
       expect(after.ok).toBe(true);
       expect(after.stdout).toBe('100\n');
     });
+  });
+
+  test('supports tool.result, tool.last_result, tool.results, disk-backed hydration, and error handling', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agy-py-results-'));
+    try {
+      const matches = buildSyntheticAstMatches();
+      expect(matches.length).toBe(4000);
+      const res2JsonPath = join(dir, 'res_2.json');
+      const res2TextPath = join(dir, 'res_2.txt');
+      await writeFile(
+        res2JsonPath,
+        JSON.stringify({
+          id: 'res_2',
+          tool: 'ast_grep',
+          summary: '4000 matches across 8 packages',
+          total: 4000,
+          shown: 50,
+          truncated: true,
+          path: res2JsonPath,
+          text_path: res2TextPath,
+          items: matches,
+        }),
+        'utf8',
+      );
+
+      await withWorker('python3', [PY_RUNNER], async (client) => {
+        // 1. Inline small result via tool.result("res_1"), tool.last_result(), tool.result(), and filter kwargs
+        const inlinePayload = {
+          id: 'res_1',
+          tool: 'lsp',
+          summary: '2 references',
+          total: 2,
+          shown: 2,
+          truncated: false,
+          path: join(dir, 'res_1.json'),
+          text_path: join(dir, 'res_1.txt'),
+          items: [
+            { path: 'a.ts', line: 10 },
+            { path: 'b.ts', line: 20 },
+          ],
+          text: 'a.ts:10\nb.ts:20\n',
+        };
+        const rInline = await client.eval(
+          `
+r1 = await tool.result("res_1")
+print(
+    r1.id, r1.tool, r1.summary, r1.total, r1.shown, r1.truncated,
+    len(r1), len(r1["items"]), r1["total"], r1.get("summary"), r1.get("missing", "fallback"),
+    r1.text == "a.ts:10\\nb.ts:20\\n", r1["text"] == r1.text,
+    "StoredResult" in repr(r1) and "res_1" in repr(r1),
+)
+r_last = await tool.last_result()
+r_def = await tool.result()
+r_filt = await tool.result("res_1", query="b.ts", offset=0, limit=1)
+print(r_last.id, r_def.id, r_filt.matched, r_filt["offset"], len(r_filt), r_filt.items[0]["path"])
+`,
+          {
+            onToolCall: (call) => {
+              expect(call.name).toBe('result');
+              if (call.args.query === 'b.ts') {
+                expect(call.args).toEqual({ id: 'res_1', query: 'b.ts', offset: 0, limit: 1 });
+                return {
+                  text: JSON.stringify({
+                    id: 'res_1',
+                    tool: 'lsp',
+                    summary: '2 references',
+                    total: 2,
+                    matched: 1,
+                    offset: 0,
+                    returned: 1,
+                    path: join(dir, 'res_1.json'),
+                    text_path: join(dir, 'res_1.txt'),
+                    items: [{ path: 'b.ts', line: 20 }],
+                  }),
+                  isError: false,
+                };
+              }
+              return { text: JSON.stringify(inlinePayload), isError: false };
+            },
+          },
+        );
+        expect(rInline.ok).toBe(true);
+        expect(rInline.toolCalls.map((c) => c.args)).toEqual([
+          { id: 'res_1' },
+          { id: 'latest' },
+          {},
+          { id: 'res_1', query: 'b.ts', offset: 0, limit: 1 },
+        ]);
+        expect(rInline.stdout).toBe(
+          'res_1 lsp 2 references 2 2 False 2 2 2 2 references fallback True True True\n' +
+            'res_1 res_1 1 0 1 b.ts\n',
+        );
+
+        // 2. Large disk-backed result: envelope omits items & text; res_2.txt does NOT exist yet
+        const rBig = await client.eval(
+          `
+from collections import Counter
+big = await tool.result("res_2")
+counts = Counter(m["package"] for m in big.items)
+summary_repr = repr(big)
+print(
+    len(big), big.total, big.shown, big.truncated,
+    counts["pkg-a"], counts["pkg-d"], counts["pkg-h"], sum(counts.values()),
+    "res_2" in summary_repr and "items=4000" in summary_repr,
+)
+`,
+          {
+            onToolCall: (call) => {
+              expect(call.name).toBe('result');
+              expect(call.args).toEqual({ id: 'res_2' });
+              return {
+                text: JSON.stringify({
+                  id: 'res_2',
+                  tool: 'ast_grep',
+                  summary: '4000 matches across 8 packages',
+                  total: 4000,
+                  shown: 50,
+                  truncated: true,
+                  path: res2JsonPath,
+                  text_path: res2TextPath,
+                }),
+                isError: false,
+              };
+            },
+          },
+        );
+        expect(rBig.ok).toBe(true);
+        expect(rBig.stdout).toBe('4000 4000 50 True 1000 500 150 4000 True\n');
+
+        // Create res_2.txt AFTER hydration to prove .text is genuinely lazy, then unlink to prove caching
+        const fullText = 'full-text-header\n4000 matches rendered\n';
+        await writeFile(res2TextPath, fullText, 'utf8');
+        const rLazyText = await client.eval('print(big.text == "full-text-header\\n4000 matches rendered\\n", big["text"] == big.text)');
+        expect(rLazyText.ok).toBe(true);
+        expect(rLazyText.stdout).toBe('True True\n');
+
+        await unlink(res2TextPath);
+        const rCachedText = await client.eval('print(big.text == "full-text-header\\n4000 matches rendered\\n")');
+        expect(rCachedText.ok).toBe(true);
+        expect(rCachedText.stdout).toBe('True\n');
+
+        // 3. tool.results() listing multiple stored results (attribute + dict access + json_path fallback)
+        const rList = await client.eval(
+          `
+entries = await tool.results()
+print(
+    len(entries),
+    entries[0].id, entries[0]["id"], entries[0].total, entries[0]["total"], entries[0].truncated,
+    entries[1].id, entries[1].path.endswith("res_1.json"),
+)
+`,
+          {
+            onToolCall: (call) => {
+              expect(call.name).toBe('results');
+              expect(call.args).toEqual({});
+              return {
+                text: JSON.stringify([
+                  {
+                    id: 'res_2',
+                    tool: 'ast_grep',
+                    summary: '4000 matches across 8 packages',
+                    total: 4000,
+                    shown: 50,
+                    truncated: true,
+                    path: res2JsonPath,
+                    text_path: res2TextPath,
+                  },
+                  {
+                    id: 'res_1',
+                    tool: 'lsp',
+                    summary: '2 references',
+                    total: 2,
+                    shown: 2,
+                    truncated: false,
+                    json_path: join(dir, 'res_1.json'),
+                    text_path: join(dir, 'res_1.txt'),
+                  },
+                ]),
+                isError: false,
+              };
+            },
+          },
+        );
+        expect(rList.ok).toBe(true);
+        expect(rList.stdout).toBe('2 res_2 res_2 4000 4000 True res_1 True\n');
+
+        // 4. Unknown result ID (isError: true) raises cleanly without crashing worker
+        const rMissingUncaught = await client.eval('await tool.result("res_999")', {
+          onToolCall: (call) => {
+            expect(call.name).toBe('result');
+            expect(call.args).toEqual({ id: 'res_999' });
+            return { text: 'Unknown result handle: res_999', isError: true };
+          },
+        });
+        expect(rMissingUncaught.ok).toBe(false);
+        expect(rMissingUncaught.error).toContain('RuntimeError');
+        expect(rMissingUncaught.error).toContain('Unknown result handle: res_999');
+
+        const rMissingCaught = await client.eval(
+          `
+try:
+    await tool.result("res_999")
+except RuntimeError as exc:
+    print("caught:", exc)
+`,
+          {
+            onToolCall: () => ({ text: 'Unknown result handle: res_999', isError: true }),
+          },
+        );
+        expect(rMissingCaught.ok).toBe(true);
+        expect(rMissingCaught.stdout).toBe('caught: Unknown result handle: res_999\n');
+
+        const rResultsErr = await client.eval('await tool.results()', {
+          onToolCall: () => ({ text: 'Result store unavailable', isError: true }),
+        });
+        expect(rResultsErr.ok).toBe(false);
+        expect(rResultsErr.error).toContain('RuntimeError');
+        expect(rResultsErr.error).toContain('Result store unavailable');
+
+        // Worker still alive with previous cell state intact
+        const rAlive = await client.eval('print(len(big), big.id)');
+        expect(rAlive.ok).toBe(true);
+        expect(rAlive.stdout).toBe('4000 res_2\n');
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -709,6 +966,255 @@ print(r1.text + '|' + r2.text);
         });
       } finally {
         await rm(standaloneDir, { recursive: true, force: true });
+      }
+    });
+
+    test('supports tool.result, tool.last_result, tool.results, disk-backed hydration, and error handling', async () => {
+      const dir = await mkdtemp(join(tmpdir(), `agy-${runtimeName}-results-`));
+      try {
+        const matches = buildSyntheticAstMatches();
+        expect(matches.length).toBe(4000);
+        const res2JsonPath = join(dir, 'res_2.json');
+        const res2TextPath = join(dir, 'res_2.txt');
+        await writeFile(
+          res2JsonPath,
+          JSON.stringify({
+            id: 'res_2',
+            tool: 'ast_grep',
+            summary: '4000 matches across 8 packages',
+            total: 4000,
+            shown: 50,
+            truncated: true,
+            path: res2JsonPath,
+            text_path: res2TextPath,
+            items: matches,
+          }),
+          'utf8',
+        );
+
+        await withWorker(command, [JS_RUNNER], async (client) => {
+          // 1. Inline small result via tool.result("res_1"), tool.last_result(), tool.result(), and options forms
+          const inlinePayload = {
+            id: 'res_1',
+            tool: 'lsp',
+            summary: '2 references',
+            total: 2,
+            shown: 2,
+            truncated: false,
+            path: join(dir, 'res_1.json'),
+            text_path: join(dir, 'res_1.txt'),
+            items: [
+              { path: 'a.ts', line: 10 },
+              { path: 'b.ts', line: 20 },
+            ],
+            text: 'a.ts:10\nb.ts:20\n',
+          };
+          const rInline = await client.eval(
+            `
+const r1 = await tool.result('res_1');
+print(
+  r1.id, r1.tool, r1.summary, r1.total, r1.shown, r1.truncated,
+  r1.items.length, r1 instanceof Object, r1.items instanceof Array,
+  Object.keys(r1).includes('text'), r1.text === 'a.ts:10\\nb.ts:20\\n',
+);
+const rLast = await tool.last_result();
+const rDef = await tool.result();
+const rObj = await tool.result({ id: 'res_1', query: 'b.ts', offset: 0, limit: 1, skipNull: null, skipUndef: undefined });
+const rPair = await tool.result('res_1', { query: 'a.ts', offset: 0, limit: 1 });
+print(rLast.id, rDef.id, rObj.matched, rObj.offset, rObj.items.length, rObj.items[0].path, rPair.items[0].path);
+`,
+            {
+              onToolCall: (call) => {
+                expect(call.name).toBe('result');
+                if (call.args.query === 'b.ts') {
+                  return {
+                    text: JSON.stringify({
+                      id: 'res_1',
+                      tool: 'lsp',
+                      summary: '2 references',
+                      total: 2,
+                      matched: 1,
+                      offset: 0,
+                      returned: 1,
+                      path: join(dir, 'res_1.json'),
+                      text_path: join(dir, 'res_1.txt'),
+                      items: [{ path: 'b.ts', line: 20 }],
+                    }),
+                    isError: false,
+                  };
+                }
+                if (call.args.query === 'a.ts') {
+                  return {
+                    text: JSON.stringify({
+                      id: 'res_1',
+                      tool: 'lsp',
+                      summary: '2 references',
+                      total: 2,
+                      matched: 1,
+                      offset: 0,
+                      returned: 1,
+                      path: join(dir, 'res_1.json'),
+                      text_path: join(dir, 'res_1.txt'),
+                      items: [{ path: 'a.ts', line: 10 }],
+                    }),
+                    isError: false,
+                  };
+                }
+                return { text: JSON.stringify(inlinePayload), isError: false };
+              },
+            },
+          );
+          expect(rInline.ok).toBe(true);
+          expect(rInline.toolCalls.map((c) => c.args)).toEqual([
+            { id: 'res_1' },
+            { id: 'latest' },
+            {},
+            { id: 'res_1', query: 'b.ts', offset: 0, limit: 1 },
+            { id: 'res_1', query: 'a.ts', offset: 0, limit: 1 },
+          ]);
+          expect(rInline.stdout).toBe(
+            'res_1 lsp 2 references 2 2 false 2 true true true true\n' +
+              'res_1 res_1 1 0 1 b.ts a.ts\n',
+          );
+
+          // 2. Large disk-backed result: envelope omits items & text; res_2.txt does NOT exist yet
+          const rBig = await client.eval(
+            `
+const big = await tool.result('res_2');
+const counts = new Map();
+for (const m of big.items) {
+  counts.set(m.package, (counts.get(m.package) || 0) + 1);
+}
+const totalGrouped = [...counts.values()].reduce((a, b) => a + b, 0);
+print(
+  big.items.length, big.total, big.shown, big.truncated,
+  Object.keys(big).includes('text'),
+  counts.get('pkg-a'), counts.get('pkg-d'), counts.get('pkg-h'), totalGrouped,
+);
+`,
+            {
+              onToolCall: (call) => {
+                expect(call.name).toBe('result');
+                expect(call.args).toEqual({ id: 'res_2' });
+                return {
+                  text: JSON.stringify({
+                    id: 'res_2',
+                    tool: 'ast_grep',
+                    summary: '4000 matches across 8 packages',
+                    total: 4000,
+                    shown: 50,
+                    truncated: true,
+                    path: res2JsonPath,
+                    text_path: res2TextPath,
+                  }),
+                  isError: false,
+                };
+              },
+            },
+          );
+          expect(rBig.ok).toBe(true);
+          expect(rBig.stdout).toBe('4000 4000 50 true true 1000 500 150 4000\n');
+
+          // Write res_2.txt AFTER hydration to prove lazy loading, then delete it to prove caching
+          const fullText = 'full-text-header\n4000 matches rendered\n';
+          await writeFile(res2TextPath, fullText, 'utf8');
+          const rLazyText = await client.eval(
+            "print(big.text === 'full-text-header\\n4000 matches rendered\\n')",
+          );
+          expect(rLazyText.ok).toBe(true);
+          expect(rLazyText.stdout).toBe('true\n');
+
+          await unlink(res2TextPath);
+          const rCachedText = await client.eval(
+            "print(big.text === 'full-text-header\\n4000 matches rendered\\n')",
+          );
+          expect(rCachedText.ok).toBe(true);
+          expect(rCachedText.stdout).toBe('true\n');
+
+          // 3. tool.results() listing multiple stored results
+          const rList = await client.eval(
+            `
+const entries = await tool.results();
+print(
+  Array.isArray(entries), entries instanceof Array, entries.length,
+  entries[0].id, entries[0].total, entries[0].truncated,
+  entries[1].id, entries[1].path.endsWith('res_1.json'),
+);
+`,
+            {
+              onToolCall: (call) => {
+                expect(call.name).toBe('results');
+                expect(call.args).toEqual({});
+                return {
+                  text: JSON.stringify([
+                    {
+                      id: 'res_2',
+                      tool: 'ast_grep',
+                      summary: '4000 matches across 8 packages',
+                      total: 4000,
+                      shown: 50,
+                      truncated: true,
+                      path: res2JsonPath,
+                      text_path: res2TextPath,
+                    },
+                    {
+                      id: 'res_1',
+                      tool: 'lsp',
+                      summary: '2 references',
+                      total: 2,
+                      shown: 2,
+                      truncated: false,
+                      json_path: join(dir, 'res_1.json'),
+                      text_path: join(dir, 'res_1.txt'),
+                    },
+                  ]),
+                  isError: false,
+                };
+              },
+            },
+          );
+          expect(rList.ok).toBe(true);
+          expect(rList.stdout).toBe('true true 2 res_2 4000 true res_1 true\n');
+
+          // 4. Unknown result ID (isError: true) rejects cleanly without crashing worker
+          const rMissingUncaught = await client.eval("await tool.result('res_999')", {
+            onToolCall: (call) => {
+              expect(call.name).toBe('result');
+              expect(call.args).toEqual({ id: 'res_999' });
+              return { text: 'Unknown result handle: res_999', isError: true };
+            },
+          });
+          expect(rMissingUncaught.ok).toBe(false);
+          expect(rMissingUncaught.error).toContain('Unknown result handle: res_999');
+
+          const rMissingCaught = await client.eval(
+            `
+try {
+  await tool.result('res_999');
+} catch (err) {
+  print(err instanceof Error, err.message);
+}
+`,
+            {
+              onToolCall: () => ({ text: 'Unknown result handle: res_999', isError: true }),
+            },
+          );
+          expect(rMissingCaught.ok).toBe(true);
+          expect(rMissingCaught.stdout).toBe('true Unknown result handle: res_999\n');
+
+          const rResultsErr = await client.eval('await tool.results()', {
+            onToolCall: () => ({ text: 'Result store unavailable', isError: true }),
+          });
+          expect(rResultsErr.ok).toBe(false);
+          expect(rResultsErr.error).toContain('Result store unavailable');
+
+          // Worker still alive with previous cell state intact
+          const rAlive = await client.eval('print(big.items.length, big.id)');
+          expect(rAlive.ok).toBe(true);
+          expect(rAlive.stdout).toBe('4000 res_2\n');
+        });
+      } finally {
+        await rm(dir, { recursive: true, force: true });
       }
     });
   });

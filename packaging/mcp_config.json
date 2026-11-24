@@ -32,6 +32,9 @@
         },
         "block_edit": {
           "eager": true
+        },
+        "undo": {
+          "eager": true
         }
       }
     }

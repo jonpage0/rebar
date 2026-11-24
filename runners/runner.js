@@ -5,12 +5,14 @@
 // CommonJS and ES Module contexts on Bun 1.4+ and Node 20+.
 
 (async () => {
-  const [vm, util, mod, path] = await Promise.all([
+  const [vm, util, mod, path, fs] = await Promise.all([
     import('node:vm'),
     import('node:util'),
     import('node:module'),
     import('node:path'),
+    import('node:fs'),
   ]);
+  const readFileSyncFn = fs.readFileSync || (fs.default && fs.default.readFileSync);
 
   const rawStdoutWrite = process.stdout.write.bind(process.stdout);
   const rawStderrWrite = process.stderr.write.bind(process.stderr);
@@ -219,6 +221,37 @@
   }
 
   let makeVmToolResult = (text, isError) => ({ text, isError });
+  let vmJsonParse = (s) => JSON.parse(s);
+  let makeVmError = (msg) => new Error(msg);
+  let makeVmTypeError = (msg) => new TypeError(msg);
+  let makeVmEmptyArray = () => [];
+  let defineVmLazyText = (obj, loadText) => {
+    Object.defineProperty(obj, 'text', {
+      enumerable: true,
+      configurable: true,
+      get() {
+        const val = loadText();
+        if (this === obj) {
+          Object.defineProperty(obj, 'text', {
+            value: val,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        }
+        return val;
+      },
+      set(val) {
+        Object.defineProperty(this, 'text', {
+          value: val,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      },
+    });
+    return obj;
+  };
 
   function callTool(name, args) {
     if (activeEvalId === null) {
@@ -255,11 +288,180 @@
     });
   }
 
+  function buildResultArgs(idOrOpts, maybeOpts) {
+    const args = {};
+    const mergeOpts = (obj) => {
+      if (obj === undefined || obj === null) return;
+      if (typeof obj !== 'object' || Array.isArray(obj)) {
+        throw makeVmTypeError('tool.result options must be a plain object');
+      }
+      for (const [key, val] of Object.entries(obj)) {
+        if (val !== undefined && val !== null) {
+          args[key] = val;
+        }
+      }
+    };
+
+    if (idOrOpts === undefined || idOrOpts === null) {
+      mergeOpts(maybeOpts);
+    } else if (typeof idOrOpts === 'string') {
+      args.id = idOrOpts;
+      mergeOpts(maybeOpts);
+      args.id = idOrOpts;
+    } else if (typeof idOrOpts === 'object' && !Array.isArray(idOrOpts)) {
+      mergeOpts(idOrOpts);
+      mergeOpts(maybeOpts);
+    } else {
+      throw makeVmTypeError('tool.result expects a result id string, an options object, or no arguments');
+    }
+    return args;
+  }
+
+  function hydrateStoredResult(payloadText) {
+    let data;
+    try {
+      data = vmJsonParse(payloadText);
+    } catch (err) {
+      throw makeVmError(`Invalid JSON returned by result tool: ${err && err.message ? err.message : String(err)}`);
+    }
+    if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+      throw makeVmError('Result tool returned non-object JSON payload');
+    }
+
+    if (data.path === undefined && typeof data.json_path === 'string') {
+      data.path = data.json_path;
+    }
+
+    if (data.items === undefined || data.items === null) {
+      if (typeof data.path === 'string' && data.path.length > 0) {
+        let rawDisk;
+        try {
+          rawDisk = readFileSyncFn(data.path, 'utf8');
+        } catch (err) {
+          throw makeVmError(
+            `Failed to read result items from ${data.path}: ${err && err.message ? err.message : String(err)}`,
+          );
+        }
+        let diskData;
+        try {
+          diskData = vmJsonParse(rawDisk);
+        } catch (err) {
+          throw makeVmError(
+            `Failed to parse result JSON from ${data.path}: ${err && err.message ? err.message : String(err)}`,
+          );
+        }
+        if (Array.isArray(diskData)) {
+          data.items = diskData;
+        } else if (diskData !== null && typeof diskData === 'object') {
+          data.items =
+            diskData.items !== undefined && diskData.items !== null ? diskData.items : makeVmEmptyArray();
+          if (data.text_path === undefined && typeof diskData.text_path === 'string') {
+            data.text_path = diskData.text_path;
+          }
+          if (data.text === undefined && typeof diskData.text === 'string') {
+            data.text = diskData.text;
+          }
+        } else {
+          data.items = makeVmEmptyArray();
+        }
+      } else {
+        data.items = makeVmEmptyArray();
+      }
+    }
+
+    if (data.total === undefined || data.total === null) {
+      data.total = Array.isArray(data.items) ? data.items.length : 0;
+    }
+    if (data.shown === undefined || data.shown === null) {
+      data.shown =
+        typeof data.returned === 'number'
+          ? data.returned
+          : Array.isArray(data.items)
+            ? data.items.length
+            : 0;
+    }
+    if (data.truncated === undefined || data.truncated === null) {
+      data.truncated =
+        typeof data.total === 'number' && typeof data.shown === 'number' ? data.shown < data.total : false;
+    }
+
+    if (typeof data.text !== 'string') {
+      delete data.text;
+      const textPath = typeof data.text_path === 'string' ? data.text_path : '';
+      let textLoaded = false;
+      let textCache = '';
+      const loadText = () => {
+        if (!textLoaded) {
+          if (textPath.length > 0) {
+            try {
+              textCache = readFileSyncFn(textPath, 'utf8');
+            } catch (err) {
+              throw makeVmError(
+                `Failed to read result text from ${textPath}: ${err && err.message ? err.message : String(err)}`,
+              );
+            }
+          } else {
+            textCache = '';
+          }
+          textLoaded = true;
+        }
+        return textCache;
+      };
+      defineVmLazyText(data, loadText);
+    }
+
+    return data;
+  }
+
+  async function callResult(idOrOpts, maybeOpts) {
+    const args = buildResultArgs(idOrOpts, maybeOpts);
+    const res = await callTool('result', args);
+    if (res.isError) {
+      throw makeVmError(res.text || 'Failed to load stored result');
+    }
+    return hydrateStoredResult(res.text);
+  }
+
+  async function callResults() {
+    const res = await callTool('results', {});
+    if (res.isError) {
+      throw makeVmError(res.text || 'Failed to list stored results');
+    }
+    let parsed;
+    try {
+      parsed = vmJsonParse(res.text);
+    } catch (err) {
+      throw makeVmError(
+        `Invalid JSON returned by results tool: ${err && err.message ? err.message : String(err)}`,
+      );
+    }
+    let entries;
+    if (Array.isArray(parsed)) {
+      entries = parsed;
+    } else if (parsed !== null && typeof parsed === 'object' && Array.isArray(parsed.results)) {
+      entries = parsed.results;
+    } else {
+      throw makeVmError('Results tool returned non-array JSON payload');
+    }
+    for (const entry of entries) {
+      if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+        throw makeVmError('Results tool list contained non-object entry');
+      }
+      if (entry.path === undefined && typeof entry.json_path === 'string') {
+        entry.path = entry.json_path;
+      }
+    }
+    return entries;
+  }
+
   const toolBridge = Object.freeze({
     snapshot_read: (args) => callTool('snapshot_read', args),
     read: (args) => callTool('read', args),
     lsp: (args) => callTool('lsp', args),
     ast_grep: (args) => callTool('ast_grep', args),
+    result: (idOrOpts, maybeOpts) => callResult(idOrOpts, maybeOpts),
+    last_result: (opts) => callResult('latest', opts),
+    results: () => callResults(),
   });
 
   const sandbox = {
@@ -302,6 +504,40 @@
   vm.runInContext('globalThis.global = globalThis; globalThis.self = globalThis;', vmContext);
   makeVmToolResult = vm.runInContext(
     '(function(text, isError) { return { text: text, isError: isError }; })',
+    vmContext,
+  );
+  vmJsonParse = vm.runInContext('(function(s) { return JSON.parse(s); })', vmContext);
+  makeVmError = vm.runInContext('(function(msg) { return new Error(msg); })', vmContext);
+  makeVmTypeError = vm.runInContext('(function(msg) { return new TypeError(msg); })', vmContext);
+  makeVmEmptyArray = vm.runInContext('(function() { return []; })', vmContext);
+  defineVmLazyText = vm.runInContext(
+    `(function(obj, loadText) {
+      Object.defineProperty(obj, 'text', {
+        enumerable: true,
+        configurable: true,
+        get: function() {
+          var val = loadText();
+          if (this === obj) {
+            Object.defineProperty(obj, 'text', {
+              value: val,
+              writable: true,
+              enumerable: true,
+              configurable: true,
+            });
+          }
+          return val;
+        },
+        set: function(val) {
+          Object.defineProperty(this, 'text', {
+            value: val,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        },
+      });
+      return obj;
+    })`,
     vmContext,
   );
 

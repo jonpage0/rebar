@@ -115,11 +115,13 @@ done
 
 template_manifest="${repo_root}/packaging/plugin.json"
 template_launcher="${repo_root}/packaging/bin/launch.sh"
+template_logo="${repo_root}/packaging/assets/logo.svg"
 rules_src="${repo_root}/rules/devkit.md"
 readme_src="${repo_root}/README.md"
 
 [ -f "$template_manifest" ] || die "missing ${template_manifest}"
 [ -f "$template_launcher" ] || die "missing ${template_launcher}"
+[ -f "$template_logo" ] || die "missing ${template_logo}"
 [ -f "$rules_src" ] || die "missing ${rules_src}"
 [ -f "$readme_src" ] || die "missing ${readme_src}"
 
@@ -172,7 +174,7 @@ trap cleanup EXIT HUP INT TERM
 
 stage=$(mktemp -d "${dist_dir}/.pack.XXXXXX")
 plugin_dir="${stage}/agy-devkit"
-mkdir -p -- "${plugin_dir}/bin" "${plugin_dir}/rules"
+mkdir -p -- "${plugin_dir}/assets" "${plugin_dir}/bin" "${plugin_dir}/rules"
 
 # Write plugin.json
 cat > "${plugin_dir}/plugin.json" <<EOF
@@ -181,7 +183,8 @@ cat > "${plugin_dir}/plugin.json" <<EOF
   "name": "agy-devkit",
   "displayName": "Agy Devkit",
   "version": "${version}",
-  "description": "Standalone local coding toolkit with persistent Python and JavaScript kernels, snapshot-based file edits, language-server navigation, AST search, and previewable refactors.",
+  "description": "Standalone local coding toolkit with persistent Python and JavaScript kernels, snapshot-based edits with transactional undo, language-server navigation and impact analysis, AST search, and previewable refactors.",
+  "logo": "assets/logo.svg",
   "author": {
     "name": "Jon Page"
   },
@@ -190,7 +193,7 @@ cat > "${plugin_dir}/plugin.json" <<EOF
 }
 EOF
 
-# Write mcp_config.json (eager declarations for all 9 core coding tools).
+# Write mcp_config.json (eager declarations for all 10 core coding tools).
 # Antigravity expands ${PLUGIN_ROOT} in "args" (not "command"), so both offline
 # and universal packages invoke /bin/sh "${PLUGIN_ROOT}/bin/launch.sh"; in
 # offline packages launch.sh immediately execs the bundled bin/agy-devkit with
@@ -230,6 +233,9 @@ cat > "${plugin_dir}/mcp_config.json" <<'EOF'
         },
         "block_edit": {
           "eager": true
+        },
+        "undo": {
+          "eager": true
         }
       }
     }
@@ -253,6 +259,7 @@ else
   output="${dist_dir}/agy-devkit-${version}-universal.zip"
 fi
 
+cp -- "$template_logo" "${plugin_dir}/assets/logo.svg"
 cp -- "$rules_src" "${plugin_dir}/rules/AGENTS.md"
 cp -- "$readme_src" "${plugin_dir}/README.md"
 
@@ -324,7 +331,7 @@ if [ "$mode" = "universal" ]; then
     {
       "name": "agy-devkit",
       "version": "${version}",
-      "description": "Standalone local coding toolkit with persistent Python and JavaScript kernels, snapshot-based file edits, language-server navigation, AST search, and previewable refactors.",
+      "description": "Standalone local coding toolkit with persistent Python and JavaScript kernels, snapshot-based edits with transactional undo, language-server navigation and impact analysis, AST search, and previewable refactors.",
       "source": {
         "url": "${release_base_url}/$(basename -- "$output")",
         "sha256": "${zip_sha256}"

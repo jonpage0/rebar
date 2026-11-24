@@ -5,7 +5,7 @@
 //! (`textDocument/diagnostic`) and push diagnostics (`textDocument/publishDiagnostics`),
 //! and implements previewable/applicable `lsp_rename` with rich source-snippet previews.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -42,6 +42,7 @@ pub const LSP_READONLY_ACTIONS: &[&str] = &[
     "symbols",
     "incoming_calls",
     "outgoing_calls",
+    "impact",
     "status",
 ];
 
@@ -60,8 +61,15 @@ const PROGRESS_WAIT_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_LSP_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const STDERR_TAIL_LIMIT: usize = 4096;
 const RENAME_PREVIEW_EDIT_LIMIT: usize = 40;
-const WORKSPACE_SYMBOL_DEFAULT_LIMIT: usize = 200;
+const DEFAULT_PREVIEW_ITEMS: usize = 50;
 const REFERENCE_SNIPPET_LIMIT: usize = 50;
+const SNIPPET_FILE_CACHE_LIMIT: usize = 200;
+const IMPACT_DEFAULT_DEPTH: u32 = 2;
+const IMPACT_MIN_DEPTH: u32 = 1;
+const IMPACT_MAX_DEPTH: u32 = 4;
+const IMPACT_DEFAULT_LIMIT: usize = 50;
+const IMPACT_MAX_LIMIT: usize = 200;
+const POST_EDIT_DIAGNOSTICS_LIMIT: usize = 30;
 
 /// Arguments for the read-only `lsp` tool (excluding `workspace`).
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -90,6 +98,9 @@ pub struct LspArgs {
     /// Optional maximum number of results to return.
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Optional traversal depth for `action == "impact"` (default 2, clamped 1..=4).
+    #[serde(default)]
+    pub depth: Option<u32>,
 }
 
 /// Arguments for the `lsp_rename` tool (excluding `workspace`).
@@ -107,6 +118,46 @@ pub struct LspRenameArgs {
     /// Omit or pass `false` to preview; pass `true` to recompute and apply workspace edits.
     #[serde(default)]
     pub apply: bool,
+    /// When `true` alongside `apply: true`, collect post-edit LSP diagnostics on touched files.
+    #[serde(default)]
+    pub diagnostics: bool,
+}
+
+/// Detailed result returned by [`run_lsp_detailed`], optionally carrying a complete
+/// structured dataset for persistence in the workspace result store.
+#[derive(Debug, Clone)]
+pub struct LspDetailedResult {
+    pub tool_result: ToolResult,
+    /// Optional structured dataset: `(summary, total_count, shown_count, truncated, full_text, items_json)`.
+    pub stored: Option<(String, usize, usize, bool, String, serde_json::Value)>,
+}
+
+impl LspDetailedResult {
+    fn plain(tool_result: ToolResult) -> Self {
+        Self {
+            tool_result,
+            stored: None,
+        }
+    }
+}
+
+/// Disk mutation captured during an applied `lsp_rename` for transactional undo journaling.
+#[derive(Debug, Clone)]
+pub struct LspDiskMutation {
+    pub original_path: PathBuf,
+    pub new_path: Option<PathBuf>,
+    pub before_bytes: Option<Vec<u8>>,
+    pub before_mode: Option<u32>,
+    pub after_hash: Option<String>,
+    pub deleted: bool,
+}
+
+/// Detailed outcome returned by [`run_lsp_rename_detailed`].
+#[derive(Debug, Clone)]
+pub struct LspRenameOutcome {
+    pub tool_result: ToolResult,
+    pub mutations: Vec<LspDiskMutation>,
+    pub touched_files: Vec<PathBuf>,
 }
 
 // =============================================================================
@@ -2042,6 +2093,114 @@ fn sha256_bytes(text: &str) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn read_file_mode(meta: &std::fs::Metadata) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Some(meta.permissions().mode())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+/// Classify whether a relative or absolute source path looks like a test file.
+///
+/// Matches `/tests?/`, `^tests?/`, `/__tests__/`, `.test.`, `.spec.`, `_test.`,
+/// and `test_` filename prefixes (case-insensitive, slash-normalized).
+pub fn is_test_path(rel_path: &str) -> bool {
+    let normalized = rel_path.replace('\\', "/").to_ascii_lowercase();
+    let mut trimmed = normalized.as_str();
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+
+    let segments: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.is_empty() {
+        return false;
+    }
+
+    // Check directory segments (`^tests?/`, `/tests?/`, `/__tests__/`).
+    for &dir in &segments[..segments.len().saturating_sub(1)] {
+        if matches!(dir, "test" | "tests" | "__tests__" | "__test__") {
+            return true;
+        }
+    }
+
+    // Check filename conventions (`.test.`, `.spec.`, `_test.`, `test_*`).
+    if let Some(&file_name) = segments.last() {
+        if file_name.contains(".test.")
+            || file_name.contains(".spec.")
+            || file_name.contains("_test.")
+            || file_name.starts_with("test_")
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Extract the identifier token surrounding `pos` in `text`, if any.
+fn extract_symbol_at_position(text: &str, pos: Position) -> Option<String> {
+    let raw_line = text.split('\n').nth(pos.line as usize)?;
+    let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    let byte_idx = utf16_to_utf8_byte(line, pos.character);
+
+    let mut start = byte_idx;
+    for (idx, ch) in line[..byte_idx].char_indices().rev() {
+        if is_ident_char(ch) {
+            start = idx;
+        } else {
+            break;
+        }
+    }
+
+    let mut end = byte_idx;
+    for (rel_idx, ch) in line[byte_idx..].char_indices() {
+        if is_ident_char(ch) {
+            end = byte_idx + rel_idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    let token = &line[start..end];
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_string())
+    }
+}
+
+fn position_in_range(pos: Position, range: Range) -> bool {
+    let p = (pos.line, pos.character);
+    let s = (range.start.line, range.start.character);
+    let e = (range.end.line, range.end.character);
+    p >= s && p <= e
+}
+
+fn ranges_overlap(a: Range, b: Range) -> bool {
+    let a_start = (a.start.line, a.start.character);
+    let a_end = (a.end.line, a.end.character);
+    let b_start = (b.start.line, b.start.character);
+    let b_end = (b.end.line, b.end.character);
+    a_start <= b_end && b_start <= a_end
+}
+
 fn lexical_normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
@@ -2484,6 +2643,33 @@ fn sort_diagnostics(diags: &mut [Diagnostic]) {
     });
 }
 
+fn diagnostic_code_string(code: Option<&NumberOrString>) -> Option<String> {
+    match code {
+        Some(NumberOrString::Number(n)) => Some(n.to_string()),
+        Some(NumberOrString::String(s)) if !s.is_empty() => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn diagnostic_to_json(d: &Diagnostic, rel_path: &str) -> Value {
+    json!({
+        "path": rel_path,
+        "line": d.range.start.line.saturating_add(1),
+        "column": d.range.start.character.saturating_add(1),
+        "severity": severity_label(d.severity),
+        "message": d.message.trim(),
+        "code": diagnostic_code_string(d.code.as_ref()),
+        "source": d.source.as_deref().filter(|s| !s.is_empty()),
+    })
+}
+
+fn is_error_or_warning(severity: Option<DiagnosticSeverity>) -> bool {
+    !matches!(
+        severity,
+        Some(s) if s == DiagnosticSeverity::INFORMATION || s == DiagnosticSeverity::HINT
+    )
+}
+
 fn format_diagnostic_line(d: &Diagnostic, rel_path: &str) -> String {
     let line = d.range.start.line.saturating_add(1);
     let col = d.range.start.character.saturating_add(1);
@@ -2494,13 +2680,60 @@ fn format_diagnostic_line(d: &Diagnostic, rel_path: &str) -> String {
         .filter(|s| !s.is_empty())
         .map(|s| format!("[{s}] "))
         .unwrap_or_default();
-    let code = match &d.code {
-        Some(NumberOrString::Number(n)) => format!(" ({n})"),
-        Some(NumberOrString::String(s)) if !s.is_empty() => format!(" ({s})"),
-        _ => String::new(),
-    };
+    let code = diagnostic_code_string(d.code.as_ref())
+        .map(|c| format!(" ({c})"))
+        .unwrap_or_default();
     let message = d.message.trim();
     format!("{rel_path}:{line}:{col} [{sev}] {source}{message}{code}")
+}
+
+fn format_post_edit_diagnostics(checked_files: usize, items: &[(String, Diagnostic)]) -> String {
+    let mut filtered: Vec<(&str, &Diagnostic)> = items
+        .iter()
+        .filter(|(_, d)| is_error_or_warning(d.severity))
+        .map(|(rel, d)| (rel.as_str(), d))
+        .collect();
+
+    filtered.sort_by(|(rel_a, a), (rel_b, b)| {
+        severity_rank(a.severity)
+            .cmp(&severity_rank(b.severity))
+            .then_with(|| rel_a.cmp(rel_b))
+            .then_with(|| a.range.start.line.cmp(&b.range.start.line))
+            .then_with(|| a.range.start.character.cmp(&b.range.start.character))
+            .then_with(|| a.message.cmp(&b.message))
+    });
+
+    if filtered.is_empty() {
+        return format!(
+            "Diagnostics (post-edit): 0 errors, 0 warnings across {checked_files} checked file(s)."
+        );
+    }
+
+    let mut errors = 0usize;
+    let mut warnings = 0usize;
+    for (_, d) in &filtered {
+        if d.severity == Some(DiagnosticSeverity::WARNING) {
+            warnings += 1;
+        } else {
+            errors += 1;
+        }
+    }
+
+    let mut out = format!(
+        "Diagnostics (post-edit): {errors} error(s), {warnings} warning(s) across {checked_files} checked file(s)"
+    );
+    let shown = filtered.len().min(POST_EDIT_DIAGNOSTICS_LIMIT);
+    for (rel, d) in filtered.iter().take(shown) {
+        let _ = write!(out, "\n  {}", format_diagnostic_line(d, rel));
+    }
+    if filtered.len() > shown {
+        let _ = write!(
+            out,
+            "\n  ... {} more diagnostic(s) not shown.",
+            filtered.len() - shown
+        );
+    }
+    out
 }
 
 const SYMBOL_KIND_NAMES: &[(SymbolKind, &str)] = &[
@@ -2554,11 +2787,30 @@ fn normalize_goto_response(resp: Option<GotoDefinitionResponse>) -> Vec<Location
     }
 }
 
-async fn read_source_line(path: &Path, line_0based: u32) -> Option<String> {
-    let text = tokio::fs::read_to_string(path).await.ok()?;
-    text.split('\n')
-        .nth(line_0based as usize)
-        .map(|l| l.strip_suffix('\r').unwrap_or(l).trim().to_string())
+#[derive(Default)]
+struct SourceLineCache {
+    files: HashMap<PathBuf, Option<Vec<String>>>,
+}
+
+impl SourceLineCache {
+    async fn get_trimmed_line(&mut self, path: &Path, line_0based: u32) -> Option<String> {
+        if !self.files.contains_key(path) {
+            if self.files.len() >= SNIPPET_FILE_CACHE_LIMIT {
+                return None;
+            }
+            let lines = tokio::fs::read_to_string(path).await.ok().map(|text| {
+                text.split('\n')
+                    .map(|l| l.strip_suffix('\r').unwrap_or(l).trim().to_string())
+                    .collect::<Vec<_>>()
+            });
+            self.files.insert(path.to_path_buf(), lines);
+        }
+        self.files
+            .get(path)
+            .and_then(Option::as_deref)
+            .and_then(|lines| lines.get(line_0based as usize))
+            .cloned()
+    }
 }
 
 async fn format_locations(
@@ -2574,6 +2826,7 @@ async fn format_locations(
     let total = locations.len();
     let shown = limit.map_or(total, |n| total.min(n));
     let mut out = format!("Found {total} {label_singular}(s):");
+    let mut cache = SourceLineCache::default();
 
     for (idx, loc) in locations.iter().take(shown).enumerate() {
         let rel = format_url_rel(&loc.uri, cwd);
@@ -2581,7 +2834,7 @@ async fn format_locations(
         let col = loc.range.start.character.saturating_add(1);
         let snippet = if idx < REFERENCE_SNIPPET_LIMIT {
             match url_to_path(&loc.uri) {
-                Some(path) => read_source_line(&path, loc.range.start.line).await,
+                Some(path) => cache.get_trimmed_line(&path, loc.range.start.line).await,
                 None => None,
             }
         } else {
@@ -2601,6 +2854,91 @@ async fn format_locations(
         let _ = write!(out, "\n  ... {} more not shown.", total - shown);
     }
     out
+}
+
+struct FormattedLocations {
+    preview_text: String,
+    full_text: String,
+    total: usize,
+    shown: usize,
+    truncated: bool,
+    items_json: Value,
+}
+
+async fn format_locations_detailed(
+    locations: &[Location],
+    cwd: &Path,
+    label_singular: &str,
+    preview_limit: usize,
+) -> FormattedLocations {
+    if locations.is_empty() {
+        let msg = format!("No {label_singular} found.");
+        return FormattedLocations {
+            preview_text: msg.clone(),
+            full_text: msg,
+            total: 0,
+            shown: 0,
+            truncated: false,
+            items_json: Value::Array(Vec::new()),
+        };
+    }
+
+    let total = locations.len();
+    let shown = total.min(preview_limit.max(1));
+    let truncated = total > shown;
+    let mut cache = SourceLineCache::default();
+    let mut rows = Vec::with_capacity(total);
+    let mut items = Vec::with_capacity(total);
+
+    for loc in locations {
+        let rel = format_url_rel(&loc.uri, cwd);
+        let line = loc.range.start.line.saturating_add(1);
+        let col = loc.range.start.character.saturating_add(1);
+        let snippet = match url_to_path(&loc.uri) {
+            Some(path) => cache
+                .get_trimmed_line(&path, loc.range.start.line)
+                .await
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+        if snippet.is_empty() {
+            rows.push(format!("{rel}:{line}:{col}"));
+        } else {
+            rows.push(format!("{rel}:{line}:{col}  {snippet}"));
+        }
+        items.push(json!({
+            "path": rel,
+            "line": line,
+            "column": col,
+            "snippet": snippet,
+        }));
+    }
+
+    let header = format!("Found {total} {label_singular}(s):");
+    let mut full_text = header.clone();
+    for row in &rows {
+        let _ = write!(full_text, "\n  {row}");
+    }
+
+    let preview_text = if truncated {
+        let mut preview = header;
+        for row in rows.iter().take(shown) {
+            let _ = write!(preview, "\n  {row}");
+        }
+        let _ = write!(preview, "\n  ... {} more not shown.", total - shown);
+        preview
+    } else {
+        full_text.clone()
+    };
+
+    FormattedLocations {
+        preview_text,
+        full_text,
+        total,
+        shown,
+        truncated,
+        items_json: Value::Array(items),
+    }
 }
 
 fn extract_hover_text(hover: &Hover) -> String {
@@ -2629,49 +2967,305 @@ fn marked_string_to_text(ms: &MarkedString) -> String {
     }
 }
 
-fn format_document_symbol_tree(
+#[derive(Debug, Clone)]
+struct StructuredSymbol {
+    name: String,
+    kind: &'static str,
+    path: String,
+    line: Option<u32>,
+    column: Option<u32>,
+    container: Option<String>,
+}
+
+fn structured_symbol_to_json(sym: &StructuredSymbol) -> Value {
+    json!({
+        "name": sym.name,
+        "kind": sym.kind,
+        "path": sym.path,
+        "line": sym.line,
+        "column": sym.column,
+        "container": sym.container,
+    })
+}
+
+fn collect_document_symbol_tree(
     sym: &DocumentSymbol,
+    rel_path: &str,
     indent: usize,
-    out: &mut Vec<String>,
+    containers: &mut Vec<String>,
+    out_lines: &mut Vec<String>,
+    out_items: &mut Vec<StructuredSymbol>,
 ) {
     let pad = "  ".repeat(indent);
     let kind = symbol_kind_name(sym.kind);
     let line = sym.selection_range.start.line.saturating_add(1);
+    let column = sym.selection_range.start.character.saturating_add(1);
     let detail = sym
         .detail
         .as_deref()
         .filter(|d| !d.is_empty())
         .map(|d| format!(" {d}"))
         .unwrap_or_default();
-    out.push(format!("{pad}[{kind}] {}{detail} @ line {line}", sym.name));
+    out_lines.push(format!("{pad}[{kind}] {}{detail} @ line {line}", sym.name));
+    out_items.push(StructuredSymbol {
+        name: sym.name.clone(),
+        kind,
+        path: rel_path.to_string(),
+        line: Some(line),
+        column: Some(column),
+        container: (!containers.is_empty()).then(|| containers.join(".")),
+    });
     if let Some(children) = &sym.children {
+        containers.push(sym.name.clone());
         for child in children {
-            format_document_symbol_tree(child, indent + 1, out);
+            collect_document_symbol_tree(
+                child,
+                rel_path,
+                indent + 1,
+                containers,
+                out_lines,
+                out_items,
+            );
+        }
+        containers.pop();
+    }
+}
+
+fn collect_matching_document_symbols(
+    symbols: &[DocumentSymbol],
+    rel_path: &str,
+    needle_lower: &str,
+    containers: &mut Vec<String>,
+    out_lines: &mut Vec<String>,
+    out_items: &mut Vec<StructuredSymbol>,
+) {
+    for sym in symbols {
+        if sym.name.to_ascii_lowercase().contains(needle_lower) {
+            let start_idx = out_lines.len();
+            collect_document_symbol_tree(sym, rel_path, 0, containers, out_lines, out_items);
+            if !containers.is_empty() {
+                if let Some(first) = out_lines.get_mut(start_idx) {
+                    let _ = write!(first, " (in {})", containers.join("."));
+                }
+            }
+        } else if let Some(children) = &sym.children {
+            containers.push(sym.name.clone());
+            collect_matching_document_symbols(
+                children,
+                rel_path,
+                needle_lower,
+                containers,
+                out_lines,
+                out_items,
+            );
+            containers.pop();
         }
     }
 }
 
-fn format_matching_document_symbols(
-    symbols: &[DocumentSymbol],
-    needle_lower: &str,
-    containers: &mut Vec<String>,
-    out: &mut Vec<String>,
-) {
-    for sym in symbols {
-        if sym.name.to_ascii_lowercase().contains(needle_lower) {
-            let mut subtree = Vec::new();
-            format_document_symbol_tree(sym, 0, &mut subtree);
-            if let Some(first) = subtree.first_mut() {
-                if !containers.is_empty() {
-                    first.push_str(&format!(" (in {})", containers.join(".")));
-                }
-            }
-            out.extend(subtree);
-        } else if let Some(children) = &sym.children {
-            containers.push(sym.name.clone());
-            format_matching_document_symbols(children, needle_lower, containers, out);
-            containers.pop();
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ImpactEntry {
+    depth: u32,
+    rel_path: String,
+    line: u32,
+    column: u32,
+    symbol: String,
+    snippet: String,
+    is_test: bool,
+    via: String,
+}
+
+#[derive(Debug, Clone)]
+struct ImpactTreeNode {
+    entry: ImpactEntry,
+    children: Vec<usize>,
+}
+
+/// Cycle-safe bounded BFS graph builder for `lsp` `action: "impact"`.
+struct ImpactBfsGraph {
+    visited: HashSet<(String, u32, String)>,
+    nodes: Vec<ImpactTreeNode>,
+    roots: Vec<usize>,
+    max_depth: u32,
+    collect_limit: usize,
+}
+
+impl ImpactBfsGraph {
+    fn new(root_key: (String, u32, String), max_depth: u32, collect_limit: usize) -> Self {
+        let mut visited = HashSet::new();
+        visited.insert(root_key);
+        Self {
+            visited,
+            nodes: Vec::new(),
+            roots: Vec::new(),
+            max_depth,
+            collect_limit,
         }
+    }
+
+    fn is_full(&self) -> bool {
+        self.nodes.len() >= self.collect_limit
+    }
+
+    fn can_expand(&self, current_depth: u32) -> bool {
+        current_depth < self.max_depth && !self.is_full()
+    }
+
+    fn try_add_caller(
+        &mut self,
+        caller_key: (String, u32, String),
+        parent_idx: Option<usize>,
+        entry: ImpactEntry,
+    ) -> Option<usize> {
+        if self.is_full() || !self.visited.insert(caller_key) {
+            return None;
+        }
+        let idx = self.nodes.len();
+        self.nodes.push(ImpactTreeNode {
+            entry,
+            children: Vec::new(),
+        });
+        if let Some(parent) = parent_idx {
+            self.nodes[parent].children.push(idx);
+        } else {
+            self.roots.push(idx);
+        }
+        Some(idx)
+    }
+
+    fn flatten(&self) -> Vec<ImpactEntry> {
+        let mut out = Vec::with_capacity(self.nodes.len());
+        let mut stack: Vec<usize> = self.roots.iter().rev().copied().collect();
+        let mut emitted = vec![false; self.nodes.len()];
+        while let Some(idx) = stack.pop() {
+            if emitted[idx] {
+                continue;
+            }
+            emitted[idx] = true;
+            out.push(self.nodes[idx].entry.clone());
+            for &child in self.nodes[idx].children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FormattedImpact {
+    preview_text: String,
+    full_text: String,
+    summary: String,
+    total: usize,
+    shown: usize,
+    truncated: bool,
+    items_json: Value,
+}
+
+fn format_impact_entry_line(entry: &ImpactEntry) -> String {
+    let indent = "  ".repeat(entry.depth.max(1) as usize);
+    let loc = format!("{}:{}:{}", entry.rel_path, entry.line, entry.column);
+    match (!entry.symbol.is_empty(), !entry.snippet.is_empty()) {
+        (true, true) => format!(
+            "{indent}[d{}] {loc}  {} — {}",
+            entry.depth, entry.symbol, entry.snippet
+        ),
+        (true, false) => format!("{indent}[d{}] {loc}  {}", entry.depth, entry.symbol),
+        (false, true) => format!("{indent}[d{}] {loc}  {}", entry.depth, entry.snippet),
+        (false, false) => format!("{indent}[d{}] {loc}", entry.depth),
+    }
+}
+
+fn format_impact_output(
+    symbol: &str,
+    target_rel_path: &str,
+    target_line_1based: u32,
+    max_depth: u32,
+    entries: &[ImpactEntry],
+    preview_limit: usize,
+) -> FormattedImpact {
+    let total = entries.len();
+    let shown = total.min(preview_limit.max(1));
+    let truncated = total > shown;
+
+    let mut unique_files: BTreeSet<&str> = BTreeSet::new();
+    let mut test_file_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut items = Vec::with_capacity(total);
+
+    for entry in entries {
+        unique_files.insert(entry.rel_path.as_str());
+        if entry.is_test {
+            *test_file_counts.entry(entry.rel_path.as_str()).or_insert(0) += 1;
+        }
+        items.push(json!({
+            "depth": entry.depth,
+            "path": entry.rel_path,
+            "line": entry.line,
+            "column": entry.column,
+            "symbol": entry.symbol,
+            "snippet": entry.snippet,
+            "is_test": entry.is_test,
+            "via": entry.via,
+        }));
+    }
+
+    let file_count = unique_files.len();
+    let test_file_count = test_file_counts.len();
+
+    let header = format!(
+        "Impact analysis for `{symbol}` ({target_rel_path}:{target_line_1based}) — {total} affected locations across {file_count} files ({test_file_count} test files), depth <= {max_depth}:"
+    );
+
+    let mut test_section = String::from("\nAffected test files:");
+    if test_file_counts.is_empty() {
+        test_section.push_str("\n  (none detected)");
+    } else {
+        for (test_path, count) in &test_file_counts {
+            let noun = if *count == 1 { "location" } else { "locations" };
+            let _ = write!(test_section, "\n  {test_path} ({count} {noun})");
+        }
+    }
+
+    let render = |limit: usize| -> String {
+        let mut out = header.clone();
+        out.push_str("\nCallers & references:");
+        if entries.is_empty() {
+            out.push_str("\n  (none found)");
+        } else {
+            for entry in entries.iter().take(limit) {
+                let _ = write!(out, "\n{}", format_impact_entry_line(entry));
+            }
+            if total > limit {
+                let _ = write!(
+                    out,
+                    "\n  ... {} more affected location(s) not shown.",
+                    total - limit
+                );
+            }
+        }
+        out.push_str(&test_section);
+        out
+    };
+
+    let full_text = render(total);
+    let preview_text = if truncated {
+        render(shown)
+    } else {
+        full_text.clone()
+    };
+
+    let summary = format!(
+        "lsp impact `{symbol}` ({total} affected locations across {file_count} files, {test_file_count} test files)"
+    );
+
+    FormattedImpact {
+        preview_text,
+        full_text,
+        summary,
+        total,
+        shown,
+        truncated,
+        items_json: Value::Array(items),
     }
 }
 
@@ -2757,9 +3351,7 @@ fn is_only_queried_declaration(locations: &[Location], uri: &Url, pos: Position)
     if uri_norm_key(&loc.uri) != uri_norm_key(uri) {
         return false;
     }
-    let after_start = (pos.line, pos.character) >= (loc.range.start.line, loc.range.start.character);
-    let before_end = (pos.line, pos.character) <= (loc.range.end.line, loc.range.end.character);
-    after_start && before_end
+    position_in_range(pos, loc.range)
 }
 
 // =============================================================================
@@ -3220,14 +3812,58 @@ fn apply_text_edits_to_string(content: &str, edits: &[TextEdit]) -> DevkitResult
     Ok(out)
 }
 
-async fn apply_workspace_edit_to_disk(
-    client: &LspClient,
+struct AppliedWorkspaceEdit {
+    summary_text: String,
+    mutations: Vec<LspDiskMutation>,
+    touched_files: Vec<PathBuf>,
+    live_modified: BTreeMap<PathBuf, String>,
+    paths_to_close: Vec<PathBuf>,
+}
+
+fn mutation_current_path(mutation: &LspDiskMutation) -> &Path {
+    mutation
+        .new_path
+        .as_deref()
+        .unwrap_or(&mutation.original_path)
+}
+
+async fn collect_files_in_dir(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(mut rd) = tokio::fs::read_dir(&dir).await else {
+            continue;
+        };
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let path = entry.path();
+            if let Ok(ft) = entry.file_type().await {
+                if ft.is_dir() {
+                    stack.push(path);
+                } else if ft.is_file() {
+                    out.push(canonicalize_or_normalize(&path));
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Apply all file operations in `edit` to disk while capturing pre-edit bytes/mode and
+/// post-edit SHA-256 digests for transactional undo journaling.
+async fn apply_workspace_edit_files(
     edit: &WorkspaceEdit,
     cwd: &Path,
-) -> DevkitResult<String> {
+) -> DevkitResult<AppliedWorkspaceEdit> {
     let ops = extract_workspace_ops(edit);
     if ops.is_empty() {
-        return Ok("Rename returned no edits.".to_string());
+        return Ok(AppliedWorkspaceEdit {
+            summary_text: "Rename returned no edits.".to_string(),
+            mutations: Vec::new(),
+            touched_files: Vec::new(),
+            live_modified: BTreeMap::new(),
+            paths_to_close: Vec::new(),
+        });
     }
 
     let has_resource_ops = ops
@@ -3237,27 +3873,70 @@ async fn apply_workspace_edit_to_disk(
     let mut summary_rows = Vec::new();
     let mut live_modified: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut paths_to_close: Vec<PathBuf> = Vec::new();
+    let mut mutations: Vec<LspDiskMutation> = Vec::new();
 
     if !has_resource_ops {
         // Pre-validate and compute every edited file in memory before writing anything to disk.
-        let mut staged: Vec<(PathBuf, String, String, usize)> = Vec::new();
+        struct StagedEdit {
+            norm_path: PathBuf,
+            rel: String,
+            before_bytes: Vec<u8>,
+            before_mode: Option<u32>,
+            updated: String,
+            count: usize,
+        }
+
+        let mut staged: Vec<StagedEdit> = Vec::new();
         for op in ops {
             if let PlannedWorkspaceOp::TextEdits { uri, edits } = op {
                 let path = url_to_path(&uri).ok_or_else(|| {
                     DevkitError::External(format!("Unsupported non-file URI in edit: {uri}"))
                 })?;
-                let original = tokio::fs::read_to_string(&path).await?;
+                let norm_path = canonicalize_or_normalize(&path);
+                let before_bytes = tokio::fs::read(&norm_path).await?;
+                let before_mode = tokio::fs::metadata(&norm_path)
+                    .await
+                    .ok()
+                    .as_ref()
+                    .and_then(read_file_mode);
+                let original = String::from_utf8(before_bytes.clone()).map_err(|err| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, err)
+                })?;
                 let updated = apply_text_edits_to_string(&original, &edits)?;
-                let rel = format_rel_path(&path, cwd);
-                staged.push((path, rel, updated, edits.len()));
+                let rel = format_rel_path(&norm_path, cwd);
+                staged.push(StagedEdit {
+                    norm_path,
+                    rel,
+                    before_bytes,
+                    before_mode,
+                    updated,
+                    count: edits.len(),
+                });
             }
         }
-        staged.sort_by(|a, b| a.1.cmp(&b.1));
-        for (path, rel, updated, count) in staged {
-            tokio::fs::write(&path, &updated).await?;
-            let suffix = if count == 1 { "" } else { "s" };
-            summary_rows.push(format!("{rel}: {count} edit{suffix}"));
-            live_modified.insert(canonicalize_or_normalize(&path), updated);
+        staged.sort_by(|a, b| a.rel.cmp(&b.rel));
+
+        let mut written_backups: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(staged.len());
+        for item in staged {
+            if let Err(err) = tokio::fs::write(&item.norm_path, item.updated.as_bytes()).await {
+                for (prev_path, prev_bytes) in written_backups.into_iter().rev() {
+                    let _ = tokio::fs::write(&prev_path, &prev_bytes).await;
+                }
+                return Err(DevkitError::Io(err));
+            }
+            let after_hash = Some(sha256_hex(item.updated.as_bytes()));
+            written_backups.push((item.norm_path.clone(), item.before_bytes.clone()));
+            mutations.push(LspDiskMutation {
+                original_path: item.norm_path.clone(),
+                new_path: None,
+                before_bytes: Some(item.before_bytes),
+                before_mode: item.before_mode,
+                after_hash,
+                deleted: false,
+            });
+            let suffix = if item.count == 1 { "" } else { "s" };
+            summary_rows.push(format!("{}: {} edit{suffix}", item.rel, item.count));
+            live_modified.insert(item.norm_path, item.updated);
         }
     } else {
         // Resource operations must execute in exact declared order per LSP §3.16.2.
@@ -3267,13 +3946,40 @@ async fn apply_workspace_edit_to_disk(
                     let path = url_to_path(&uri).ok_or_else(|| {
                         DevkitError::External(format!("Unsupported non-file URI in edit: {uri}"))
                     })?;
-                    let original = tokio::fs::read_to_string(&path).await?;
+                    let norm_path = canonicalize_or_normalize(&path);
+                    let before_bytes = tokio::fs::read(&norm_path).await?;
+                    let before_mode = tokio::fs::metadata(&norm_path)
+                        .await
+                        .ok()
+                        .as_ref()
+                        .and_then(read_file_mode);
+                    let original = String::from_utf8(before_bytes.clone()).map_err(|err| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, err)
+                    })?;
                     let updated = apply_text_edits_to_string(&original, &edits)?;
-                    tokio::fs::write(&path, &updated).await?;
-                    let rel = format_rel_path(&path, cwd);
+                    tokio::fs::write(&norm_path, updated.as_bytes()).await?;
+
+                    let after_hash = Some(sha256_hex(updated.as_bytes()));
+                    if let Some(existing) = mutations
+                        .iter_mut()
+                        .find(|m| !m.deleted && mutation_current_path(m) == norm_path.as_path())
+                    {
+                        existing.after_hash = after_hash;
+                    } else {
+                        mutations.push(LspDiskMutation {
+                            original_path: norm_path.clone(),
+                            new_path: None,
+                            before_bytes: Some(before_bytes),
+                            before_mode,
+                            after_hash,
+                            deleted: false,
+                        });
+                    }
+
+                    let rel = format_rel_path(&norm_path, cwd);
                     let suffix = if edits.len() == 1 { "" } else { "s" };
                     summary_rows.push(format!("{rel}: {} edit{suffix}", edits.len()));
-                    live_modified.insert(canonicalize_or_normalize(&path), updated);
+                    live_modified.insert(norm_path, updated);
                 }
                 PlannedWorkspaceOp::CreateFile {
                     uri,
@@ -3283,6 +3989,7 @@ async fn apply_workspace_edit_to_disk(
                     let path = url_to_path(&uri).ok_or_else(|| {
                         DevkitError::External(format!("Unsupported non-file URI: {uri}"))
                     })?;
+                    let existed_file = path.is_file();
                     if path.exists() {
                         if ignore_if_exists && !overwrite {
                             continue;
@@ -3294,11 +4001,45 @@ async fn apply_workspace_edit_to_disk(
                             )));
                         }
                     }
+                    let prev_bytes = if existed_file {
+                        Some(tokio::fs::read(&path).await?)
+                    } else {
+                        None
+                    };
+                    let prev_mode = if existed_file {
+                        tokio::fs::metadata(&path)
+                            .await
+                            .ok()
+                            .as_ref()
+                            .and_then(read_file_mode)
+                    } else {
+                        None
+                    };
                     if let Some(parent) = path.parent() {
                         tokio::fs::create_dir_all(parent).await?;
                     }
                     tokio::fs::write(&path, "").await?;
-                    summary_rows.push(format!("CREATE: {}", format_rel_path(&path, cwd)));
+                    let norm_path = canonicalize_or_normalize(&path);
+                    let empty_hash = Some(sha256_hex(b""));
+
+                    if let Some(existing) = mutations.iter_mut().find(|m| {
+                        (m.deleted && m.original_path == norm_path)
+                            || (!m.deleted && mutation_current_path(m) == norm_path.as_path())
+                    }) {
+                        existing.deleted = false;
+                        existing.after_hash = empty_hash;
+                    } else {
+                        mutations.push(LspDiskMutation {
+                            original_path: norm_path.clone(),
+                            new_path: None,
+                            before_bytes: prev_bytes,
+                            before_mode: prev_mode,
+                            after_hash: empty_hash,
+                            deleted: false,
+                        });
+                    }
+
+                    summary_rows.push(format!("CREATE: {}", format_rel_path(&norm_path, cwd)));
                 }
                 PlannedWorkspaceOp::RenameFile {
                     old_uri,
@@ -3327,9 +4068,51 @@ async fn apply_workspace_edit_to_disk(
                         tokio::fs::create_dir_all(parent).await?;
                     }
                     let old_norm = canonicalize_or_normalize(&old_path);
+                    let old_is_file = old_norm.is_file();
+                    let old_bytes = if old_is_file {
+                        Some(tokio::fs::read(&old_norm).await?)
+                    } else {
+                        None
+                    };
+                    let old_mode = if old_is_file {
+                        tokio::fs::metadata(&old_norm)
+                            .await
+                            .ok()
+                            .as_ref()
+                            .and_then(read_file_mode)
+                    } else {
+                        None
+                    };
                     tokio::fs::rename(&old_path, &new_path).await?;
                     let new_norm = canonicalize_or_normalize(&new_path);
                     paths_to_close.push(old_norm.clone());
+
+                    if old_is_file {
+                        let post_hash = tokio::fs::read(&new_norm)
+                            .await
+                            .ok()
+                            .map(|b| sha256_hex(&b));
+                        if let Some(existing) = mutations
+                            .iter_mut()
+                            .find(|m| !m.deleted && mutation_current_path(m) == old_norm.as_path())
+                        {
+                            if existing.original_path == new_norm {
+                                existing.new_path = None;
+                            } else {
+                                existing.new_path = Some(new_norm.clone());
+                            }
+                            existing.after_hash = post_hash;
+                        } else if let Some(bytes) = old_bytes {
+                            mutations.push(LspDiskMutation {
+                                original_path: old_norm.clone(),
+                                new_path: Some(new_norm.clone()),
+                                before_bytes: Some(bytes),
+                                before_mode: old_mode,
+                                after_hash: post_hash,
+                                deleted: false,
+                            });
+                        }
+                    }
 
                     let moved_keys: Vec<PathBuf> = live_modified
                         .keys()
@@ -3382,13 +4165,73 @@ async fn apply_workspace_edit_to_disk(
                     let del_norm = canonicalize_or_normalize(&path);
                     let meta = tokio::fs::metadata(&path).await?;
                     if meta.is_dir() {
+                        let files_in_dir = if recursive {
+                            collect_files_in_dir(&del_norm).await
+                        } else {
+                            Vec::new()
+                        };
+                        let mut dir_snapshots = Vec::with_capacity(files_in_dir.len());
+                        for f in files_in_dir {
+                            if let Ok(bytes) = tokio::fs::read(&f).await {
+                                let mode = tokio::fs::metadata(&f)
+                                    .await
+                                    .ok()
+                                    .as_ref()
+                                    .and_then(read_file_mode);
+                                dir_snapshots.push((f, bytes, mode));
+                            }
+                        }
                         if recursive {
                             tokio::fs::remove_dir_all(&path).await?;
                         } else {
                             tokio::fs::remove_dir(&path).await?;
                         }
+                        for (file_path, bytes, mode) in dir_snapshots {
+                            if let Some(pos) = mutations.iter().position(|m| {
+                                !m.deleted && mutation_current_path(m) == file_path.as_path()
+                            }) {
+                                if mutations[pos].before_bytes.is_none() {
+                                    mutations.remove(pos);
+                                } else {
+                                    mutations[pos].new_path = None;
+                                    mutations[pos].after_hash = None;
+                                    mutations[pos].deleted = true;
+                                }
+                            } else {
+                                mutations.push(LspDiskMutation {
+                                    original_path: file_path,
+                                    new_path: None,
+                                    before_bytes: Some(bytes),
+                                    before_mode: mode,
+                                    after_hash: None,
+                                    deleted: true,
+                                });
+                            }
+                        }
                     } else {
+                        let before_bytes = tokio::fs::read(&del_norm).await?;
+                        let before_mode = read_file_mode(&meta);
                         tokio::fs::remove_file(&path).await?;
+                        if let Some(pos) = mutations.iter().position(|m| {
+                            !m.deleted && mutation_current_path(m) == del_norm.as_path()
+                        }) {
+                            if mutations[pos].before_bytes.is_none() {
+                                mutations.remove(pos);
+                            } else {
+                                mutations[pos].new_path = None;
+                                mutations[pos].after_hash = None;
+                                mutations[pos].deleted = true;
+                            }
+                        } else {
+                            mutations.push(LspDiskMutation {
+                                original_path: del_norm.clone(),
+                                new_path: None,
+                                before_bytes: Some(before_bytes),
+                                before_mode,
+                                after_hash: None,
+                                deleted: true,
+                            });
+                        }
                     }
                     paths_to_close.push(del_norm.clone());
                     live_modified.retain(|p, _| !p.starts_with(&del_norm));
@@ -3398,13 +4241,45 @@ async fn apply_workspace_edit_to_disk(
         }
     }
 
+    let mut touched_set = BTreeSet::new();
+    for m in &mutations {
+        if !m.deleted {
+            let current = mutation_current_path(m);
+            if current.is_file() {
+                touched_set.insert(current.to_path_buf());
+            }
+        }
+    }
+    let touched_files: Vec<PathBuf> = touched_set.into_iter().collect();
+
+    let mut out = String::from("Applied rename:");
+    for row in summary_rows {
+        let _ = write!(out, "\n  {row}");
+    }
+
+    Ok(AppliedWorkspaceEdit {
+        summary_text: out,
+        mutations,
+        touched_files,
+        live_modified,
+        paths_to_close,
+    })
+}
+
+async fn apply_workspace_edit_to_disk(
+    client: &LspClient,
+    edit: &WorkspaceEdit,
+    cwd: &Path,
+) -> DevkitResult<(String, Vec<LspDiskMutation>, Vec<PathBuf>)> {
+    let applied = apply_workspace_edit_files(edit, cwd).await?;
+
     // Close open documents removed or moved away from their old paths.
-    for closed_path in paths_to_close {
+    for closed_path in applied.paths_to_close {
         client.close_open_docs_under(&closed_path).await;
     }
 
     // Sync live modified files back to the LSP so subsequent queries observe the renamed symbols.
-    for (path, content) in live_modified {
+    for (path, content) in applied.live_modified {
         if !path.is_file() {
             continue;
         }
@@ -3414,24 +4289,59 @@ async fn apply_workspace_edit_to_disk(
             .await;
     }
 
-    let mut out = String::from("Applied rename:");
-    for row in summary_rows {
-        let _ = write!(out, "\n  {row}");
+    Ok((applied.summary_text, applied.mutations, applied.touched_files))
+}
+
+fn canonicalize_with_ancestor(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
     }
-    Ok(out)
+    let normalized = lexical_normalize(path);
+    let mut tail = Vec::new();
+    let mut cur = normalized.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut out = canon_parent;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        if parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    normalized
 }
 
 // =============================================================================
-// Public Tool Entrypoints: `run_lsp` and `run_lsp_rename`
+// Public Tool Entrypoints: `run_lsp`, `run_lsp_detailed`, `run_lsp_rename`,
+// `run_lsp_rename_detailed`, `collect_post_edit_diagnostics`, `sync_reverted_paths`
 // =============================================================================
 
-/// Execute a read-only LSP navigation or diagnostics query.
+/// Execute a read-only LSP navigation, diagnostics, or impact query.
 pub async fn run_lsp(
     manager: &LspManager,
     cwd: &Path,
     args: LspArgs,
     cancel: CancellationToken,
 ) -> DevkitResult<ToolResult> {
+    run_lsp_detailed(manager, cwd, args, cancel)
+        .await
+        .map(|detailed| detailed.tool_result)
+}
+
+/// Execute a read-only LSP query and optionally return full structured data for the result store.
+pub async fn run_lsp_detailed(
+    manager: &LspManager,
+    cwd: &Path,
+    args: LspArgs,
+    cancel: CancellationToken,
+) -> DevkitResult<LspDetailedResult> {
     if !is_readonly_action(&args.action) {
         return Err(DevkitError::InvalidInput(format!(
             "The lsp tool is read-only; action '{}' is not allowed. Use lsp_rename for symbol renames.",
@@ -3453,7 +4363,7 @@ pub async fn run_lsp(
     };
 
     if action == "status" {
-        return run_status(manager, cwd).await;
+        return Ok(LspDetailedResult::plain(run_status(manager, cwd).await?));
     }
 
     // Workspace symbols: `action == "symbols"` with `file == "*"` (or omitted with `query`).
@@ -3496,18 +4406,44 @@ pub async fn run_lsp(
 
             let rel_path = format_rel_path(&target_file, cwd);
             if diags.is_empty() {
-                return Ok(ToolResult::text(format!("{rel_path}: no issues")));
+                return Ok(LspDetailedResult::plain(ToolResult::text(format!(
+                    "{rel_path}: no issues"
+                ))));
             }
             let total = diags.len();
-            let shown = args.limit.map_or(total, |n| total.min(n));
-            let mut lines = Vec::with_capacity(shown + 1);
-            for d in diags.iter().take(shown) {
-                lines.push(format_diagnostic_line(d, &rel_path));
+            let preview_limit = args.limit.unwrap_or(DEFAULT_PREVIEW_ITEMS);
+            let shown = total.min(preview_limit);
+            let truncated = total > shown;
+
+            let mut all_lines = Vec::with_capacity(total);
+            let mut items = Vec::with_capacity(total);
+            for d in &diags {
+                all_lines.push(format_diagnostic_line(d, &rel_path));
+                items.push(diagnostic_to_json(d, &rel_path));
             }
-            if total > shown {
-                lines.push(format!("... {} more diagnostic(s) not shown.", total - shown));
-            }
-            Ok(ToolResult::text(lines.join("\n")))
+            let full_text = all_lines.join("\n");
+            let preview_text = if truncated {
+                let mut preview_lines = all_lines[..shown].to_vec();
+                preview_lines.push(format!(
+                    "... {} more diagnostic(s) not shown.",
+                    total - shown
+                ));
+                preview_lines.join("\n")
+            } else {
+                full_text.clone()
+            };
+            let summary = format!("lsp diagnostics {rel_path} ({total} issue(s))");
+            Ok(LspDetailedResult {
+                tool_result: ToolResult::text(preview_text),
+                stored: Some((
+                    summary,
+                    total,
+                    shown,
+                    truncated,
+                    full_text,
+                    Value::Array(items),
+                )),
+            })
         }
 
         "symbols" => {
@@ -3540,15 +4476,30 @@ pub async fn run_lsp(
                 .map(str::to_ascii_lowercase);
 
             let mut lines = Vec::new();
+            let mut structured = Vec::new();
             match parsed {
                 None => {}
                 Some(DocumentSymbolResponse::Nested(syms)) => {
+                    let mut containers = Vec::new();
                     if let Some(ref n) = needle {
-                        let mut containers = Vec::new();
-                        format_matching_document_symbols(&syms, n, &mut containers, &mut lines);
+                        collect_matching_document_symbols(
+                            &syms,
+                            &rel_path,
+                            n,
+                            &mut containers,
+                            &mut lines,
+                            &mut structured,
+                        );
                     } else {
                         for sym in &syms {
-                            format_document_symbol_tree(sym, 0, &mut lines);
+                            collect_document_symbol_tree(
+                                sym,
+                                &rel_path,
+                                0,
+                                &mut containers,
+                                &mut lines,
+                                &mut structured,
+                            );
                         }
                     }
                 }
@@ -3566,6 +4517,8 @@ pub async fn run_lsp(
                         }
                         let kind = symbol_kind_name(sym.kind);
                         let line = sym.location.range.start.line.saturating_add(1);
+                        let column = sym.location.range.start.character.saturating_add(1);
+                        let sym_path = format_url_rel(&sym.location.uri, cwd);
                         let container = sym
                             .container_name
                             .as_deref()
@@ -3573,29 +4526,61 @@ pub async fn run_lsp(
                             .map(|c| format!(" ({c})"))
                             .unwrap_or_default();
                         lines.push(format!("[{kind}] {}{container} @ line {line}", sym.name));
+                        structured.push(StructuredSymbol {
+                            name: sym.name.clone(),
+                            kind,
+                            path: sym_path,
+                            line: Some(line),
+                            column: Some(column),
+                            container: sym.container_name.clone().filter(|c| !c.is_empty()),
+                        });
                     }
                 }
             }
 
             if lines.is_empty() {
-                return Ok(ToolResult::text(match args.query.as_deref() {
-                    Some(q) if !q.trim().is_empty() => {
-                        format!("No symbols matching \"{}\" in {rel_path}.", q.trim())
-                    }
-                    _ => format!("No symbols found in {rel_path}."),
-                }));
+                return Ok(LspDetailedResult::plain(ToolResult::text(
+                    match args.query.as_deref() {
+                        Some(q) if !q.trim().is_empty() => {
+                            format!("No symbols matching \"{}\" in {rel_path}.", q.trim())
+                        }
+                        _ => format!("No symbols found in {rel_path}."),
+                    },
+                )));
             }
 
             let total = lines.len();
-            let shown = args.limit.map_or(total, |n| total.min(n));
-            let mut out = format!("Symbols in {rel_path}:");
-            for line in lines.iter().take(shown) {
-                let _ = write!(out, "\n  {line}");
+            let preview_limit = args.limit.unwrap_or(DEFAULT_PREVIEW_ITEMS);
+            let shown = total.min(preview_limit);
+            let truncated = total > shown;
+
+            let header = format!("Symbols in {rel_path}:");
+            let mut full_text = header.clone();
+            for line in &lines {
+                let _ = write!(full_text, "\n  {line}");
             }
-            if total > shown {
-                let _ = write!(out, "\n  ... {} more symbol(s) not shown.", total - shown);
-            }
-            Ok(ToolResult::text(out))
+            let preview_text = if truncated {
+                let mut preview = header;
+                for line in lines.iter().take(shown) {
+                    let _ = write!(preview, "\n  {line}");
+                }
+                let _ = write!(preview, "\n  ... {} more symbol(s) not shown.", total - shown);
+                preview
+            } else {
+                full_text.clone()
+            };
+
+            let items_json = Value::Array(
+                structured
+                    .iter()
+                    .map(structured_symbol_to_json)
+                    .collect(),
+            );
+            let summary = format!("lsp symbols {rel_path} ({total} symbol(s))");
+            Ok(LspDetailedResult {
+                tool_result: ToolResult::text(preview_text),
+                stored: Some((summary, total, shown, truncated, full_text, items_json)),
+            })
         }
 
         "definition" | "type_definition" | "implementation" => {
@@ -3637,9 +4622,9 @@ pub async fn run_lsp(
                 })?
             };
             let locations = normalize_goto_response(resp);
-            Ok(ToolResult::text(
+            Ok(LspDetailedResult::plain(ToolResult::text(
                 format_locations(&locations, cwd, label, args.limit).await,
-            ))
+            )))
         }
 
         "references" => {
@@ -3699,9 +4684,31 @@ pub async fn run_lsp(
                 }
             }
 
-            Ok(ToolResult::text(
-                format_locations(&locations, cwd, "reference", args.limit).await,
-            ))
+            let preview_limit = args.limit.unwrap_or(DEFAULT_PREVIEW_ITEMS);
+            let formatted =
+                format_locations_detailed(&locations, cwd, "reference", preview_limit).await;
+            let stored = if formatted.total > 0 {
+                let rel_target = format_rel_path(&target_file, cwd);
+                let summary = format!(
+                    "lsp references {rel_target}:{} ({} reference(s))",
+                    position.line.saturating_add(1),
+                    formatted.total
+                );
+                Some((
+                    summary,
+                    formatted.total,
+                    formatted.shown,
+                    formatted.truncated,
+                    formatted.full_text,
+                    formatted.items_json,
+                ))
+            } else {
+                None
+            };
+            Ok(LspDetailedResult {
+                tool_result: ToolResult::text(formatted.preview_text),
+                stored,
+            })
         }
 
         "hover" => {
@@ -3727,16 +4734,20 @@ pub async fn run_lsp(
                 .await?;
 
             if val.is_null() {
-                return Ok(ToolResult::text("No hover information."));
+                return Ok(LspDetailedResult::plain(ToolResult::text(
+                    "No hover information.",
+                )));
             }
             let hover: Hover = serde_json::from_value(val).map_err(|err| {
                 DevkitError::External(format!("Failed parsing hover response: {err}"))
             })?;
             let text = extract_hover_text(&hover);
             if text.is_empty() {
-                Ok(ToolResult::text("No hover information."))
+                Ok(LspDetailedResult::plain(ToolResult::text(
+                    "No hover information.",
+                )))
             } else {
-                Ok(ToolResult::text(text))
+                Ok(LspDetailedResult::plain(ToolResult::text(text)))
             }
         }
 
@@ -3776,12 +4787,13 @@ pub async fn run_lsp(
             };
 
             let Some(item) = items.into_iter().next() else {
-                return Ok(ToolResult::text(
+                return Ok(LspDetailedResult::plain(ToolResult::text(
                     "No call hierarchy item found at this position.",
-                ));
+                )));
             };
 
             let item_val = serde_json::to_value(&item)?;
+            let preview_limit = args.limit.unwrap_or(DEFAULT_PREVIEW_ITEMS);
             if action == "incoming_calls" {
                 let val = client
                     .request_raw(
@@ -3801,33 +4813,62 @@ pub async fn run_lsp(
                     })?
                 };
                 if calls.is_empty() {
-                    return Ok(ToolResult::text(format!(
+                    return Ok(LspDetailedResult::plain(ToolResult::text(format!(
                         "No incoming calls for {}.",
                         item.name
-                    )));
+                    ))));
                 }
                 let total = calls.len();
-                let shown = args.limit.map_or(total, |n| total.min(n));
-                let mut out = format!("Found {total} incoming call(s) to {}:", item.name);
-                for call in calls.iter().take(shown) {
+                let shown = total.min(preview_limit);
+                let truncated = total > shown;
+                let header = format!("Found {total} incoming call(s) to {}:", item.name);
+                let mut rows = Vec::with_capacity(total);
+                let mut json_items = Vec::with_capacity(total);
+                for call in &calls {
                     let rel = format_url_rel(&call.from.uri, cwd);
                     let pos = call
                         .from_ranges
                         .first()
                         .map_or(call.from.selection_range.start, |r| r.start);
                     let kind = symbol_kind_name(call.from.kind);
-                    let _ = write!(
-                        out,
-                        "\n  [{kind}] {} @ {rel}:{}:{}",
-                        call.from.name,
-                        pos.line.saturating_add(1),
-                        pos.character.saturating_add(1)
-                    );
+                    let line = pos.line.saturating_add(1);
+                    let column = pos.character.saturating_add(1);
+                    rows.push(format!("[{kind}] {} @ {rel}:{line}:{column}", call.from.name));
+                    json_items.push(json!({
+                        "name": call.from.name,
+                        "kind": kind,
+                        "path": rel,
+                        "line": line,
+                        "column": column,
+                        "target": item.name,
+                    }));
                 }
-                if total > shown {
-                    let _ = write!(out, "\n  ... {} more not shown.", total - shown);
+                let mut full_text = header.clone();
+                for row in &rows {
+                    let _ = write!(full_text, "\n  {row}");
                 }
-                Ok(ToolResult::text(out))
+                let preview_text = if truncated {
+                    let mut preview = header;
+                    for row in rows.iter().take(shown) {
+                        let _ = write!(preview, "\n  {row}");
+                    }
+                    let _ = write!(preview, "\n  ... {} more not shown.", total - shown);
+                    preview
+                } else {
+                    full_text.clone()
+                };
+                let summary = format!("lsp incoming_calls {} ({total} caller(s))", item.name);
+                Ok(LspDetailedResult {
+                    tool_result: ToolResult::text(preview_text),
+                    stored: Some((
+                        summary,
+                        total,
+                        shown,
+                        truncated,
+                        full_text,
+                        Value::Array(json_items),
+                    )),
+                })
             } else {
                 let val = client
                     .request_raw(
@@ -3847,37 +4888,442 @@ pub async fn run_lsp(
                     })?
                 };
                 if calls.is_empty() {
-                    return Ok(ToolResult::text(format!(
+                    return Ok(LspDetailedResult::plain(ToolResult::text(format!(
                         "No outgoing calls from {}.",
                         item.name
-                    )));
+                    ))));
                 }
                 let total = calls.len();
-                let shown = args.limit.map_or(total, |n| total.min(n));
-                let mut out = format!("Found {total} outgoing call(s) from {}:", item.name);
-                for call in calls.iter().take(shown) {
+                let shown = total.min(preview_limit);
+                let truncated = total > shown;
+                let header = format!("Found {total} outgoing call(s) from {}:", item.name);
+                let mut rows = Vec::with_capacity(total);
+                let mut json_items = Vec::with_capacity(total);
+                for call in &calls {
                     let rel = format_url_rel(&call.to.uri, cwd);
                     let pos = call.to.selection_range.start;
                     let kind = symbol_kind_name(call.to.kind);
-                    let _ = write!(
-                        out,
-                        "\n  [{kind}] {} @ {rel}:{}:{}",
-                        call.to.name,
-                        pos.line.saturating_add(1),
-                        pos.character.saturating_add(1)
-                    );
+                    let line = pos.line.saturating_add(1);
+                    let column = pos.character.saturating_add(1);
+                    rows.push(format!("[{kind}] {} @ {rel}:{line}:{column}", call.to.name));
+                    json_items.push(json!({
+                        "name": call.to.name,
+                        "kind": kind,
+                        "path": rel,
+                        "line": line,
+                        "column": column,
+                        "caller": item.name,
+                    }));
                 }
-                if total > shown {
-                    let _ = write!(out, "\n  ... {} more not shown.", total - shown);
+                let mut full_text = header.clone();
+                for row in &rows {
+                    let _ = write!(full_text, "\n  {row}");
                 }
-                Ok(ToolResult::text(out))
+                let preview_text = if truncated {
+                    let mut preview = header;
+                    for row in rows.iter().take(shown) {
+                        let _ = write!(preview, "\n  {row}");
+                    }
+                    let _ = write!(preview, "\n  ... {} more not shown.", total - shown);
+                    preview
+                } else {
+                    full_text.clone()
+                };
+                let summary = format!("lsp outgoing_calls {} ({total} callee(s))", item.name);
+                Ok(LspDetailedResult {
+                    tool_result: ToolResult::text(preview_text),
+                    stored: Some((
+                        summary,
+                        total,
+                        shown,
+                        truncated,
+                        full_text,
+                        Value::Array(json_items),
+                    )),
+                })
             }
         }
+
+        "impact" => run_impact(&client, &target_file, language_id, cwd, &args, &cancel).await,
 
         other => Err(DevkitError::InvalidInput(format!(
             "Unsupported LSP action: '{other}'."
         ))),
     }
+}
+
+async fn run_impact(
+    client: &LspClient,
+    target_file: &Path,
+    language_id: &str,
+    cwd: &Path,
+    args: &LspArgs,
+    cancel: &CancellationToken,
+) -> DevkitResult<LspDetailedResult> {
+    let target_text = tokio::fs::read_to_string(target_file).await?;
+    let (uri, _, _) = client
+        .sync_file_content(target_file, language_id, &target_text, false)
+        .await?;
+    let position = resolve_position_in_text(
+        &target_text,
+        args.line,
+        args.column,
+        args.symbol.as_deref(),
+        args.occurrence,
+    )?;
+    client
+        .wait_for_progress_idle(PROGRESS_WAIT_TIMEOUT, cancel)
+        .await;
+
+    let max_depth = args
+        .depth
+        .unwrap_or(IMPACT_DEFAULT_DEPTH)
+        .clamp(IMPACT_MIN_DEPTH, IMPACT_MAX_DEPTH);
+    let preview_limit = args
+        .limit
+        .unwrap_or(IMPACT_DEFAULT_LIMIT)
+        .clamp(1, IMPACT_MAX_LIMIT);
+    let collect_limit = args
+        .limit
+        .map_or(IMPACT_MAX_LIMIT, |n| n.clamp(1, IMPACT_MAX_LIMIT));
+
+    let target_key = uri_norm_key(&uri);
+    let target_rel_path = format_rel_path(target_file, cwd);
+    let mut line_cache = SourceLineCache::default();
+
+    // 1. Try call hierarchy (`prepareCallHierarchy` + bounded BFS over `incomingCalls`).
+    let mut root_item: Option<CallHierarchyItem> = None;
+    let mut call_hierarchy_succeeded = false;
+    let mut call_hierarchy_error: Option<String> = None;
+
+    match client
+        .request_rpc(
+            "textDocument/prepareCallHierarchy",
+            json!({ "textDocument": { "uri": uri.as_str() }, "position": position }),
+            DEFAULT_REQUEST_TIMEOUT,
+            cancel,
+        )
+        .await
+    {
+        Ok(Ok(prep_val)) => {
+            call_hierarchy_succeeded = true;
+            let items: Vec<CallHierarchyItem> = if prep_val.is_null() {
+                Vec::new()
+            } else {
+                serde_json::from_value(prep_val).unwrap_or_default()
+            };
+            root_item = items.into_iter().next();
+        }
+        Ok(Err(rpc_err)) if rpc_err.is_method_not_found() => {}
+        Ok(Err(rpc_err)) => {
+            call_hierarchy_error = Some(format!(
+                "{} (textDocument/prepareCallHierarchy): {rpc_err}",
+                client.server_id
+            ));
+        }
+        Err(DevkitError::Cancelled(msg)) => return Err(DevkitError::Cancelled(msg)),
+        Err(err) => {
+            call_hierarchy_error = Some(err.to_string());
+        }
+    }
+
+    let mut seen_sites: HashSet<(String, u32, u32)> = HashSet::new();
+    let mut d1_call_ranges: Vec<(String, Range)> = Vec::new();
+    let mut bfs_entries: Vec<ImpactEntry> = Vec::new();
+
+    if let Some(ref root) = root_item {
+        let root_key = (
+            uri_norm_key(&root.uri),
+            root.selection_range.start.line,
+            root.name.clone(),
+        );
+        let mut graph = ImpactBfsGraph::new(root_key, max_depth, collect_limit);
+        let mut queue: VecDeque<(CallHierarchyItem, u32, Option<usize>)> = VecDeque::new();
+        queue.push_back((root.clone(), 0, None));
+
+        while let Some((current_item, current_depth, parent_idx)) = queue.pop_front() {
+            if cancel.is_cancelled() {
+                return Err(DevkitError::Cancelled("lsp impact cancelled.".to_string()));
+            }
+            if !graph.can_expand(current_depth) {
+                continue;
+            }
+
+            let item_val = serde_json::to_value(&current_item)?;
+            let calls: Vec<CallHierarchyIncomingCall> = match client
+                .request_rpc(
+                    "callHierarchy/incomingCalls",
+                    json!({ "item": item_val }),
+                    DEFAULT_REQUEST_TIMEOUT,
+                    cancel,
+                )
+                .await
+            {
+                Ok(Ok(val)) if !val.is_null() => serde_json::from_value(val).unwrap_or_default(),
+                Err(DevkitError::Cancelled(msg)) => return Err(DevkitError::Cancelled(msg)),
+                _ => Vec::new(),
+            };
+
+            let mut sorted_calls: Vec<(String, CallHierarchyIncomingCall)> = calls
+                .into_iter()
+                .map(|call| (format_url_rel(&call.from.uri, cwd), call))
+                .collect();
+            sorted_calls.sort_by(|(rel_a, a), (rel_b, b)| {
+                rel_a
+                    .cmp(rel_b)
+                    .then_with(|| {
+                        a.from
+                            .selection_range
+                            .start
+                            .line
+                            .cmp(&b.from.selection_range.start.line)
+                    })
+                    .then_with(|| {
+                        a.from
+                            .selection_range
+                            .start
+                            .character
+                            .cmp(&b.from.selection_range.start.character)
+                    })
+                    .then_with(|| a.from.name.cmp(&b.from.name))
+            });
+
+            let next_depth = current_depth + 1;
+            for (rel_path, call) in sorted_calls {
+                if graph.is_full() {
+                    break;
+                }
+                let caller_uri_key = uri_norm_key(&call.from.uri);
+                let caller_key = (
+                    caller_uri_key.clone(),
+                    call.from.selection_range.start.line,
+                    call.from.name.clone(),
+                );
+                let pos = call
+                    .from_ranges
+                    .first()
+                    .map_or(call.from.selection_range.start, |r| r.start);
+                let snippet = match url_to_path(&call.from.uri) {
+                    Some(path) => line_cache
+                        .get_trimmed_line(&path, pos.line)
+                        .await
+                        .unwrap_or_default(),
+                    None => String::new(),
+                };
+                let is_test = is_test_path(&rel_path);
+                let entry = ImpactEntry {
+                    depth: next_depth,
+                    rel_path,
+                    line: pos.line.saturating_add(1),
+                    column: pos.character.saturating_add(1),
+                    symbol: call.from.name.clone(),
+                    snippet,
+                    is_test,
+                    via: "call_hierarchy".to_string(),
+                };
+
+                if let Some(node_idx) = graph.try_add_caller(caller_key, parent_idx, entry) {
+                    seen_sites.insert((caller_uri_key.clone(), pos.line, pos.character));
+                    if current_depth == 0 {
+                        if call.from_ranges.is_empty() {
+                            d1_call_ranges.push((caller_uri_key, call.from.selection_range));
+                        } else {
+                            for r in &call.from_ranges {
+                                seen_sites.insert((
+                                    caller_uri_key.clone(),
+                                    r.start.line,
+                                    r.start.character,
+                                ));
+                                d1_call_ranges.push((caller_uri_key.clone(), *r));
+                            }
+                        }
+                    }
+                    if graph.can_expand(next_depth) {
+                        queue.push_back((call.from, next_depth, Some(node_idx)));
+                    }
+                }
+            }
+        }
+
+        bfs_entries = graph.flatten();
+    }
+
+    // 2. Also run `textDocument/references` (excluding declaration) to catch non-call references
+    //    (types, interfaces, fields, re-exports, or servers without call hierarchy).
+    let mut ref_locations: Vec<Location> = Vec::new();
+    let mut refs_succeeded = false;
+    let mut refs_error: Option<String> = None;
+    let max_ref_attempts = if root_item.is_some() { 1 } else { 2 };
+
+    for attempt in 0..max_ref_attempts {
+        if cancel.is_cancelled() {
+            return Err(DevkitError::Cancelled("lsp impact cancelled.".to_string()));
+        }
+        match client
+            .request_rpc(
+                "textDocument/references",
+                json!({
+                    "textDocument": { "uri": uri.as_str() },
+                    "position": position,
+                    "context": { "includeDeclaration": false }
+                }),
+                DEFAULT_REQUEST_TIMEOUT,
+                cancel,
+            )
+            .await
+        {
+            Ok(Ok(val)) => {
+                refs_succeeded = true;
+                refs_error = None;
+                ref_locations = if val.is_null() {
+                    Vec::new()
+                } else {
+                    serde_json::from_value(val).map_err(|err| {
+                        DevkitError::External(format!("Failed parsing references response: {err}"))
+                    })?
+                };
+                if attempt + 1 >= max_ref_attempts || !ref_locations.is_empty() {
+                    break;
+                }
+                client
+                    .wait_for_progress_idle(Duration::from_secs(2), cancel)
+                    .await;
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        return Err(DevkitError::Cancelled("lsp impact cancelled.".to_string()));
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                }
+            }
+            Ok(Err(rpc_err)) if rpc_err.is_method_not_found() => {
+                break;
+            }
+            Ok(Err(rpc_err)) => {
+                refs_error = Some(format!(
+                    "{} (textDocument/references): {rpc_err}",
+                    client.server_id
+                ));
+                break;
+            }
+            Err(DevkitError::Cancelled(msg)) => return Err(DevkitError::Cancelled(msg)),
+            Err(err) => {
+                refs_error = Some(err.to_string());
+                break;
+            }
+        }
+    }
+
+    if !call_hierarchy_succeeded && !refs_succeeded {
+        if let Some(err_msg) = call_hierarchy_error.or(refs_error) {
+            return Err(DevkitError::External(err_msg));
+        }
+    }
+
+    let mut sorted_refs: Vec<(String, Location)> = ref_locations
+        .into_iter()
+        .map(|loc| (format_url_rel(&loc.uri, cwd), loc))
+        .collect();
+    sorted_refs.sort_by(|(rel_a, a), (rel_b, b)| {
+        rel_a
+            .cmp(rel_b)
+            .then_with(|| a.range.start.line.cmp(&b.range.start.line))
+            .then_with(|| a.range.start.character.cmp(&b.range.start.character))
+    });
+
+    let mut entries = bfs_entries;
+    for (rel_path, loc) in sorted_refs {
+        if entries.len() >= collect_limit {
+            break;
+        }
+        let loc_key = uri_norm_key(&loc.uri);
+        // Exclude the declaration itself even if the server ignored `includeDeclaration: false`.
+        if loc_key == target_key && position_in_range(position, loc.range) {
+            continue;
+        }
+        if let Some(ref root) = root_item {
+            if loc_key == uri_norm_key(&root.uri)
+                && ranges_overlap(loc.range, root.selection_range)
+            {
+                continue;
+            }
+        }
+        if d1_call_ranges
+            .iter()
+            .any(|(u, r)| *u == loc_key && position_in_range(loc.range.start, *r))
+        {
+            continue;
+        }
+        if !seen_sites.insert((loc_key, loc.range.start.line, loc.range.start.character)) {
+            continue;
+        }
+
+        let snippet = match url_to_path(&loc.uri) {
+            Some(path) => line_cache
+                .get_trimmed_line(&path, loc.range.start.line)
+                .await
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+        let is_test = is_test_path(&rel_path);
+        entries.push(ImpactEntry {
+            depth: 1,
+            rel_path,
+            line: loc.range.start.line.saturating_add(1),
+            column: loc.range.start.character.saturating_add(1),
+            symbol: "(reference)".to_string(),
+            snippet,
+            is_test,
+            via: "references".to_string(),
+        });
+    }
+
+    let symbol_label = root_item
+        .as_ref()
+        .map(|item| item.name.clone())
+        .filter(|n| !n.is_empty())
+        .or_else(|| {
+            args.symbol.as_deref().and_then(|spec| {
+                parse_symbol_and_occurrence(spec, args.occurrence)
+                    .ok()
+                    .map(|(sym, _)| sym)
+                    .filter(|s| !s.is_empty())
+            })
+        })
+        .or_else(|| extract_symbol_at_position(&target_text, position))
+        .unwrap_or_else(|| {
+            format!(
+                "{}:{}",
+                position.line.saturating_add(1),
+                position.character.saturating_add(1)
+            )
+        });
+
+    let formatted = format_impact_output(
+        &symbol_label,
+        &target_rel_path,
+        position.line.saturating_add(1),
+        max_depth,
+        &entries,
+        preview_limit,
+    );
+
+    let stored = if formatted.total > 0 {
+        Some((
+            formatted.summary,
+            formatted.total,
+            formatted.shown,
+            formatted.truncated,
+            formatted.full_text,
+            formatted.items_json,
+        ))
+    } else {
+        None
+    };
+
+    Ok(LspDetailedResult {
+        tool_result: ToolResult::text(formatted.preview_text),
+        stored,
+    })
 }
 
 async fn run_status(manager: &LspManager, cwd: &Path) -> DevkitResult<ToolResult> {
@@ -3934,7 +5380,7 @@ async fn run_workspace_symbols(
     cwd: &Path,
     args: &LspArgs,
     cancel: &CancellationToken,
-) -> DevkitResult<ToolResult> {
+) -> DevkitResult<LspDetailedResult> {
     let query = args
         .query
         .as_deref()
@@ -3993,7 +5439,9 @@ async fn run_workspace_symbols(
 
     for client in clients {
         if cancel.is_cancelled() {
-            return Err(DevkitError::Cancelled("workspace symbols cancelled.".to_string()));
+            return Err(DevkitError::Cancelled(
+                "workspace symbols cancelled.".to_string(),
+            ));
         }
         client.reconcile_open_docs(None).await;
         client
@@ -4056,71 +5504,360 @@ async fn run_workspace_symbols(
     }
 
     if unique.is_empty() {
-        return Ok(ToolResult::text(format!(
+        return Ok(LspDetailedResult::plain(ToolResult::text(format!(
             "No symbols matching \"{query}\"."
-        )));
+        ))));
     }
 
-    let limit = args.limit.unwrap_or(WORKSPACE_SYMBOL_DEFAULT_LIMIT);
+    let preview_limit = args.limit.unwrap_or(DEFAULT_PREVIEW_ITEMS);
     let total = unique.len();
-    let shown = total.min(limit);
-    let mut out = format!("Found {total} symbol(s) matching \"{query}\":");
-    for sym in unique.iter().take(shown) {
+    let shown = total.min(preview_limit);
+    let truncated = total > shown;
+
+    let mut rows = Vec::with_capacity(total);
+    let mut items = Vec::with_capacity(total);
+    for sym in &unique {
         let kind = symbol_kind_name(sym.kind);
         let rel = format_url_rel(&sym.uri, cwd);
+        let line_1based = sym.line_0based.map(|l| l.saturating_add(1));
+        let col_1based = sym.col_0based.map(|c| c.saturating_add(1));
         let container = sym
             .container_name
             .as_deref()
             .filter(|c| !c.is_empty())
             .map(|c| format!(" ({c})"))
             .unwrap_or_default();
-        let loc = match (sym.line_0based, sym.col_0based) {
-            (Some(l), Some(c)) => format!("{rel}:{}:{}", l.saturating_add(1), c.saturating_add(1)),
-            (Some(l), None) => format!("{rel}:{}", l.saturating_add(1)),
-            _ => rel,
+        let loc = match (line_1based, col_1based) {
+            (Some(l), Some(c)) => format!("{rel}:{l}:{c}"),
+            (Some(l), None) => format!("{rel}:{l}"),
+            _ => rel.clone(),
         };
-        let _ = write!(out, "\n  [{kind}] {}{container} @ {loc}", sym.name);
+        rows.push(format!("[{kind}] {}{container} @ {loc}", sym.name));
+        items.push(structured_symbol_to_json(&StructuredSymbol {
+            name: sym.name.clone(),
+            kind,
+            path: rel,
+            line: line_1based,
+            column: col_1based,
+            container: sym.container_name.clone().filter(|c| !c.is_empty()),
+        }));
     }
-    if total > shown {
-        let _ = write!(out, "\n  ... {} more symbol(s) not shown.", total - shown);
+
+    let header = format!("Found {total} symbol(s) matching \"{query}\":");
+    let mut full_text = header.clone();
+    for row in &rows {
+        let _ = write!(full_text, "\n  {row}");
     }
-    Ok(ToolResult::text(out))
+    let preview_text = if truncated {
+        let mut preview = header;
+        for row in rows.iter().take(shown) {
+            let _ = write!(preview, "\n  {row}");
+        }
+        let _ = write!(preview, "\n  ... {} more symbol(s) not shown.", total - shown);
+        preview
+    } else {
+        full_text.clone()
+    };
+
+    let summary = format!("lsp workspace symbols \"{query}\" ({total} symbol(s))");
+    Ok(LspDetailedResult {
+        tool_result: ToolResult::text(preview_text),
+        stored: Some((
+            summary,
+            total,
+            shown,
+            truncated,
+            full_text,
+            Value::Array(items),
+        )),
+    })
 }
 
 async fn run_workspace_cached_diagnostics(
     manager: &LspManager,
     cwd: &Path,
     limit: Option<usize>,
-) -> DevkitResult<ToolResult> {
+) -> DevkitResult<LspDetailedResult> {
     let norm_cwd = canonicalize_or_normalize(cwd);
     let clients = manager.active_clients_snapshot().await;
-    let mut lines = Vec::new();
+    let mut per_file: BTreeMap<String, Vec<Diagnostic>> = BTreeMap::new();
 
     for client in clients {
         if !(client.root_dir.starts_with(&norm_cwd) || norm_cwd.starts_with(&client.root_dir)) {
             continue;
         }
         let store = client.diagnostics.lock().await;
-        for (path_key, rec) in &store.published {
-            let mut diags = rec.diagnostics.clone();
-            sort_diagnostics(&mut diags);
-            let rel = format_rel_path(Path::new(path_key), cwd);
-            for d in &diags {
-                lines.push(format_diagnostic_line(d, &rel));
+        let mut keys: HashSet<&String> = store.published.keys().collect();
+        keys.extend(store.pulled.keys());
+        for path_key in keys {
+            let pulled = store.pulled.get(path_key).cloned().unwrap_or_default();
+            let published = store
+                .published
+                .get(path_key)
+                .map(|r| r.diagnostics.clone())
+                .unwrap_or_default();
+            let merged = merge_diagnostics(pulled, published);
+            if !merged.is_empty() {
+                let rel = format_rel_path(Path::new(path_key), cwd);
+                let entry = per_file.entry(rel).or_default();
+                *entry = merge_diagnostics(std::mem::take(entry), merged);
             }
         }
     }
 
+    let mut lines = Vec::new();
+    let mut items = Vec::new();
+    for (rel, mut diags) in per_file {
+        sort_diagnostics(&mut diags);
+        for d in &diags {
+            lines.push(format_diagnostic_line(d, &rel));
+            items.push(diagnostic_to_json(d, &rel));
+        }
+    }
+
     if lines.is_empty() {
-        return Ok(ToolResult::text("No workspace diagnostics reported."));
+        return Ok(LspDetailedResult::plain(ToolResult::text(
+            "No workspace diagnostics reported.",
+        )));
     }
+
     let total = lines.len();
-    let shown = limit.map_or(total, |n| total.min(n));
-    let mut out = lines[..shown].join("\n");
-    if total > shown {
+    let preview_limit = limit.unwrap_or(DEFAULT_PREVIEW_ITEMS);
+    let shown = total.min(preview_limit);
+    let truncated = total > shown;
+    let full_text = lines.join("\n");
+    let preview_text = if truncated {
+        let mut out = lines[..shown].join("\n");
         let _ = write!(out, "\n... {} more diagnostic(s) not shown.", total - shown);
+        out
+    } else {
+        full_text.clone()
+    };
+
+    let summary = format!("lsp workspace diagnostics ({total} issue(s))");
+    Ok(LspDetailedResult {
+        tool_result: ToolResult::text(preview_text),
+        stored: Some((
+            summary,
+            total,
+            shown,
+            truncated,
+            full_text,
+            Value::Array(items),
+        )),
+    })
+}
+
+/// Collect concise post-edit LSP diagnostics for a set of touched files without ever
+/// failing an already-committed edit when a language server is unavailable or errors out.
+pub async fn collect_post_edit_diagnostics(
+    manager: &LspManager,
+    cwd: &Path,
+    touched_files: &[PathBuf],
+    cancel: CancellationToken,
+) -> Option<String> {
+    if cancel.is_cancelled() || touched_files.is_empty() {
+        return None;
     }
-    Ok(ToolResult::text(out))
+
+    let mut seen_paths = HashSet::new();
+    let mut candidates: Vec<(PathBuf, LanguageFamily, &'static str)> = Vec::new();
+    for raw in touched_files {
+        let abs = if raw.is_absolute() {
+            raw.clone()
+        } else {
+            cwd.join(raw)
+        };
+        let norm = canonicalize_or_normalize(&abs);
+        if !seen_paths.insert(norm.clone()) {
+            continue;
+        }
+        let is_file = tokio::fs::metadata(&norm)
+            .await
+            .is_ok_and(|meta| meta.is_file());
+        if !is_file {
+            continue;
+        }
+        if let Some((family, language_id)) = detect_language(&norm) {
+            candidates.push((norm, family, language_id));
+        }
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    struct SyncedDiagTarget {
+        client: Arc<LspClient>,
+        rel_path: String,
+        uri: Url,
+        version: i32,
+        before_rev: u64,
+    }
+
+    let mut failed_roots: HashSet<(LanguageFamily, PathBuf)> = HashSet::new();
+    let mut synced_targets: Vec<SyncedDiagTarget> = Vec::new();
+    let mut active_clients: Vec<Arc<LspClient>> = Vec::new();
+    let mut seen_client_keys: HashSet<(String, PathBuf)> = HashSet::new();
+
+    for (path, family, language_id) in candidates {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let root_dir =
+            canonicalize_or_normalize(&find_project_root(&path, cwd, family.root_markers()));
+        if failed_roots.contains(&(family, root_dir.clone())) {
+            continue;
+        }
+        let client = match manager
+            .get_or_start_for_family(family, &root_dir, cwd, &cancel)
+            .await
+        {
+            Ok(client) => client,
+            Err(_) => {
+                failed_roots.insert((family, root_dir));
+                continue;
+            }
+        };
+
+        let pull_supported = client.supports_pull_diagnostics().await;
+        let before_rev = client.diagnostics_revision().await;
+        if let Ok((uri, version, _)) = client
+            .sync_file_from_disk(&path, language_id, !pull_supported)
+            .await
+        {
+            let client_key = (
+                client.language_family.id().to_string(),
+                client.root_dir.clone(),
+            );
+            if seen_client_keys.insert(client_key) {
+                active_clients.push(Arc::clone(&client));
+            }
+            synced_targets.push(SyncedDiagTarget {
+                client,
+                rel_path: format_rel_path(&path, cwd),
+                uri,
+                version,
+                before_rev,
+            });
+        }
+    }
+
+    if synced_targets.is_empty() {
+        return None;
+    }
+
+    for client in &active_clients {
+        if cancel.is_cancelled() {
+            break;
+        }
+        client.reconcile_open_docs(None).await;
+    }
+
+    let mut checked_files = 0usize;
+    let mut collected: Vec<(String, Diagnostic)> = Vec::new();
+
+    for target in synced_targets {
+        if cancel.is_cancelled() {
+            break;
+        }
+        match target
+            .client
+            .fetch_diagnostics(&target.uri, target.version, target.before_rev, &cancel)
+            .await
+        {
+            Ok(diags) => {
+                checked_files += 1;
+                for d in diags {
+                    collected.push((target.rel_path.clone(), d));
+                }
+            }
+            Err(DevkitError::Cancelled(_)) => break,
+            Err(_) => {}
+        }
+    }
+
+    if checked_files == 0 {
+        return None;
+    }
+
+    Some(format_post_edit_diagnostics(checked_files, &collected))
+}
+
+/// Re-synchronize currently active language servers after an `undo` restores or deletes files.
+///
+/// Only updates already-running clients (never cold-starts new servers), sending
+/// `didChange`/`didOpen` for `restored` files under each client's root and `didClose`
+/// for `deleted` files.
+pub async fn sync_reverted_paths(
+    manager: &LspManager,
+    cwd: &Path,
+    restored: &[PathBuf],
+    deleted: &[PathBuf],
+) {
+    if restored.is_empty() && deleted.is_empty() {
+        return;
+    }
+
+    let active: Vec<Arc<LspClient>> = manager
+        .active_clients_snapshot()
+        .await
+        .into_iter()
+        .filter(|client| client.is_alive())
+        .collect();
+    if active.is_empty() {
+        return;
+    }
+
+    let normalize_unique = |paths: &[PathBuf]| -> Vec<PathBuf> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::with_capacity(paths.len());
+        for raw in paths {
+            let abs = if raw.is_absolute() {
+                raw.clone()
+            } else {
+                cwd.join(raw)
+            };
+            let norm = canonicalize_with_ancestor(&abs);
+            if seen.insert(norm.clone()) {
+                out.push(norm);
+            }
+        }
+        out
+    };
+
+    let norm_restored = normalize_unique(restored);
+    let norm_deleted = normalize_unique(deleted);
+
+    for client in active {
+        let client_root = canonicalize_or_normalize(&client.root_dir);
+
+        for del_path in &norm_deleted {
+            if del_path.starts_with(&client_root) {
+                client.close_open_docs_under(del_path).await;
+            }
+        }
+
+        for res_path in &norm_restored {
+            if !res_path.starts_with(&client_root) {
+                continue;
+            }
+            let Some((family, language_id)) = detect_language(res_path) else {
+                continue;
+            };
+            if family != client.language_family {
+                continue;
+            }
+            if tokio::fs::metadata(res_path)
+                .await
+                .is_ok_and(|meta| meta.is_file())
+            {
+                let _ = client
+                    .sync_file_from_disk(res_path, language_id, false)
+                    .await;
+            }
+        }
+    }
 }
 
 /// Execute semantic symbol rename via LSP (preview by default; writes only when `args.apply` is true).
@@ -4133,6 +5870,19 @@ pub async fn run_lsp_rename(
     args: LspRenameArgs,
     cancel: CancellationToken,
 ) -> DevkitResult<ToolResult> {
+    run_lsp_rename_detailed(manager, cwd, args, cancel)
+        .await
+        .map(|outcome| outcome.tool_result)
+}
+
+/// Execute semantic symbol rename via LSP, additionally capturing disk mutations for undo
+/// journaling and optionally appending post-edit LSP diagnostics.
+pub async fn run_lsp_rename_detailed(
+    manager: &LspManager,
+    cwd: &Path,
+    args: LspRenameArgs,
+    cancel: CancellationToken,
+) -> DevkitResult<LspRenameOutcome> {
     if args.line < 1 {
         return Err(DevkitError::InvalidInput(
             "line must be >= 1 (1-based).".to_string(),
@@ -4188,7 +5938,11 @@ pub async fn run_lsp_rename(
         .await?;
 
     if val.is_null() {
-        return Ok(ToolResult::text("Rename returned no edits."));
+        return Ok(LspRenameOutcome {
+            tool_result: ToolResult::text("Rename returned no edits."),
+            mutations: Vec::new(),
+            touched_files: Vec::new(),
+        });
     }
 
     let workspace_edit: WorkspaceEdit = serde_json::from_value(val).map_err(|err| {
@@ -4197,10 +5951,27 @@ pub async fn run_lsp_rename(
 
     if !args.apply {
         let preview = format_rename_preview(&workspace_edit, cwd).await?;
-        Ok(ToolResult::text(preview))
+        Ok(LspRenameOutcome {
+            tool_result: ToolResult::text(preview),
+            mutations: Vec::new(),
+            touched_files: Vec::new(),
+        })
     } else {
-        let applied = apply_workspace_edit_to_disk(&client, &workspace_edit, cwd).await?;
-        Ok(ToolResult::text(applied))
+        let (mut applied, mutations, touched_files) =
+            apply_workspace_edit_to_disk(&client, &workspace_edit, cwd).await?;
+        if args.diagnostics && !touched_files.is_empty() {
+            if let Some(diag_block) =
+                collect_post_edit_diagnostics(manager, cwd, &touched_files, cancel.clone()).await
+            {
+                applied.push_str("\n\n");
+                applied.push_str(&diag_block);
+            }
+        }
+        Ok(LspRenameOutcome {
+            tool_result: ToolResult::text(applied),
+            mutations,
+            touched_files,
+        })
     }
 }
 
@@ -4469,6 +6240,7 @@ mod tests {
             occurrence: None,
             query: None,
             limit: None,
+            depth: None,
         };
         let err = run_lsp(&manager, dir.path(), args, CancellationToken::new())
             .await
@@ -4476,6 +6248,7 @@ mod tests {
         assert!(err.to_string().contains("read-only"));
         assert!(is_readonly_action("typeDefinition"));
         assert!(is_readonly_action("incoming_calls"));
+        assert!(is_readonly_action("impact"));
         assert!(!is_readonly_action("rename"));
     }
 
@@ -4554,5 +6327,558 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, DevkitError::Cancelled(_)));
+    }
+
+    #[test]
+    fn is_test_path_classifies_directories_and_filenames() {
+        for path in [
+            "tests/unit.rs",
+            "test/app.ts",
+            "src/tests/foo.rs",
+            "packages/web/test/util.ts",
+            "src/__tests__/Button.tsx",
+            "__tests__/a.js",
+            "src/math.test.ts",
+            "src/math.spec.tsx",
+            "pkg/handler_test.go",
+            "src/lib_test.rs",
+            "pkg/test_auth.py",
+            "test_helper.rs",
+            r"src\__tests__\widget.ts",
+            "./tests/integration.rs",
+            "SRC/TESTS/Case.TS",
+        ] {
+            assert!(is_test_path(path), "expected test path for: {path}");
+        }
+
+        for path in [
+            "src/main.rs",
+            "src/contest/app.ts",
+            "src/latest/index.ts",
+            "src/attest.rs",
+            "src/testing.rs",
+            "src/my_tests.rs",
+            "README.md",
+            "",
+        ] {
+            assert!(!is_test_path(path), "expected non-test path for: {path}");
+        }
+    }
+
+    #[test]
+    fn format_impact_output_handles_multidepth_test_grouping_truncation_and_json() {
+        let entries = [
+            ImpactEntry {
+                depth: 1,
+                rel_path: "src/checkout.ts".to_string(),
+                line: 18,
+                column: 5,
+                symbol: "submitOrder".to_string(),
+                snippet: "chargeCard(order.total);".to_string(),
+                is_test: is_test_path("src/checkout.ts"),
+                via: "call_hierarchy".to_string(),
+            },
+            ImpactEntry {
+                depth: 2,
+                rel_path: "src/__tests__/checkout.spec.ts".to_string(),
+                line: 44,
+                column: 9,
+                symbol: "testSubmitOrder".to_string(),
+                snippet: "await submitOrder(cart);".to_string(),
+                is_test: is_test_path("src/__tests__/checkout.spec.ts"),
+                via: "call_hierarchy".to_string(),
+            },
+            ImpactEntry {
+                depth: 1,
+                rel_path: "tests/billing.test.ts".to_string(),
+                line: 12,
+                column: 3,
+                symbol: "(reference)".to_string(),
+                snippet: "expect(chargeCard(10)).toBe(true);".to_string(),
+                is_test: is_test_path("tests/billing.test.ts"),
+                via: "references".to_string(),
+            },
+            ImpactEntry {
+                depth: 1,
+                rel_path: "tests/billing.test.ts".to_string(),
+                line: 27,
+                column: 3,
+                symbol: "(reference)".to_string(),
+                snippet: "expect(() => chargeCard(-1)).toThrow();".to_string(),
+                is_test: is_test_path("tests/billing.test.ts"),
+                via: "references".to_string(),
+            },
+        ];
+
+        let formatted =
+            format_impact_output("chargeCard", "src/billing.ts", 42, 2, &entries, 2);
+
+        assert_eq!(formatted.total, 4);
+        assert_eq!(formatted.shown, 2);
+        assert!(formatted.truncated);
+
+        assert!(formatted.preview_text.starts_with(
+            "Impact analysis for `chargeCard` (src/billing.ts:42) — 4 affected locations across 3 files (2 test files), depth <= 2:"
+        ));
+        assert!(formatted.preview_text.contains(
+            "\nCallers & references:\n  [d1] src/checkout.ts:18:5  submitOrder — chargeCard(order.total);\n    [d2] src/__tests__/checkout.spec.ts:44:9  testSubmitOrder — await submitOrder(cart);"
+        ));
+        assert!(formatted
+            .preview_text
+            .contains("... 2 more affected location(s) not shown."));
+        assert!(formatted.preview_text.contains(
+            "\nAffected test files:\n  src/__tests__/checkout.spec.ts (1 location)\n  tests/billing.test.ts (2 locations)"
+        ));
+
+        // Full text retains every entry without truncation notice.
+        assert!(!formatted.full_text.contains("more affected location"));
+        assert!(formatted
+            .full_text
+            .contains("  [d1] tests/billing.test.ts:27:3  (reference) — expect(() => chargeCard(-1)).toThrow();"));
+
+        // Structured JSON contains all 4 items with exact fields.
+        let items = formatted.items_json.as_array().unwrap();
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0]["depth"], 1);
+        assert_eq!(items[0]["path"], "src/checkout.ts");
+        assert_eq!(items[0]["line"], 18);
+        assert_eq!(items[0]["column"], 5);
+        assert_eq!(items[0]["symbol"], "submitOrder");
+        assert_eq!(items[0]["snippet"], "chargeCard(order.total);");
+        assert_eq!(items[0]["is_test"], false);
+        assert_eq!(items[0]["via"], "call_hierarchy");
+        assert_eq!(items[1]["depth"], 2);
+        assert_eq!(items[1]["is_test"], true);
+        assert_eq!(items[2]["via"], "references");
+
+        // No test files renders `(none detected)`.
+        let no_tests =
+            format_impact_output("chargeCard", "src/billing.ts", 42, 2, &entries[..1], 50);
+        assert!(!no_tests.truncated);
+        assert!(no_tests
+            .preview_text
+            .contains("\nAffected test files:\n  (none detected)"));
+    }
+
+    #[test]
+    fn impact_bfs_graph_avoids_cycles_and_respects_depth_and_limit() {
+        // Graph:
+        //   target <- [target (self-loop), caller_a, caller_b]
+        //   caller_a <- [target (2-cycle), caller_b (already d1), grand_a]
+        //   caller_b <- [grand_a (diamond), grand_b]
+        //   grand_a <- [caller_a (cycle), great_grand (d3)]
+        let mut edges: HashMap<&str, Vec<(&str, &str, u32)>> = HashMap::new();
+        edges.insert(
+            "target",
+            vec![
+                ("target", "src/a.rs", 1),
+                ("caller_a", "src/a.rs", 10),
+                ("caller_b", "src/b.rs", 20),
+            ],
+        );
+        edges.insert(
+            "caller_a",
+            vec![
+                ("target", "src/a.rs", 1),
+                ("caller_b", "src/b.rs", 20),
+                ("grand_a", "tests/a_test.rs", 30),
+            ],
+        );
+        edges.insert(
+            "caller_b",
+            vec![
+                ("grand_a", "tests/a_test.rs", 30),
+                ("grand_b", "src/c.rs", 40),
+            ],
+        );
+        edges.insert(
+            "grand_a",
+            vec![
+                ("caller_a", "src/a.rs", 10),
+                ("great_grand", "src/d.rs", 50),
+            ],
+        );
+
+        let mut graph = ImpactBfsGraph::new(("src/a.rs".to_string(), 1, "target".to_string()), 2, 50);
+        let mut queue: VecDeque<(&str, u32, Option<usize>)> = VecDeque::new();
+        queue.push_back(("target", 0, None));
+
+        while let Some((sym, depth, parent_idx)) = queue.pop_front() {
+            if !graph.can_expand(depth) {
+                continue;
+            }
+            if let Some(callers) = edges.get(sym) {
+                let next_depth = depth + 1;
+                for &(caller_name, path, line) in callers {
+                    let key = (path.to_string(), line, caller_name.to_string());
+                    let entry = ImpactEntry {
+                        depth: next_depth,
+                        rel_path: path.to_string(),
+                        line: line + 1,
+                        column: 1,
+                        symbol: caller_name.to_string(),
+                        snippet: String::new(),
+                        is_test: is_test_path(path),
+                        via: "call_hierarchy".to_string(),
+                    };
+                    if let Some(node_idx) = graph.try_add_caller(key, parent_idx, entry) {
+                        if graph.can_expand(next_depth) {
+                            queue.push_back((caller_name, next_depth, Some(node_idx)));
+                        }
+                    }
+                }
+            }
+        }
+
+        let flat = graph.flatten();
+        let names_and_depths: Vec<(&str, u32)> = flat
+            .iter()
+            .map(|e| (e.symbol.as_str(), e.depth))
+            .collect();
+        // Tree pre-order: caller_a followed by its child grand_a, then caller_b and grand_b.
+        // Self-loop target, mutual cycle target/caller_a, diamond duplicate grand_a,
+        // and depth-3 great_grand are all excluded.
+        assert_eq!(
+            names_and_depths,
+            vec![
+                ("caller_a", 1),
+                ("grand_a", 2),
+                ("caller_b", 1),
+                ("grand_b", 2),
+            ]
+        );
+
+        // Enforce strict collect_limit cap.
+        let mut capped = ImpactBfsGraph::new(("src/a.rs".to_string(), 1, "target".to_string()), 4, 2);
+        let mut q2: VecDeque<(&str, u32, Option<usize>)> = VecDeque::new();
+        q2.push_back(("target", 0, None));
+        while let Some((sym, depth, parent_idx)) = q2.pop_front() {
+            if !capped.can_expand(depth) {
+                continue;
+            }
+            if let Some(callers) = edges.get(sym) {
+                for &(caller_name, path, line) in callers {
+                    let key = (path.to_string(), line, caller_name.to_string());
+                    let entry = ImpactEntry {
+                        depth: depth + 1,
+                        rel_path: path.to_string(),
+                        line: line + 1,
+                        column: 1,
+                        symbol: caller_name.to_string(),
+                        snippet: String::new(),
+                        is_test: false,
+                        via: "call_hierarchy".to_string(),
+                    };
+                    if let Some(idx) = capped.try_add_caller(key, parent_idx, entry) {
+                        if capped.can_expand(depth + 1) {
+                            q2.push_back((caller_name, depth + 1, Some(idx)));
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(capped.flatten().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn workspace_edit_mutation_capture_records_before_bytes_and_after_sha256() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = canonicalize_or_normalize(dir.path());
+        let math_path = cwd.join("math.ts");
+        let main_path = cwd.join("main.ts");
+
+        let math_before = "export function sum(a: number, b: number) { return a + b; }\n";
+        let main_before = "import { sum } from \"./math\";\nconst total = sum(2, 3);\n";
+        tokio::fs::write(&math_path, math_before).await.unwrap();
+        tokio::fs::write(&main_path, main_before).await.unwrap();
+
+        let math_uri = path_to_url(&math_path).unwrap();
+        let main_uri = path_to_url(&main_path).unwrap();
+
+        let edit: WorkspaceEdit = serde_json::from_value(json!({
+            "documentChanges": [
+                {
+                    "textDocument": { "uri": math_uri.as_str(), "version": 1 },
+                    "edits": [
+                        { "range": { "start": { "line": 0, "character": 16 }, "end": { "line": 0, "character": 19 } }, "newText": "add" }
+                    ]
+                },
+                {
+                    "textDocument": { "uri": main_uri.as_str(), "version": 1 },
+                    "edits": [
+                        { "range": { "start": { "line": 0, "character": 9 }, "end": { "line": 0, "character": 12 } }, "newText": "add" },
+                        { "range": { "start": { "line": 1, "character": 14 }, "end": { "line": 1, "character": 17 } }, "newText": "add" }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+
+        let applied = apply_workspace_edit_files(&edit, &cwd).await.unwrap();
+        assert_eq!(applied.mutations.len(), 2);
+        assert_eq!(applied.touched_files.len(), 2);
+
+        let math_after = tokio::fs::read(&math_path).await.unwrap();
+        let main_after = tokio::fs::read(&main_path).await.unwrap();
+        assert_eq!(
+            String::from_utf8(math_after.clone()).unwrap(),
+            "export function add(a: number, b: number) { return a + b; }\n"
+        );
+        assert_eq!(
+            String::from_utf8(main_after.clone()).unwrap(),
+            "import { add } from \"./math\";\nconst total = add(2, 3);\n"
+        );
+
+        let math_mut = applied
+            .mutations
+            .iter()
+            .find(|m| m.original_path == math_path)
+            .unwrap();
+        assert_eq!(math_mut.new_path, None);
+        assert!(!math_mut.deleted);
+        assert_eq!(
+            math_mut.before_bytes.as_deref(),
+            Some(math_before.as_bytes())
+        );
+        assert_eq!(math_mut.after_hash.as_deref(), Some(sha256_hex(&math_after).as_str()));
+        #[cfg(unix)]
+        assert!(math_mut.before_mode.is_some());
+
+        let main_mut = applied
+            .mutations
+            .iter()
+            .find(|m| m.original_path == main_path)
+            .unwrap();
+        assert_eq!(
+            main_mut.before_bytes.as_deref(),
+            Some(main_before.as_bytes())
+        );
+        assert_eq!(main_mut.after_hash.as_deref(), Some(sha256_hex(&main_after).as_str()));
+        assert!(applied.touched_files.contains(&math_path));
+        assert!(applied.touched_files.contains(&main_path));
+    }
+
+    #[tokio::test]
+    async fn workspace_edit_resource_ops_coalesce_mutations_and_touched_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = canonicalize_or_normalize(dir.path());
+        let old_path = cwd.join("old.ts");
+        let renamed_path = cwd.join("renamed.ts");
+        let fresh_path = cwd.join("fresh.ts");
+        let obsolete_path = cwd.join("obsolete.ts");
+
+        let old_before = "export const oldVal = 1;\n";
+        let obsolete_before = "export const dead = 0;\n";
+        tokio::fs::write(&old_path, old_before).await.unwrap();
+        tokio::fs::write(&obsolete_path, obsolete_before)
+            .await
+            .unwrap();
+
+        let old_uri = path_to_url(&old_path).unwrap();
+        let renamed_uri = path_to_url(&renamed_path).unwrap();
+        let fresh_uri = path_to_url(&fresh_path).unwrap();
+        let obsolete_uri = path_to_url(&obsolete_path).unwrap();
+
+        let edit: WorkspaceEdit = serde_json::from_value(json!({
+            "documentChanges": [
+                {
+                    "textDocument": { "uri": old_uri.as_str(), "version": 1 },
+                    "edits": [
+                        { "range": { "start": { "line": 0, "character": 13 }, "end": { "line": 0, "character": 19 } }, "newText": "newVal" }
+                    ]
+                },
+                {
+                    "kind": "rename",
+                    "oldUri": old_uri.as_str(),
+                    "newUri": renamed_uri.as_str()
+                },
+                {
+                    "kind": "create",
+                    "uri": fresh_uri.as_str()
+                },
+                {
+                    "textDocument": { "uri": fresh_uri.as_str(), "version": 1 },
+                    "edits": [
+                        { "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } }, "newText": "export const fresh = true;\n" }
+                    ]
+                },
+                {
+                    "kind": "delete",
+                    "uri": obsolete_uri.as_str()
+                }
+            ]
+        }))
+        .unwrap();
+
+        let applied = apply_workspace_edit_files(&edit, &cwd).await.unwrap();
+        assert_eq!(applied.mutations.len(), 3);
+
+        // 1. Edited + renamed file coalesced into one mutation.
+        let renamed_bytes = tokio::fs::read(&renamed_path).await.unwrap();
+        assert_eq!(
+            String::from_utf8(renamed_bytes.clone()).unwrap(),
+            "export const newVal = 1;\n"
+        );
+        let rename_mut = applied
+            .mutations
+            .iter()
+            .find(|m| m.original_path == old_path)
+            .unwrap();
+        assert_eq!(rename_mut.new_path.as_deref(), Some(renamed_path.as_path()));
+        assert_eq!(
+            rename_mut.before_bytes.as_deref(),
+            Some(old_before.as_bytes())
+        );
+        assert_eq!(
+            rename_mut.after_hash.as_deref(),
+            Some(sha256_hex(&renamed_bytes).as_str())
+        );
+        assert!(!rename_mut.deleted);
+
+        // 2. Created + edited file coalesced into one mutation with before_bytes = None.
+        let fresh_bytes = tokio::fs::read(&fresh_path).await.unwrap();
+        let fresh_mut = applied
+            .mutations
+            .iter()
+            .find(|m| m.original_path == fresh_path)
+            .unwrap();
+        assert_eq!(fresh_mut.before_bytes, None);
+        assert_eq!(fresh_mut.new_path, None);
+        assert_eq!(
+            fresh_mut.after_hash.as_deref(),
+            Some(sha256_hex(&fresh_bytes).as_str())
+        );
+        assert!(!fresh_mut.deleted);
+
+        // 3. Deleted file captured with before_bytes and after_hash = None.
+        let del_mut = applied
+            .mutations
+            .iter()
+            .find(|m| m.original_path == obsolete_path)
+            .unwrap();
+        assert!(del_mut.deleted);
+        assert_eq!(del_mut.after_hash, None);
+        assert_eq!(
+            del_mut.before_bytes.as_deref(),
+            Some(obsolete_before.as_bytes())
+        );
+
+        // touched_files contains only existing post-apply paths.
+        assert_eq!(applied.touched_files, vec![fresh_path, renamed_path]);
+    }
+
+    #[test]
+    fn post_edit_diagnostics_formatting_sorts_filters_and_caps() {
+        let make_diag = |line: u32, sev: DiagnosticSeverity, msg: &str| -> Diagnostic {
+            Diagnostic {
+                range: Range::new(Position::new(line, 0), Position::new(line, 4)),
+                severity: Some(sev),
+                message: msg.to_string(),
+                ..Diagnostic::default()
+            }
+        };
+
+        // Only info/hint diagnostics -> clean 0/0 summary.
+        let clean_items = [
+            (
+                "src/a.ts".to_string(),
+                make_diag(0, DiagnosticSeverity::HINT, "hint msg"),
+            ),
+            (
+                "src/a.ts".to_string(),
+                make_diag(1, DiagnosticSeverity::INFORMATION, "info msg"),
+            ),
+        ];
+        let clean = format_post_edit_diagnostics(2, &clean_items);
+        assert_eq!(
+            clean,
+            "Diagnostics (post-edit): 0 errors, 0 warnings across 2 checked file(s)."
+        );
+
+        // Errors sort before warnings and cap at POST_EDIT_DIAGNOSTICS_LIMIT.
+        let mut mixed = vec![(
+            "src/b.ts".to_string(),
+            make_diag(2, DiagnosticSeverity::WARNING, "unused variable"),
+        )];
+        for i in 0..32u32 {
+            mixed.push((
+                "src/a.ts".to_string(),
+                make_diag(i, DiagnosticSeverity::ERROR, &format!("type error {i}")),
+            ));
+        }
+        let report = format_post_edit_diagnostics(2, &mixed);
+        assert!(report.starts_with(
+            "Diagnostics (post-edit): 32 error(s), 1 warning(s) across 2 checked file(s)"
+        ));
+        assert!(report.contains("src/a.ts:1:1 [error] type error 0"));
+        assert!(report.contains("... 3 more diagnostic(s) not shown."));
+    }
+
+    #[tokio::test]
+    async fn args_defaults_and_empty_post_edit_helpers_behave_safely() {
+        let lsp_args: LspArgs = serde_json::from_value(json!({
+            "action": "impact",
+            "file": "src/lib.rs",
+            "line": 10,
+            "symbol": "run"
+        }))
+        .unwrap();
+        assert_eq!(lsp_args.depth, None);
+
+        let lsp_args_depth: LspArgs = serde_json::from_value(json!({
+            "action": "impact",
+            "file": "src/lib.rs",
+            "depth": 3
+        }))
+        .unwrap();
+        assert_eq!(lsp_args_depth.depth, Some(3));
+
+        let rename_args: LspRenameArgs = serde_json::from_value(json!({
+            "file": "src/lib.rs",
+            "line": 5,
+            "symbol": "old_fn",
+            "new_name": "new_fn",
+            "apply": true
+        }))
+        .unwrap();
+        assert!(!rename_args.diagnostics);
+
+        let rename_args_diag: LspRenameArgs = serde_json::from_value(json!({
+            "file": "src/lib.rs",
+            "line": 5,
+            "symbol": "old_fn",
+            "new_name": "new_fn",
+            "apply": true,
+            "diagnostics": true
+        }))
+        .unwrap();
+        assert!(rename_args_diag.diagnostics);
+
+        let dir = tempfile::tempdir().unwrap();
+        let readme = dir.path().join("README.md");
+        tokio::fs::write(&readme, "# hello\n").await.unwrap();
+        let manager = LspManager::new();
+
+        // Non-LSP file returns None without starting any server.
+        assert_eq!(
+            collect_post_edit_diagnostics(&manager, dir.path(), &[readme], CancellationToken::new())
+                .await,
+            None
+        );
+        assert!(manager.active_clients_snapshot().await.is_empty());
+
+        // sync_reverted_paths never cold-starts servers.
+        let ts_file = dir.path().join("a.ts");
+        tokio::fs::write(&ts_file, "export const x = 1;\n")
+            .await
+            .unwrap();
+        sync_reverted_paths(
+            &manager,
+            dir.path(),
+            &[ts_file],
+            &[dir.path().join("gone.ts")],
+        )
+        .await;
+        assert!(manager.active_clients_snapshot().await.is_empty());
     }
 }
