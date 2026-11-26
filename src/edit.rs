@@ -16,7 +16,7 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::journal::{sha256_hex, FileMutation};
-use crate::types::{DevkitError, DevkitResult, ToolResult};
+use crate::types::{RebarError, RebarResult, ToolResult};
 
 /// Default maximum lines returned by an unconstrained `snapshot_read`.
 const DEFAULT_READ_LIMIT: usize = 800;
@@ -350,27 +350,27 @@ fn format_display_path(canonical_cwd: &Path, canonical_file: &Path) -> String {
     canonical_file.to_string_lossy().replace('\\', "/")
 }
 
-async fn read_utf8_file(path: &Path, display: &str) -> DevkitResult<String> {
+async fn read_utf8_file(path: &Path, display: &str) -> RebarResult<String> {
     let meta = tokio::fs::metadata(path).await.map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
-            DevkitError::NotFound(format!("File not found: '{display}'."))
+            RebarError::NotFound(format!("File not found: '{display}'."))
         } else {
-            DevkitError::Io(err)
+            RebarError::Io(err)
         }
     })?;
     if meta.is_dir() {
-        return Err(DevkitError::InvalidInput(format!(
+        return Err(RebarError::InvalidInput(format!(
             "Path '{display}' is a directory, not a file."
         )));
     }
     let bytes = tokio::fs::read(path).await?;
     if bytes.contains(&0) {
-        return Err(DevkitError::InvalidInput(format!(
+        return Err(RebarError::InvalidInput(format!(
             "File '{display}' appears to be binary (contains NUL bytes)."
         )));
     }
     String::from_utf8(bytes).map_err(|_| {
-        DevkitError::InvalidInput(format!("File '{display}' is not valid UTF-8 text."))
+        RebarError::InvalidInput(format!("File '{display}' is not valid UTF-8 text."))
     })
 }
 
@@ -402,11 +402,11 @@ fn looks_like_range_segment(seg: &str) -> bool {
         && seg.bytes().any(|b| b.is_ascii_digit())
 }
 
-fn parse_range_list(seg: &str) -> DevkitResult<Vec<RangeSpec>> {
+fn parse_range_list(seg: &str) -> RebarResult<Vec<RangeSpec>> {
     let mut specs = Vec::new();
     for part in seg.split(',') {
         if part.is_empty() {
-            return Err(DevkitError::InvalidInput(format!(
+            return Err(RebarError::InvalidInput(format!(
                 "Invalid empty range component in selector ':{seg}'."
             )));
         }
@@ -424,7 +424,7 @@ fn parse_range_list(seg: &str) -> DevkitResult<Vec<RangeSpec>> {
             } else {
                 let end = parse_positive_usize(end_str, part)?;
                 if end < start {
-                    return Err(DevkitError::InvalidInput(format!(
+                    return Err(RebarError::InvalidInput(format!(
                         "Invalid line range '{part}': end line {end} is less than start line {start}."
                     )));
                 }
@@ -438,27 +438,27 @@ fn parse_range_list(seg: &str) -> DevkitResult<Vec<RangeSpec>> {
     Ok(specs)
 }
 
-fn parse_positive_usize(token: &str, context: &str) -> DevkitResult<usize> {
+fn parse_positive_usize(token: &str, context: &str) -> RebarResult<usize> {
     if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(DevkitError::InvalidInput(format!(
+        return Err(RebarError::InvalidInput(format!(
             "Invalid line number '{token}' in '{context}'."
         )));
     }
     let val = token.parse::<usize>().map_err(|_| {
-        DevkitError::InvalidInput(format!("Line number out of range in '{context}'."))
+        RebarError::InvalidInput(format!("Line number out of range in '{context}'."))
     })?;
     if val == 0 {
-        return Err(DevkitError::InvalidInput(format!(
+        return Err(RebarError::InvalidInput(format!(
             "Line numbers and counts must be >= 1 in '{context}'."
         )));
     }
     Ok(val)
 }
 
-fn parse_path_selector(cwd: &Path, spec: &str) -> DevkitResult<ParsedPathSelector> {
+fn parse_path_selector(cwd: &Path, spec: &str) -> RebarResult<ParsedPathSelector> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
-        return Err(DevkitError::InvalidInput(
+        return Err(RebarError::InvalidInput(
             "path must be non-empty.".to_string(),
         ));
     }
@@ -509,7 +509,7 @@ fn parse_path_selector(cwd: &Path, spec: &str) -> DevkitResult<ParsedPathSelecto
     })
 }
 
-fn resolve_ranges(specs: &[RangeSpec], total_lines: usize) -> DevkitResult<Vec<(usize, usize)>> {
+fn resolve_ranges(specs: &[RangeSpec], total_lines: usize) -> RebarResult<Vec<(usize, usize)>> {
     if total_lines == 0 {
         for spec in specs {
             match spec {
@@ -518,7 +518,7 @@ fn resolve_ranges(specs: &[RangeSpec], total_lines: usize) -> DevkitResult<Vec<(
                 | RangeSpec::Inclusive(n, _)
                 | RangeSpec::Count(n, _)
                 | RangeSpec::FromEof(n) => {
-                    return Err(DevkitError::InvalidInput(format!(
+                    return Err(RebarError::InvalidInput(format!(
                         "Line {n} is out of range: file is empty (0 lines)."
                     )));
                 }
@@ -532,7 +532,7 @@ fn resolve_ranges(specs: &[RangeSpec], total_lines: usize) -> DevkitResult<Vec<(
         let (start, end) = match *spec {
             RangeSpec::Single(n) => {
                 if n > total_lines {
-                    return Err(DevkitError::InvalidInput(format!(
+                    return Err(RebarError::InvalidInput(format!(
                         "Line {n} exceeds file length ({total_lines} lines)."
                     )));
                 }
@@ -540,7 +540,7 @@ fn resolve_ranges(specs: &[RangeSpec], total_lines: usize) -> DevkitResult<Vec<(
             }
             RangeSpec::Inclusive(n, m) => {
                 if n > total_lines {
-                    return Err(DevkitError::InvalidInput(format!(
+                    return Err(RebarError::InvalidInput(format!(
                         "Start line {n} exceeds file length ({total_lines} lines)."
                     )));
                 }
@@ -548,7 +548,7 @@ fn resolve_ranges(specs: &[RangeSpec], total_lines: usize) -> DevkitResult<Vec<(
             }
             RangeSpec::Count(n, k) => {
                 if n > total_lines {
-                    return Err(DevkitError::InvalidInput(format!(
+                    return Err(RebarError::InvalidInput(format!(
                         "Start line {n} exceeds file length ({total_lines} lines)."
                     )));
                 }
@@ -557,7 +557,7 @@ fn resolve_ranges(specs: &[RangeSpec], total_lines: usize) -> DevkitResult<Vec<(
             }
             RangeSpec::FromEof(n) => {
                 if n > total_lines {
-                    return Err(DevkitError::InvalidInput(format!(
+                    return Err(RebarError::InvalidInput(format!(
                         "Start line {n} exceeds file length ({total_lines} lines)."
                     )));
                 }
@@ -602,29 +602,29 @@ pub async fn run_read(
     store: &EditStore,
     args: ReadArgs,
     cancel: CancellationToken,
-) -> DevkitResult<ToolResult> {
+) -> RebarResult<ToolResult> {
     if args.path.trim().is_empty() {
-        return Err(DevkitError::InvalidInput(
+        return Err(RebarError::InvalidInput(
             "path must be non-empty.".to_string(),
         ));
     }
     if cancel.is_cancelled() {
-        return Err(DevkitError::Cancelled("read cancelled.".to_string()));
+        return Err(RebarError::Cancelled("read cancelled.".to_string()));
     }
 
     let selector = parse_path_selector(cwd, &args.path)?;
     if selector.ranges.is_some() && (args.offset.is_some() || args.limit.is_some()) {
-        return Err(DevkitError::InvalidInput(
+        return Err(RebarError::InvalidInput(
             "Cannot combine an inline path range selector with offset/limit arguments.".to_string(),
         ));
     }
     if args.offset == Some(0) {
-        return Err(DevkitError::InvalidInput(
+        return Err(RebarError::InvalidInput(
             "offset must be >= 1 (1-based line number).".to_string(),
         ));
     }
     if args.limit == Some(0) {
-        return Err(DevkitError::InvalidInput(
+        return Err(RebarError::InvalidInput(
             "limit must be >= 1.".to_string(),
         ));
     }
@@ -632,7 +632,7 @@ pub async fn run_read(
     let candidate = resolve_candidate_path(cwd, &selector.file_path);
     let content = read_utf8_file(&candidate, &selector.file_path).await?;
     if cancel.is_cancelled() {
-        return Err(DevkitError::Cancelled("read cancelled.".to_string()));
+        return Err(RebarError::Cancelled("read cancelled.".to_string()));
     }
 
     let canonical_file = tokio::fs::canonicalize(&candidate).await?;
@@ -648,7 +648,7 @@ pub async fn run_read(
     } else if total_lines == 0 {
         if let Some(offset) = args.offset {
             if offset > 1 {
-                return Err(DevkitError::InvalidInput(format!(
+                return Err(RebarError::InvalidInput(format!(
                     "Start line {offset} exceeds file length (0 lines)."
                 )));
             }
@@ -657,7 +657,7 @@ pub async fn run_read(
     } else {
         let start = args.offset.unwrap_or(1);
         if start > total_lines {
-            return Err(DevkitError::InvalidInput(format!(
+            return Err(RebarError::InvalidInput(format!(
                 "Start line {start} exceeds file length ({total_lines} lines)."
             )));
         }
@@ -759,34 +759,34 @@ struct FileSection {
     ops: Vec<EditOp>,
 }
 
-fn parse_section_header(trimmed: &str) -> Option<DevkitResult<(String, String)>> {
+fn parse_section_header(trimmed: &str) -> Option<RebarResult<(String, String)>> {
     if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
         return None;
     }
     let inner = &trimmed[1..trimmed.len() - 1];
     let Some(hash_idx) = inner.rfind('#') else {
-        return Some(Err(DevkitError::InvalidInput(format!(
+        return Some(Err(RebarError::InvalidInput(format!(
             "Invalid file header '{trimmed}': expected [path#4HEX] with a 4-character hex snapshot tag."
         ))));
     };
     let path = inner[..hash_idx].trim();
     let tag = inner[hash_idx + 1..].trim();
     if path.is_empty() {
-        return Some(Err(DevkitError::InvalidInput(format!(
+        return Some(Err(RebarError::InvalidInput(format!(
             "Invalid file header '{trimmed}': missing file path before '#'."
         ))));
     }
     if tag.len() != 4 || !tag.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Some(Err(DevkitError::InvalidInput(format!(
+        return Some(Err(RebarError::InvalidInput(format!(
             "Invalid snapshot tag '#{tag}' in header '{trimmed}': expected 4 hex characters."
         ))));
     }
     Some(Ok((path.to_string(), tag.to_ascii_uppercase())))
 }
 
-fn parse_register_name(token: &str) -> DevkitResult<String> {
+fn parse_register_name(token: &str) -> RebarResult<String> {
     let Some(name) = token.strip_prefix('@') else {
-        return Err(DevkitError::InvalidInput(format!(
+        return Err(RebarError::InvalidInput(format!(
             "Expected register name starting with '@', got '{token}'."
         )));
     };
@@ -795,14 +795,14 @@ fn parse_register_name(token: &str) -> DevkitResult<String> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
-        return Err(DevkitError::InvalidInput(format!(
+        return Err(RebarError::InvalidInput(format!(
             "Invalid register name '{token}': use @[A-Za-z0-9_-]+."
         )));
     }
     Ok(name.to_string())
 }
 
-fn parse_line_ref(token: &str, context: &str) -> DevkitResult<LineRef> {
+fn parse_line_ref(token: &str, context: &str) -> RebarResult<LineRef> {
     if token == "$" {
         Ok(LineRef::Eof)
     } else {
@@ -810,7 +810,7 @@ fn parse_line_ref(token: &str, context: &str) -> DevkitResult<LineRef> {
     }
 }
 
-fn parse_put_target(token: &str) -> DevkitResult<PutTarget> {
+fn parse_put_target(token: &str) -> RebarResult<PutTarget> {
     if let Some(rest) = token.strip_prefix('<') {
         if let Some(block_str) = rest.strip_suffix('*') {
             return Ok(PutTarget::BeforeBlock(parse_positive_usize(
@@ -834,7 +834,7 @@ fn parse_put_target(token: &str) -> DevkitResult<PutTarget> {
         let start = parse_positive_usize(start_str, token)?;
         let end = parse_positive_usize(end_str, token)?;
         if end < start {
-            return Err(DevkitError::InvalidInput(format!(
+            return Err(RebarError::InvalidInput(format!(
                 "Invalid line range '{token}': end line {end} is less than start line {start}."
             )));
         }
@@ -844,7 +844,7 @@ fn parse_put_target(token: &str) -> DevkitResult<PutTarget> {
     Ok(PutTarget::Range(single, single))
 }
 
-fn parse_cut_target(token: &str) -> DevkitResult<CutTarget> {
+fn parse_cut_target(token: &str) -> RebarResult<CutTarget> {
     if let Some(block_str) = token.strip_suffix('*') {
         return Ok(CutTarget::Block(parse_positive_usize(block_str, token)?));
     }
@@ -852,7 +852,7 @@ fn parse_cut_target(token: &str) -> DevkitResult<CutTarget> {
         let start = parse_positive_usize(start_str, token)?;
         let end = parse_positive_usize(end_str, token)?;
         if end < start {
-            return Err(DevkitError::InvalidInput(format!(
+            return Err(RebarError::InvalidInput(format!(
                 "Invalid line range '{token}': end line {end} is less than start line {start}."
             )));
         }
@@ -862,16 +862,16 @@ fn parse_cut_target(token: &str) -> DevkitResult<CutTarget> {
     Ok(CutTarget::Range(single, single))
 }
 
-fn parse_mv_destination(rest: &str) -> DevkitResult<String> {
+fn parse_mv_destination(rest: &str) -> RebarResult<String> {
     let trimmed = rest.trim();
     if trimmed.is_empty() {
-        return Err(DevkitError::InvalidInput(
+        return Err(RebarError::InvalidInput(
             "MV requires a destination path.".to_string(),
         ));
     }
     if let Some(inner) = trimmed.strip_prefix('"') {
         let Some(body) = inner.strip_suffix('"') else {
-            return Err(DevkitError::InvalidInput(format!(
+            return Err(RebarError::InvalidInput(format!(
                 "Unterminated double-quoted destination in 'MV {trimmed}'."
             )));
         };
@@ -882,7 +882,7 @@ fn parse_mv_destination(rest: &str) -> DevkitResult<String> {
                 match chars.next() {
                     Some(escaped) => out.push(escaped),
                     None => {
-                        return Err(DevkitError::InvalidInput(format!(
+                        return Err(RebarError::InvalidInput(format!(
                             "Dangling escape in 'MV {trimmed}'."
                         )));
                     }
@@ -892,7 +892,7 @@ fn parse_mv_destination(rest: &str) -> DevkitResult<String> {
             }
         }
         if out.trim().is_empty() {
-            return Err(DevkitError::InvalidInput(
+            return Err(RebarError::InvalidInput(
                 "MV destination path must be non-empty.".to_string(),
             ));
         }
@@ -900,26 +900,26 @@ fn parse_mv_destination(rest: &str) -> DevkitResult<String> {
     }
     if let Some(inner) = trimmed.strip_prefix('\'') {
         let Some(body) = inner.strip_suffix('\'') else {
-            return Err(DevkitError::InvalidInput(format!(
+            return Err(RebarError::InvalidInput(format!(
                 "Unterminated single-quoted destination in 'MV {trimmed}'."
             )));
         };
         if body.trim().is_empty() {
-            return Err(DevkitError::InvalidInput(
+            return Err(RebarError::InvalidInput(
                 "MV destination path must be non-empty.".to_string(),
             ));
         }
         return Ok(body.to_string());
     }
     if trimmed.contains(char::is_whitespace) {
-        return Err(DevkitError::InvalidInput(format!(
+        return Err(RebarError::InvalidInput(format!(
             "MV destination with spaces must be quoted: MV \"{trimmed}\"."
         )));
     }
     Ok(trimmed.to_string())
 }
 
-fn parse_patch_document(input: &str) -> DevkitResult<Vec<FileSection>> {
+fn parse_patch_document(input: &str) -> RebarResult<Vec<FileSection>> {
     let normalized = input.replace("\r\n", "\n");
     let raw_lines: Vec<&str> = normalized.split('\n').collect();
     let mut sections: Vec<FileSection> = Vec::new();
@@ -947,13 +947,13 @@ fn parse_patch_document(input: &str) -> DevkitResult<Vec<FileSection>> {
         }
 
         let Some(current) = sections.last_mut() else {
-            return Err(DevkitError::InvalidInput(format!(
+            return Err(RebarError::InvalidInput(format!(
                 "Edit command on line {line_no} appeared before any [path#TAG] file header."
             )));
         };
 
         if raw_line.starts_with('+') {
-            return Err(DevkitError::InvalidInput(format!(
+            return Err(RebarError::InvalidInput(format!(
                 "Unexpected '+' body line on line {line_no} without a preceding 'PUT ...:' command."
             )));
         }
@@ -974,7 +974,7 @@ fn parse_patch_document(input: &str) -> DevkitResult<Vec<FileSection>> {
             continue;
         }
         if trimmed == "MV" {
-            return Err(DevkitError::InvalidInput(format!(
+            return Err(RebarError::InvalidInput(format!(
                 "MV on line {line_no} requires a destination path."
             )));
         }
@@ -985,7 +985,7 @@ fn parse_patch_document(input: &str) -> DevkitResult<Vec<FileSection>> {
         {
             let tokens: Vec<&str> = rest.split_whitespace().collect();
             if tokens.is_empty() || tokens.len() > 2 {
-                return Err(DevkitError::InvalidInput(format!(
+                return Err(RebarError::InvalidInput(format!(
                     "Invalid CUT command on line {line_no}: '{trimmed}'."
                 )));
             }
@@ -1008,7 +1008,7 @@ fn parse_patch_document(input: &str) -> DevkitResult<Vec<FileSection>> {
             if let Some(target_part) = rest.strip_suffix(':') {
                 let target_str = target_part.trim();
                 if target_str.is_empty() || target_str.contains(char::is_whitespace) {
-                    return Err(DevkitError::InvalidInput(format!(
+                    return Err(RebarError::InvalidInput(format!(
                         "Invalid PUT target on line {line_no}: '{trimmed}'."
                     )));
                 }
@@ -1032,7 +1032,7 @@ fn parse_patch_document(input: &str) -> DevkitResult<Vec<FileSection>> {
                             | PutTarget::BeforeBlock(_)
                     )
                 {
-                    return Err(DevkitError::InvalidInput(format!(
+                    return Err(RebarError::InvalidInput(format!(
                         "Insert command '{trimmed}' on line {line_no} has no '+' body lines."
                     )));
                 }
@@ -1041,7 +1041,7 @@ fn parse_patch_document(input: &str) -> DevkitResult<Vec<FileSection>> {
             } else {
                 let tokens: Vec<&str> = rest.split_whitespace().collect();
                 if tokens.is_empty() || tokens.len() > 2 {
-                    return Err(DevkitError::InvalidInput(format!(
+                    return Err(RebarError::InvalidInput(format!(
                         "Invalid PUT command on line {line_no}: '{trimmed}'. Add ':' for inline '+' body lines or use 'PUT <target> [@register]'."
                     )));
                 }
@@ -1057,20 +1057,20 @@ fn parse_patch_document(input: &str) -> DevkitResult<Vec<FileSection>> {
             }
         }
 
-        return Err(DevkitError::InvalidInput(format!(
+        return Err(RebarError::InvalidInput(format!(
             "Unrecognized edit command on line {line_no}: '{trimmed}'. Body lines after 'PUT ...:' must begin with '+'."
         )));
     }
 
     if sections.is_empty() {
-        return Err(DevkitError::InvalidInput(
+        return Err(RebarError::InvalidInput(
             "Edit payload contains no [path#TAG] file sections.".to_string(),
         ));
     }
 
     for section in &sections {
         if section.ops.is_empty() {
-            return Err(DevkitError::InvalidInput(format!(
+            return Err(RebarError::InvalidInput(format!(
                 "File section '[{}#{}]' contains no edit operations.",
                 section.path, section.tag
             )));
@@ -1088,9 +1088,9 @@ fn resolve_structural_block(
     path: &Path,
     lines: &[String],
     start_line: usize,
-) -> DevkitResult<usize> {
+) -> RebarResult<usize> {
     if start_line == 0 || start_line > lines.len() {
-        return Err(DevkitError::InvalidInput(format!(
+        return Err(RebarError::InvalidInput(format!(
             "Block start line {start_line} is out of range (file has {} lines).",
             lines.len()
         )));
@@ -1180,7 +1180,7 @@ fn parse_atx_heading_level(line: &str) -> Option<usize> {
     }
 }
 
-fn resolve_markdown_block(lines: &[String], start_line: usize) -> DevkitResult<usize> {
+fn resolve_markdown_block(lines: &[String], start_line: usize) -> RebarResult<usize> {
     // Track fenced code blocks from line 1 up to start_line so `# comments` inside code blocks
     // are not mistaken for Markdown headings.
     let mut active_fence: Option<(u8, usize)> = None;
@@ -1195,7 +1195,7 @@ fn resolve_markdown_block(lines: &[String], start_line: usize) -> DevkitResult<u
     }
 
     if active_fence.is_some() {
-        return Err(DevkitError::InvalidInput(format!(
+        return Err(RebarError::InvalidInput(format!(
             "Line {start_line} is inside a Markdown fenced code block, not a heading start."
         )));
     }
@@ -1231,12 +1231,12 @@ fn resolve_markdown_block(lines: &[String], start_line: usize) -> DevkitResult<u
                 return Ok(idx + 1);
             }
         }
-        return Err(DevkitError::InvalidInput(format!(
+        return Err(RebarError::InvalidInput(format!(
             "Unclosed Markdown fenced code block starting at line {start_line}."
         )));
     }
 
-    Err(DevkitError::InvalidInput(format!(
+    Err(RebarError::InvalidInput(format!(
         "Line {start_line} in Markdown file does not start an ATX heading (#..######) or fenced block; use PUT {start_line}.={start_line}: for a single line."
     )))
 }
@@ -1327,7 +1327,7 @@ fn resolve_ast_block(
     lang: SupportLang,
     lines: &[String],
     start_line: usize,
-) -> DevkitResult<usize> {
+) -> RebarResult<usize> {
     let source = lines.join("\n");
     let line_starts = compute_line_starts(&source);
     let grep = LanguageExt::ast_grep(&lang, &source);
@@ -1409,7 +1409,7 @@ fn resolve_ast_block(
         return Ok(end);
     }
 
-    Err(DevkitError::InvalidInput(format!(
+    Err(RebarError::InvalidInput(format!(
         "Line {start_line} does not start a multi-line structural block; use PUT {start_line}.={start_line}: for a single line."
     )))
 }
@@ -1456,11 +1456,11 @@ fn count_brace_delta(line: &str) -> (bool, isize) {
     (saw_open, delta)
 }
 
-fn resolve_fallback_block(lines: &[String], start_line: usize) -> DevkitResult<usize> {
+fn resolve_fallback_block(lines: &[String], start_line: usize) -> RebarResult<usize> {
     let idx = start_line - 1;
     let first = &lines[idx];
     if first.trim().is_empty() {
-        return Err(DevkitError::InvalidInput(format!(
+        return Err(RebarError::InvalidInput(format!(
             "Line {start_line} is blank and does not start a structural block."
         )));
     }
@@ -1475,7 +1475,7 @@ fn resolve_fallback_block(lines: &[String], start_line: usize) -> DevkitResult<u
                 return Ok(j + 1);
             }
         }
-        return Err(DevkitError::InvalidInput(format!(
+        return Err(RebarError::InvalidInput(format!(
             "Unclosed brace block starting at line {start_line}."
         )));
     }
@@ -1515,7 +1515,7 @@ fn resolve_fallback_block(lines: &[String], start_line: usize) -> DevkitResult<u
         }
     }
 
-    Err(DevkitError::InvalidInput(format!(
+    Err(RebarError::InvalidInput(format!(
         "Line {start_line} does not start a multi-line structural block; use PUT {start_line}.={start_line}: for a single line."
     )))
 }
@@ -1586,14 +1586,14 @@ fn ensure_lines_seen(
     display_path: &str,
     start: usize,
     end: usize,
-) -> DevkitResult<()> {
+) -> RebarResult<()> {
     let unseen: Vec<usize> = (start..=end)
         .filter(|line_no| !snap.seen_lines.contains(line_no))
         .collect();
     if unseen.is_empty() {
         return Ok(());
     }
-    Err(DevkitError::InvalidInput(format!(
+    Err(RebarError::InvalidInput(format!(
         "Cannot modify unseen lines in '{}': line(s) {} were not read in snapshot #{}. Read those lines with snapshot_read first.",
         display_path,
         format_compact_line_list(&unseen),
@@ -1642,14 +1642,14 @@ fn apply_hunks(
     orig_seen: &HashSet<usize>,
     mut spans: Vec<ReplaceSpan>,
     mut inserts: Vec<GapInsert>,
-) -> DevkitResult<(Vec<String>, HashSet<usize>, Vec<HunkOutput>)> {
+) -> RebarResult<(Vec<String>, HashSet<usize>, Vec<HunkOutput>)> {
     let total = orig_lines.len();
 
     // Sort spans and reject overlaps.
     spans.sort_by_key(|s| (s.start, s.end));
     for pair in spans.windows(2) {
         if pair[0].end >= pair[1].start {
-            return Err(DevkitError::InvalidInput(format!(
+            return Err(RebarError::InvalidInput(format!(
                 "Overlapping edit hunks: lines {}-{} overlap with {}-{}.",
                 pair[0].start, pair[0].end, pair[1].start, pair[1].end
             )));
@@ -1660,7 +1660,7 @@ fn apply_hunks(
     for ins in &inserts {
         for span in &spans {
             if ins.gap >= span.start && ins.gap < span.end {
-                return Err(DevkitError::InvalidInput(format!(
+                return Err(RebarError::InvalidInput(format!(
                     "Overlapping edit hunk: insert at gap {} falls inside replaced/cut range {}-{}.",
                     ins.gap, span.start, span.end
                 )));
@@ -1811,7 +1811,7 @@ fn format_modified_section(
     out.join("\n")
 }
 
-async fn write_new_destination(src: &Path, dest: &Path, content: &[u8]) -> DevkitResult<()> {
+async fn write_new_destination(src: &Path, dest: &Path, content: &[u8]) -> RebarResult<()> {
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
             tokio::fs::create_dir_all(parent).await?;
@@ -1825,12 +1825,12 @@ async fn write_new_destination(src: &Path, dest: &Path, content: &[u8]) -> Devki
     if let Err(err) = file.write_all(content).await {
         drop(file);
         let _ = tokio::fs::remove_file(dest).await;
-        return Err(DevkitError::Io(err));
+        return Err(RebarError::Io(err));
     }
     if let Err(err) = file.flush().await {
         drop(file);
         let _ = tokio::fs::remove_file(dest).await;
-        return Err(DevkitError::Io(err));
+        return Err(RebarError::Io(err));
     }
     drop(file);
     if let Ok(meta) = tokio::fs::metadata(src).await {
@@ -1882,14 +1882,14 @@ pub async fn run_edit_detailed(
     store: &EditStore,
     args: EditArgs,
     cancel: CancellationToken,
-) -> DevkitResult<BlockEditOutcome> {
+) -> RebarResult<BlockEditOutcome> {
     if args.input.trim().is_empty() {
-        return Err(DevkitError::InvalidInput(
+        return Err(RebarError::InvalidInput(
             "input must be non-empty.".to_string(),
         ));
     }
     if cancel.is_cancelled() {
-        return Err(DevkitError::Cancelled("edit cancelled.".to_string()));
+        return Err(RebarError::Cancelled("edit cancelled.".to_string()));
     }
 
     let sections = parse_patch_document(&args.input)?;
@@ -1902,7 +1902,7 @@ pub async fn run_edit_detailed(
     // Phase 1: Validate every file section against disk + store without mutating anything.
     for section in sections {
         if cancel.is_cancelled() {
-            return Err(DevkitError::Cancelled("edit cancelled.".to_string()));
+            return Err(RebarError::Cancelled("edit cancelled.".to_string()));
         }
 
         let candidate = resolve_candidate_path(cwd, &section.path);
@@ -1916,21 +1916,21 @@ pub async fn run_edit_detailed(
         let display_path = format_display_path(&canonical_cwd, &canonical_file);
 
         if !seen_section_paths.insert(canonical_file.clone()) {
-            return Err(DevkitError::InvalidInput(format!(
+            return Err(RebarError::InvalidInput(format!(
                 "Duplicate file section for '{display_path}' in the same edit payload; combine operations into one section."
             )));
         }
 
         let disk_parsed = ParsedFile::from_content(&disk_content);
         if disk_parsed.tag != section.tag {
-            return Err(DevkitError::StaleSnapshot(format!(
+            return Err(RebarError::StaleSnapshot(format!(
                 "File '{display_path}' has changed on disk since snapshot #{} (current tag is #{}); snapshot is stale — please re-read with snapshot_read before editing.",
                 section.tag, disk_parsed.tag
             )));
         }
 
         let Some(snap) = store.get_snapshot(&canonical_file) else {
-            return Err(DevkitError::InvalidInput(format!(
+            return Err(RebarError::InvalidInput(format!(
                 "No snapshot recorded for '{display_path}#{}'. Run snapshot_read (without :raw) before editing.",
                 section.tag
             )));
@@ -1939,7 +1939,7 @@ pub async fn run_edit_detailed(
             || snap.lines != disk_parsed.lines
             || snap.trailing_newline != disk_parsed.trailing_newline
         {
-            return Err(DevkitError::StaleSnapshot(format!(
+            return Err(RebarError::StaleSnapshot(format!(
                 "File '{display_path}' has changed since snapshot #{} (snapshot is stale); please re-read with snapshot_read before editing.",
                 section.tag
             )));
@@ -1958,7 +1958,7 @@ pub async fn run_edit_detailed(
             match op {
                 EditOp::Rem => {
                     if has_rem {
-                        return Err(DevkitError::InvalidInput(format!(
+                        return Err(RebarError::InvalidInput(format!(
                             "Duplicate REM command in '{display_path}'."
                         )));
                     }
@@ -1966,7 +1966,7 @@ pub async fn run_edit_detailed(
                 }
                 EditOp::Mv { dest } => {
                     if move_dest.is_some() {
-                        return Err(DevkitError::InvalidInput(format!(
+                        return Err(RebarError::InvalidInput(format!(
                             "Duplicate MV command in '{display_path}'."
                         )));
                     }
@@ -1975,17 +1975,17 @@ pub async fn run_edit_detailed(
                         let dest_canon = tokio::fs::canonicalize(&dest_path).await?;
                         if dest_canon != canonical_file {
                             if dest_path.is_dir() {
-                                return Err(DevkitError::InvalidInput(format!(
+                                return Err(RebarError::InvalidInput(format!(
                                     "MV destination '{dest}' is an existing directory; specify the full destination file path."
                                 )));
                             }
-                            return Err(DevkitError::InvalidInput(format!(
+                            return Err(RebarError::InvalidInput(format!(
                                 "MV destination '{dest}' already exists."
                             )));
                         }
                     }
                     if !planned_move_dests.insert(dest_path.clone()) {
-                        return Err(DevkitError::InvalidInput(format!(
+                        return Err(RebarError::InvalidInput(format!(
                             "Duplicate MV destination '{dest}' in the same edit payload."
                         )));
                     }
@@ -1995,7 +1995,7 @@ pub async fn run_edit_detailed(
                     let (start, end) = match target {
                         CutTarget::Range(s, e) => {
                             if e > total {
-                                return Err(DevkitError::InvalidInput(format!(
+                                return Err(RebarError::InvalidInput(format!(
                                     "CUT range {s}.={e} exceeds '{display_path}' length ({total} lines)."
                                 )));
                             }
@@ -2036,7 +2036,7 @@ pub async fn run_edit_detailed(
                 EditOp::PutRegister { target, register } => {
                     has_put = true;
                     let Some(reg_text) = sim_registers.get(&register) else {
-                        return Err(DevkitError::InvalidInput(format!(
+                        return Err(RebarError::InvalidInput(format!(
                             "Register {} is empty/unset; CUT into it before pasting into '{display_path}'.",
                             format_register_label(&register)
                         )));
@@ -2058,7 +2058,7 @@ pub async fn run_edit_detailed(
         }
 
         if has_rem && (has_put || move_dest.is_some()) {
-            return Err(DevkitError::InvalidInput(format!(
+            return Err(RebarError::InvalidInput(format!(
                 "Cannot combine REM with PUT or MV in '{display_path}'."
             )));
         }
@@ -2108,7 +2108,7 @@ pub async fn run_edit_detailed(
     }
 
     if cancel.is_cancelled() {
-        return Err(DevkitError::Cancelled("edit cancelled.".to_string()));
+        return Err(RebarError::Cancelled("edit cancelled.".to_string()));
     }
 
     // Phase 2: Execute validated filesystem mutations with best-effort rollback on failure.
@@ -2129,7 +2129,7 @@ pub async fn run_edit_detailed(
             } => {
                 if let Err(err) = tokio::fs::remove_file(&canonical_src).await {
                     rollback_mutations(rollback_log).await;
-                    return Err(DevkitError::Io(err));
+                    return Err(RebarError::Io(err));
                 }
                 rollback_log.push(RollbackEntry::RestoreFile {
                     path: canonical_src.clone(),
@@ -2183,7 +2183,7 @@ pub async fn run_edit_detailed(
                         {
                             let _ = tokio::fs::write(&canonical_src, &original_bytes).await;
                             rollback_mutations(rollback_log).await;
-                            return Err(DevkitError::Io(err));
+                            return Err(RebarError::Io(err));
                         }
                         rollback_log.push(RollbackEntry::RestoreFile {
                             path: canonical_src.clone(),
@@ -2223,7 +2223,7 @@ pub async fn run_edit_detailed(
                         if let Err(err) = tokio::fs::remove_file(&canonical_src).await {
                             let _ = tokio::fs::remove_file(&dest_path).await;
                             rollback_mutations(rollback_log).await;
-                            return Err(DevkitError::Io(err));
+                            return Err(RebarError::Io(err));
                         }
                         let canonical_dest = match tokio::fs::canonicalize(&dest_path).await {
                             Ok(c) => c,
@@ -2234,7 +2234,7 @@ pub async fn run_edit_detailed(
                                     original_bytes,
                                 });
                                 rollback_mutations(rollback_log).await;
-                                return Err(DevkitError::Io(err));
+                                return Err(RebarError::Io(err));
                             }
                         };
                         rollback_log.push(RollbackEntry::UndoMove {
@@ -2270,7 +2270,7 @@ pub async fn run_edit_detailed(
                     if let Err(err) = tokio::fs::write(&canonical_src, rendered.as_bytes()).await {
                         let _ = tokio::fs::write(&canonical_src, &original_bytes).await;
                         rollback_mutations(rollback_log).await;
-                        return Err(DevkitError::Io(err));
+                        return Err(RebarError::Io(err));
                     }
                     rollback_log.push(RollbackEntry::RestoreFile {
                         path: canonical_src.clone(),
@@ -2320,7 +2320,7 @@ pub async fn run_edit(
     store: &EditStore,
     args: EditArgs,
     cancel: CancellationToken,
-) -> DevkitResult<ToolResult> {
+) -> RebarResult<ToolResult> {
     run_edit_detailed(cwd, store, args, cancel)
         .await
         .map(|outcome| outcome.tool_result)
@@ -2337,12 +2337,12 @@ fn plan_put_op(
     op_order: usize,
     spans: &mut Vec<ReplaceSpan>,
     inserts: &mut Vec<GapInsert>,
-) -> DevkitResult<()> {
+) -> RebarResult<()> {
     let total = orig_lines.len();
     match target {
         PutTarget::Range(start, end) => {
             if end > total {
-                return Err(DevkitError::InvalidInput(format!(
+                return Err(RebarError::InvalidInput(format!(
                     "PUT range {start}.={end} exceeds '{display_path}' length ({total} lines)."
                 )));
             }
@@ -2372,7 +2372,7 @@ fn plan_put_op(
         }
         PutTarget::BeforeLine(LineRef::Number(n)) => {
             if n > total {
-                return Err(DevkitError::InvalidInput(format!(
+                return Err(RebarError::InvalidInput(format!(
                     "PUT <{n} exceeds '{display_path}' length ({total} lines)."
                 )));
             }
@@ -2409,7 +2409,7 @@ fn plan_put_op(
         }
         PutTarget::AfterLine(LineRef::Number(n)) => {
             if n > total {
-                return Err(DevkitError::InvalidInput(format!(
+                return Err(RebarError::InvalidInput(format!(
                     "PUT >{n} exceeds '{display_path}' length ({total} lines)."
                 )));
             }
@@ -2485,7 +2485,7 @@ mod tests {
         .plain_text()
     }
 
-    async fn edit_err(cwd: &Path, store: &EditStore, input: &str) -> DevkitError {
+    async fn edit_err(cwd: &Path, store: &EditStore, input: &str) -> RebarError {
         run_edit(
             cwd,
             store,
@@ -2703,12 +2703,12 @@ mod tests {
         edit_ok(
             dir.path(),
             &store,
-            &format!("{md_header}\nPUT 3*:\n+## Install\n+cargo install agy-devkit"),
+            &format!("{md_header}\nPUT 3*:\n+## Install\n+cargo install agy-rebar"),
         )
         .await;
         assert_eq!(
             tokio::fs::read_to_string(&md_path).await.unwrap(),
-            "# Guide\nintro\n## Install\ncargo install agy-devkit\n## Usage\nrun it\n"
+            "# Guide\nintro\n## Install\ncargo install agy-rebar\n## Usage\nrun it\n"
         );
 
         // Single-line non-block must be rejected cleanly.
@@ -2826,7 +2826,7 @@ mod tests {
             ),
         )
         .await;
-        assert!(matches!(err, DevkitError::StaleSnapshot(_)));
+        assert!(matches!(err, RebarError::StaleSnapshot(_)));
         let msg = err.to_string().to_ascii_lowercase();
         assert!(msg.contains("changed") && msg.contains("stale") && msg.contains("re-read"));
         assert_eq!(
@@ -2977,7 +2977,7 @@ mod tests {
             ),
         )
         .await;
-        assert!(matches!(err, DevkitError::Io(_)));
+        assert!(matches!(err, RebarError::Io(_)));
 
         // Section 1 must be rolled back on disk, Section 2 untouched, and store still accepts tag_a.
         assert_eq!(tokio::fs::read_to_string(&file_a).await.unwrap(), "orig a\n");

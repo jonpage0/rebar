@@ -1,4 +1,4 @@
-//! Local personal usage ledger, `agy-devkit stats` reporting, and optional OTLP/HTTP JSON trace export.
+//! Local personal usage ledger, `agy-rebar stats` reporting, and optional OTLP/HTTP JSON trace export.
 //!
 //! All telemetry stays strictly local by default (appended as NDJSON to a single unified
 //! `usage.jsonl` ledger, storing zero file contents, code, or full directory paths).
@@ -22,9 +22,9 @@ use tokio::io::AsyncWriteExt;
 use url::{Host, Url};
 use uuid::Uuid;
 
-use crate::types::{DevkitError, DevkitResult};
+use crate::types::{RebarError, RebarResult};
 
-/// Full catalog of built-in MCP tools tracked by `agy-devkit stats`.
+/// Full catalog of built-in MCP tools tracked by `agy-rebar stats`.
 pub const CATALOG_TOOLS: &[&str] = &[
     "open_workspace",
     "close_workspace",
@@ -39,7 +39,7 @@ pub const CATALOG_TOOLS: &[&str] = &[
 ];
 
 const OTLP_EXPORT_TIMEOUT: Duration = Duration::from_secs(2);
-const DEFAULT_OTLP_SERVICE_NAME: &str = "agy-devkit";
+const DEFAULT_OTLP_SERVICE_NAME: &str = "agy-rebar";
 
 /// Current Unix timestamp in whole seconds (returns `0` if the system clock precedes the epoch).
 pub fn unix_timestamp_secs() -> u64 {
@@ -48,18 +48,18 @@ pub fn unix_timestamp_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Short, privacy-safe classification label for a [`DevkitError`].
-pub fn error_kind_label(err: &DevkitError) -> &'static str {
+/// Short, privacy-safe classification label for a [`RebarError`].
+pub fn error_kind_label(err: &RebarError) -> &'static str {
     match err {
-        DevkitError::InvalidInput(_) => "InvalidInput",
-        DevkitError::NotFound(_) => "NotFound",
-        DevkitError::StaleSnapshot(_) => "StaleSnapshot",
-        DevkitError::Cancelled(_) => "Cancelled",
-        DevkitError::Unavailable(_) => "Unavailable",
-        DevkitError::External(_) => "External",
-        DevkitError::Io(_) => "Io",
-        DevkitError::Json(_) => "Json",
-        DevkitError::Internal(_) => "Internal",
+        RebarError::InvalidInput(_) => "InvalidInput",
+        RebarError::NotFound(_) => "NotFound",
+        RebarError::StaleSnapshot(_) => "StaleSnapshot",
+        RebarError::Cancelled(_) => "Cancelled",
+        RebarError::Unavailable(_) => "Unavailable",
+        RebarError::External(_) => "External",
+        RebarError::Io(_) => "Io",
+        RebarError::Json(_) => "Json",
+        RebarError::Internal(_) => "Internal",
     }
 }
 
@@ -73,12 +73,12 @@ fn is_stats_disabled(value: &str) -> bool {
 
 fn platform_default_stats_path() -> Option<PathBuf> {
     dirs::data_local_dir()
-        .map(|d| d.join("agy-devkit").join("usage.jsonl"))
+        .map(|d| d.join("agy-rebar").join("usage.jsonl"))
         .or_else(|| {
             dirs::home_dir().map(|h| {
                 h.join(".local")
                     .join("share")
-                    .join("agy-devkit")
+                    .join("agy-rebar")
                     .join("usage.jsonl")
             })
         })
@@ -103,20 +103,20 @@ fn resolve_stats_path_with(
     non_empty_os_path(file_env).or(default_path)
 }
 
-/// Resolve the unified local ledger path for display/reporting even when `AGY_DEVKIT_STATS=0`.
+/// Resolve the unified local ledger path for display/reporting even when `AGY_REBAR_STATS=0`.
 ///
-/// Honors `AGY_DEVKIT_STATS_FILE` when set and non-empty; otherwise falls back to
-/// `<data_local_dir>/agy-devkit/usage.jsonl` (or `~/.local/share/agy-devkit/usage.jsonl`).
+/// Honors `AGY_REBAR_STATS_FILE` when set and non-empty; otherwise falls back to
+/// `<data_local_dir>/agy-rebar/usage.jsonl` (or `~/.local/share/agy-rebar/usage.jsonl`).
 pub fn default_stats_file_path() -> Option<PathBuf> {
-    let file_env = std::env::var_os("AGY_DEVKIT_STATS_FILE");
+    let file_env = std::env::var_os("AGY_REBAR_STATS_FILE");
     non_empty_os_path(file_env.as_deref()).or_else(platform_default_stats_path)
 }
 
 /// Resolve the active local ledger path for recording, returning `None` when disabled via
-/// `AGY_DEVKIT_STATS` (`0`, `false`, `off`, or `no`, case-insensitive).
+/// `AGY_REBAR_STATS` (`0`, `false`, `off`, or `no`, case-insensitive).
 pub fn resolve_stats_path() -> Option<PathBuf> {
-    let stats_env = std::env::var("AGY_DEVKIT_STATS").ok();
-    let file_env = std::env::var_os("AGY_DEVKIT_STATS_FILE");
+    let stats_env = std::env::var("AGY_REBAR_STATS").ok();
+    let file_env = std::env::var_os("AGY_REBAR_STATS_FILE");
     resolve_stats_path_with(
         stats_env.as_deref(),
         file_env.as_deref(),
@@ -525,8 +525,8 @@ pub struct StatsRecorder {
 }
 
 impl StatsRecorder {
-    /// Construct a recorder configured from environment variables (`AGY_DEVKIT_STATS`,
-    /// `AGY_DEVKIT_STATS_FILE`, and optional `OTEL_EXPORTER_OTLP_*`).
+    /// Construct a recorder configured from environment variables (`AGY_REBAR_STATS`,
+    /// `AGY_REBAR_STATS_FILE`, and optional `OTEL_EXPORTER_OTLP_*`).
     pub fn from_env() -> Self {
         Self {
             path: resolve_stats_path(),
@@ -781,11 +781,11 @@ async fn send_otlp_https_curl(
 /// Parse a human duration window (`"all"`, `"7d"`, `"24h"`, `"30m"`, `"60s"`) into seconds.
 ///
 /// Returns `Ok(None)` for `"all"`, `Ok(Some(seconds))` for valid positive durations, and
-/// `Err(DevkitError::InvalidInput)` for empty, zero, negative, overflowing, or invalid inputs.
-pub fn parse_since_duration(spec: &str) -> DevkitResult<Option<u64>> {
+/// `Err(RebarError::InvalidInput)` for empty, zero, negative, overflowing, or invalid inputs.
+pub fn parse_since_duration(spec: &str) -> RebarResult<Option<u64>> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
-        return Err(DevkitError::InvalidInput(
+        return Err(RebarError::InvalidInput(
             "Invalid --since duration: expected a value like 7d, 24h, 30m, 60s, or all."
                 .to_string(),
         ));
@@ -799,7 +799,7 @@ pub fn parse_since_duration(spec: &str) -> DevkitResult<Option<u64>> {
         .next_back()
         .map(|(idx, ch)| (&trimmed[..idx], ch))
     else {
-        return Err(DevkitError::InvalidInput(format!(
+        return Err(RebarError::InvalidInput(format!(
             "Invalid --since duration '{spec}': expected <number><d|h|m|s> or all."
         )));
     };
@@ -810,32 +810,32 @@ pub fn parse_since_duration(spec: &str) -> DevkitResult<Option<u64>> {
         'm' => 60,
         's' => 1,
         _ => {
-            return Err(DevkitError::InvalidInput(format!(
+            return Err(RebarError::InvalidInput(format!(
                 "Invalid --since duration '{spec}': unsupported unit '{unit_ch}' (expected d, h, m, s, or all)."
             )));
         }
     };
 
     if num_part.is_empty() || !num_part.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(DevkitError::InvalidInput(format!(
+        return Err(RebarError::InvalidInput(format!(
             "Invalid --since duration '{spec}': expected positive integer before '{unit_ch}'."
         )));
     }
 
     let value: u64 = num_part.parse().map_err(|_| {
-        DevkitError::InvalidInput(format!(
+        RebarError::InvalidInput(format!(
             "Invalid --since duration '{spec}': number is out of range."
         ))
     })?;
 
     if value == 0 {
-        return Err(DevkitError::InvalidInput(format!(
+        return Err(RebarError::InvalidInput(format!(
             "Invalid --since duration '{spec}': duration must be greater than zero."
         )));
     }
 
     let secs = value.checked_mul(multiplier).ok_or_else(|| {
-        DevkitError::InvalidInput(format!(
+        RebarError::InvalidInput(format!(
             "Invalid --since duration '{spec}': duration overflows u64 seconds."
         ))
     })?;
@@ -882,7 +882,7 @@ pub struct WorkspaceStats {
     pub errors: usize,
 }
 
-/// Complete summarized report for `agy-devkit stats`.
+/// Complete summarized report for `agy-rebar stats`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StatsReport {
     pub log_path: String,
@@ -974,7 +974,7 @@ pub fn summarize_stats(
     since_secs: Option<u64>,
     now_unix: u64,
     window_label: &str,
-) -> DevkitResult<StatsReport> {
+) -> RebarResult<StatsReport> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -992,7 +992,7 @@ pub fn summarize_stats(
                 workspaces: Vec::new(),
             });
         }
-        Err(err) => return Err(DevkitError::Io(err)),
+        Err(err) => return Err(RebarError::Io(err)),
     };
 
     let cutoff = since_secs.map(|secs| now_unix.saturating_sub(secs));
@@ -1195,7 +1195,7 @@ pub fn format_stats_report(report: &StatsReport, show_clients: bool) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::new();
-    let _ = writeln!(out, "agy-devkit stats (window: {})", report.window);
+    let _ = writeln!(out, "agy-rebar stats (window: {})", report.window);
     let _ = writeln!(out, "Ledger: {}", report.log_path);
 
     if report.total_calls == 0 {
@@ -1327,11 +1327,11 @@ pub fn format_stats_report(report: &StatsReport, show_clients: bool) -> String {
 /// Remove the local usage ledger file if present.
 ///
 /// Returns `Ok(true)` if the file was deleted, or `Ok(false)` if it did not exist.
-pub fn clear_stats(path: &Path) -> DevkitResult<bool> {
+pub fn clear_stats(path: &Path) -> RebarResult<bool> {
     match fs::remove_file(path) {
         Ok(()) => Ok(true),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(DevkitError::Io(err)),
+        Err(err) => Err(RebarError::Io(err)),
     }
 }
 
@@ -1350,7 +1350,7 @@ mod tests {
             session_id: "sess-1".to_string(),
             client_name: Some("antigravity-acp".to_string()),
             client_version: Some("1.5.15".to_string()),
-            workspace: Some("agy-devkit".to_string()),
+            workspace: Some("agy-rebar".to_string()),
             tool: tool.to_string(),
             sub_action: None,
             ok: true,
@@ -1365,7 +1365,7 @@ mod tests {
     fn stats_recorder_is_send_sync_and_path_resolution_rules() {
         assert_send_sync::<StatsRecorder>();
 
-        let default_path = Some(PathBuf::from("/default/agy-devkit/usage.jsonl"));
+        let default_path = Some(PathBuf::from("/default/agy-rebar/usage.jsonl"));
 
         for disabled in ["0", "false", "FALSE", "off", "Off", "no", " NO "] {
             assert_eq!(
@@ -1375,7 +1375,7 @@ mod tests {
                     default_path.clone()
                 ),
                 None,
-                "expected disabled for AGY_DEVKIT_STATS={disabled:?}"
+                "expected disabled for AGY_REBAR_STATS={disabled:?}"
             );
         }
 
@@ -1399,12 +1399,12 @@ mod tests {
         );
 
         assert_eq!(
-            workspace_basename(Path::new("/Users/alice/Code/agy-devkit")),
-            Some("agy-devkit".to_string())
+            workspace_basename(Path::new("/Users/alice/Code/agy-rebar")),
+            Some("agy-rebar".to_string())
         );
         assert_eq!(
-            workspace_basename(Path::new("/Users/alice/Code/agy-devkit/")),
-            Some("agy-devkit".to_string())
+            workspace_basename(Path::new("/Users/alice/Code/agy-rebar/")),
+            Some("agy-rebar".to_string())
         );
         assert_eq!(workspace_basename(Path::new("/")), None);
         assert_eq!(workspace_basename(Path::new("")), None);
@@ -1437,7 +1437,7 @@ mod tests {
         ] {
             let err = parse_since_duration(invalid).unwrap_err();
             assert!(
-                matches!(err, DevkitError::InvalidInput(_)),
+                matches!(err, RebarError::InvalidInput(_)),
                 "expected InvalidInput for {invalid:?}, got {err:?}"
             );
         }
@@ -1690,7 +1690,7 @@ mod tests {
 
         // Per-workspace grouping.
         assert_eq!(report_1h.workspaces.len(), 2);
-        assert_eq!(report_1h.workspaces[0].workspace, "agy-devkit");
+        assert_eq!(report_1h.workspaces[0].workspace, "agy-rebar");
         assert_eq!(report_1h.workspaces[0].calls, 20);
         assert_eq!(report_1h.workspaces[0].errors, 1);
         assert_eq!(report_1h.workspaces[1].workspace, "other-repo");
@@ -1699,7 +1699,7 @@ mod tests {
 
         // Formatting includes table, unused callout, multi-client section (even with show_clients=false), and workspaces.
         let rendered = format_stats_report(&report_1h, false);
-        assert!(rendered.contains("agy-devkit stats (window: 1h)"));
+        assert!(rendered.contains("agy-rebar stats (window: 1h)"));
         assert!(rendered.contains("Tools:"));
         assert!(rendered.contains("lsp"));
         assert!(rendered.contains("snapshot_read"));
@@ -1825,7 +1825,7 @@ mod tests {
         ok_event.bytes_out = 1_234;
         ok_event.truncated = true;
 
-        let ok_payload = build_otlp_trace_payload("agy-devkit", "0.2.0", &ok_event);
+        let ok_payload = build_otlp_trace_payload("agy-rebar", "0.2.0", &ok_event);
         let span = &ok_payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
         assert_eq!(span["name"], "mcp.tool.lsp");
         assert_eq!(span["status"]["code"], 1);
@@ -1841,12 +1841,12 @@ mod tests {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
 
         // Same session_id produces deterministic traceId; spans get distinct spanIds.
-        let second_payload = build_otlp_trace_payload("agy-devkit", "0.2.0", &ok_event);
+        let second_payload = build_otlp_trace_payload("agy-rebar", "0.2.0", &ok_event);
         let second_span = &second_payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
         assert_eq!(second_span["traceId"].as_str(), Some(trace_id));
         assert_ne!(second_span["spanId"].as_str(), Some(span_id));
 
-        // OtlpConfig defaults service_name to "agy-devkit" and rejects unsupported schemes.
+        // OtlpConfig defaults service_name to "agy-rebar" and rejects unsupported schemes.
         let default_cfg = OtlpConfig::from_env_values(
             None,
             Some("http://127.0.0.1:4318"),
@@ -1855,7 +1855,7 @@ mod tests {
             "0.2.0",
         )
         .unwrap();
-        assert_eq!(default_cfg.service_name, "agy-devkit");
+        assert_eq!(default_cfg.service_name, "agy-rebar");
         assert_eq!(default_cfg.endpoint, "http://127.0.0.1:4318/v1/traces");
         assert!(OtlpConfig::from_env_values(
             Some("grpc://127.0.0.1:4317"),
@@ -1873,7 +1873,7 @@ mod tests {
         let mut err_event = sample_event("block_edit");
         err_event.ok = false;
         err_event.error_kind = Some("StaleSnapshot".to_string());
-        let err_payload = build_otlp_trace_payload("agy-devkit", "0.2.0", &err_event);
+        let err_payload = build_otlp_trace_payload("agy-rebar", "0.2.0", &err_event);
         let err_span = &err_payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
         assert_eq!(err_span["name"], "mcp.tool.block_edit");
         assert_eq!(err_span["status"]["code"], 2);
@@ -1941,7 +1941,7 @@ mod tests {
             None,
             Some(&format!("http://{addr}")),
             Some("Authorization=Bearer%20secret%2Btoken,X-Custom-Header=hello%20world"),
-            Some("agy-devkit-test"),
+            Some("agy-rebar-test"),
             "0.2.0",
         )
         .unwrap();
@@ -1985,7 +1985,7 @@ mod tests {
             .unwrap();
         assert!(resource_attrs
             .iter()
-            .any(|a| a["key"] == "service.name" && a["value"]["stringValue"] == "agy-devkit-test"));
+            .any(|a| a["key"] == "service.name" && a["value"]["stringValue"] == "agy-rebar-test"));
         assert!(resource_attrs
             .iter()
             .any(|a| a["key"] == "service.version" && a["value"]["stringValue"] == "0.2.0"));
@@ -2008,7 +2008,7 @@ mod tests {
             .any(|a| a["key"] == "mcp.client.version" && a["value"]["stringValue"] == "1.5.15"));
         assert!(attrs
             .iter()
-            .any(|a| a["key"] == "mcp.workspace" && a["value"]["stringValue"] == "agy-devkit"));
+            .any(|a| a["key"] == "mcp.workspace" && a["value"]["stringValue"] == "agy-rebar"));
         assert!(attrs
             .iter()
             .any(|a| a["key"] == "mcp.bytes_out" && a["value"]["intValue"] == "2048"));
@@ -2035,11 +2035,11 @@ mod tests {
         assert!(expanded_rendered.contains("antigravity-acp 1.5.15"));
 
         assert_eq!(
-            error_kind_label(&DevkitError::InvalidInput("bad".to_string())),
+            error_kind_label(&RebarError::InvalidInput("bad".to_string())),
             "InvalidInput"
         );
         assert_eq!(
-            error_kind_label(&DevkitError::StaleSnapshot("stale".to_string())),
+            error_kind_label(&RebarError::StaleSnapshot("stale".to_string())),
             "StaleSnapshot"
         );
         assert!(default_stats_file_path().is_some());

@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::types::{DevkitError, DevkitResult};
+use crate::types::{RebarError, RebarResult};
 
 /// Maximum number of recorded transactions retained per workspace journal.
 const MAX_TRANSACTIONS: usize = 100;
@@ -220,7 +220,7 @@ impl EditJournal {
     }
 
     /// List, preview (`dry_run`), or apply reversal of a recorded transaction.
-    pub fn undo(&self, cwd: &Path, args: &UndoArgs) -> DevkitResult<UndoOutcome> {
+    pub fn undo(&self, cwd: &Path, args: &UndoArgs) -> RebarResult<UndoOutcome> {
         if args.list {
             return Ok(UndoOutcome {
                 tx_id: String::new(),
@@ -242,12 +242,12 @@ impl EditJournal {
                     .iter()
                     .position(|tx| tx.id == requested_id)
                 else {
-                    return Err(DevkitError::NotFound(format!(
+                    return Err(RebarError::NotFound(format!(
                         "Transaction '{requested_id}' not found in workspace journal."
                     )));
                 };
                 if inner.transactions[idx].reverted {
-                    return Err(DevkitError::InvalidInput(format!(
+                    return Err(RebarError::InvalidInput(format!(
                         "Transaction '{requested_id}' has already been reverted."
                     )));
                 }
@@ -258,7 +258,7 @@ impl EditJournal {
                 .iter()
                 .rposition(|tx| !tx.reverted)
                 .ok_or_else(|| {
-                    DevkitError::NotFound(
+                    RebarError::NotFound(
                         "No non-reverted edit transactions available to undo.".to_string(),
                     )
                 })?,
@@ -279,7 +279,7 @@ impl EditJournal {
                 let _ = write!(&mut msg, "\n- {conflict}");
             }
             msg.push_str("\nPass force: true to overwrite newer changes.");
-            return Err(DevkitError::StaleSnapshot(msg));
+            return Err(RebarError::StaleSnapshot(msg));
         }
 
         let plan = build_undo_plan(&tx_snapshot, cwd, canonical_cwd.as_deref());
@@ -366,17 +366,17 @@ fn summarize_transaction(
     }
 }
 
-fn read_disk_state(path: &Path) -> DevkitResult<DiskState> {
+fn read_disk_state(path: &Path) -> RebarResult<DiskState> {
     match fs::symlink_metadata(path) {
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(DiskState::Missing),
-        Err(err) => Err(DevkitError::Io(err)),
+        Err(err) => Err(RebarError::Io(err)),
         Ok(sym_meta) => {
             if sym_meta.is_dir() {
                 return Ok(DiskState::Other);
             }
             match fs::metadata(path) {
                 Err(err) if err.kind() == ErrorKind::NotFound => Ok(DiskState::Other),
-                Err(err) => Err(DevkitError::Io(err)),
+                Err(err) => Err(RebarError::Io(err)),
                 Ok(meta) if meta.is_file() => Ok(DiskState::File(fs::read(path)?)),
                 Ok(_) => Ok(DiskState::Other),
             }
@@ -388,7 +388,7 @@ fn detect_conflicts(
     tx: &Transaction,
     cwd: &Path,
     canonical_cwd: Option<&Path>,
-) -> DevkitResult<Vec<String>> {
+) -> RebarResult<Vec<String>> {
     // Overlay models the expected disk state as reverse-order undo steps proceed so
     // chained mutations on the same path within one transaction do not false-conflict.
     let mut simulated: HashMap<PathBuf, DiskState> = HashMap::new();
@@ -516,7 +516,7 @@ fn mark_deleted(restored: &mut Vec<PathBuf>, deleted: &mut Vec<PathBuf>, path: &
 
 fn capture_pre_undo_states(
     mutations: &[FileMutation],
-) -> DevkitResult<HashMap<PathBuf, SavedDiskState>> {
+) -> RebarResult<HashMap<PathBuf, SavedDiskState>> {
     let mut saved = HashMap::new();
     for m in mutations {
         capture_one_path(&m.original_path, &mut saved)?;
@@ -530,20 +530,20 @@ fn capture_pre_undo_states(
 fn capture_one_path(
     path: &Path,
     saved: &mut HashMap<PathBuf, SavedDiskState>,
-) -> DevkitResult<()> {
+) -> RebarResult<()> {
     if saved.contains_key(path) {
         return Ok(());
     }
     let state = match fs::symlink_metadata(path) {
         Err(err) if err.kind() == ErrorKind::NotFound => SavedDiskState::Missing,
-        Err(err) => return Err(DevkitError::Io(err)),
+        Err(err) => return Err(RebarError::Io(err)),
         Ok(sym_meta) => {
             if sym_meta.is_dir() {
                 SavedDiskState::Other
             } else {
                 match fs::metadata(path) {
                     Err(err) if err.kind() == ErrorKind::NotFound => SavedDiskState::Other,
-                    Err(err) => return Err(DevkitError::Io(err)),
+                    Err(err) => return Err(RebarError::Io(err)),
                     Ok(meta) if meta.is_file() => {
                         let bytes = fs::read(path)?;
                         let mode = read_unix_mode(&meta);
@@ -562,7 +562,7 @@ fn apply_undo_mutations(
     mutations: &[FileMutation],
     pre_undo_states: &HashMap<PathBuf, SavedDiskState>,
     force: bool,
-) -> DevkitResult<()> {
+) -> RebarResult<()> {
     let mut mutated_paths: Vec<PathBuf> = Vec::new();
     let mut created_dirs: Vec<PathBuf> = Vec::new();
 
@@ -570,7 +570,7 @@ fn apply_undo_mutations(
         let step_result = apply_single_undo(m, force, &mut mutated_paths, &mut created_dirs);
         if let Err(err) = step_result {
             rollback_undo_writes(&mutated_paths, pre_undo_states, &created_dirs);
-            return Err(DevkitError::Io(err));
+            return Err(RebarError::Io(err));
         }
     }
 
@@ -826,7 +826,7 @@ mod tests {
         let err = journal
             .undo(dir.path(), &UndoArgs::default())
             .unwrap_err();
-        assert!(matches!(err, DevkitError::NotFound(_)));
+        assert!(matches!(err, RebarError::NotFound(_)));
     }
 
     #[test]
@@ -903,7 +903,7 @@ mod tests {
                 },
             )
             .unwrap_err();
-        assert!(matches!(again, DevkitError::InvalidInput(_)));
+        assert!(matches!(again, RebarError::InvalidInput(_)));
     }
 
     #[test]
@@ -1030,7 +1030,7 @@ mod tests {
         // and leave file_a completely untouched!
         let err = journal.undo(dir.path(), &UndoArgs::default()).unwrap_err();
         let msg = err.to_string();
-        assert!(matches!(err, DevkitError::StaleSnapshot(_)));
+        assert!(matches!(err, RebarError::StaleSnapshot(_)));
         assert!(msg.contains("b.txt"), "expected b.txt in: {msg}");
         assert!(msg.contains("c.txt"), "expected c.txt in: {msg}");
         assert!(msg.contains("old.txt"), "expected old.txt in: {msg}");
@@ -1112,7 +1112,7 @@ mod tests {
                 },
             )
             .unwrap_err();
-        assert!(matches!(err, DevkitError::Io(_)));
+        assert!(matches!(err, RebarError::Io(_)));
 
         // Earlier undo steps must be rolled back completely.
         assert_eq!(fs::read(&file2).unwrap(), b"second_after");
@@ -1190,7 +1190,7 @@ mod tests {
                 },
             )
             .unwrap_err();
-        assert!(matches!(evicted, DevkitError::NotFound(_)));
+        assert!(matches!(evicted, RebarError::NotFound(_)));
 
         // Calling undo with tx_id: None walks backwards through non-reverted transactions.
         let u1 = journal.undo(dir.path(), &UndoArgs::default()).unwrap();

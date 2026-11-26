@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::journal::{sha256_hex, FileMutation};
 use crate::results::DEFAULT_PREVIEW_ITEMS;
-use crate::types::{DevkitError, DevkitResult, ToolResult};
+use crate::types::{RebarError, RebarResult, ToolResult};
 
 /// Maximum number of candidate files scanned in a single `ast_edit` pass.
 const MAX_FILES: usize = 1000;
@@ -115,17 +115,17 @@ pub async fn run_ast_grep_detailed(
     cwd: &Path,
     args: AstGrepArgs,
     cancel: CancellationToken,
-) -> DevkitResult<AstGrepOutcome> {
+) -> RebarResult<AstGrepOutcome> {
     if cancel.is_cancelled() {
-        return Err(DevkitError::Cancelled("ast_grep cancelled.".to_string()));
+        return Err(RebarError::Cancelled("ast_grep cancelled.".to_string()));
     }
     if args.pat.trim().is_empty() {
-        return Err(DevkitError::InvalidInput(
+        return Err(RebarError::InvalidInput(
             "pat must be non-empty.".to_string(),
         ));
     }
     if args.limit == Some(0) {
-        return Err(DevkitError::InvalidInput(
+        return Err(RebarError::InvalidInput(
             "limit must be at least 1.".to_string(),
         ));
     }
@@ -144,7 +144,7 @@ pub async fn run_ast_grep_detailed(
         execute_ast_grep(&cwd, &args, explicit_lang, glob_filter.as_ref(), &cancel)
     })
     .await
-    .map_err(|err| DevkitError::Internal(format!("ast_grep worker failed: {err}")))?
+    .map_err(|err| RebarError::Internal(format!("ast_grep worker failed: {err}")))?
 }
 
 /// Search files under `cwd` by AST syntax pattern.
@@ -152,7 +152,7 @@ pub async fn run_ast_grep(
     cwd: &Path,
     args: AstGrepArgs,
     cancel: CancellationToken,
-) -> DevkitResult<ToolResult> {
+) -> RebarResult<ToolResult> {
     run_ast_grep_detailed(cwd, args, cancel)
         .await
         .map(|outcome| outcome.tool_result)
@@ -164,17 +164,17 @@ pub async fn run_ast_edit_detailed(
     cwd: &Path,
     args: AstEditArgs,
     cancel: CancellationToken,
-) -> DevkitResult<AstEditOutcome> {
+) -> RebarResult<AstEditOutcome> {
     if cancel.is_cancelled() {
-        return Err(DevkitError::Cancelled("ast_edit cancelled.".to_string()));
+        return Err(RebarError::Cancelled("ast_edit cancelled.".to_string()));
     }
     if args.path.trim().is_empty() {
-        return Err(DevkitError::InvalidInput(
+        return Err(RebarError::InvalidInput(
             "path must be non-empty.".to_string(),
         ));
     }
     if args.pat.trim().is_empty() {
-        return Err(DevkitError::InvalidInput(
+        return Err(RebarError::InvalidInput(
             "pat must be non-empty.".to_string(),
         ));
     }
@@ -193,7 +193,7 @@ pub async fn run_ast_edit_detailed(
         execute_ast_edit(&cwd, &args, explicit_lang, glob_filter.as_ref(), &cancel)
     })
     .await
-    .map_err(|err| DevkitError::Internal(format!("ast_edit worker failed: {err}")))?
+    .map_err(|err| RebarError::Internal(format!("ast_edit worker failed: {err}")))?
 }
 
 /// Rewrite syntax matches under `cwd` (preview by default; writes only when `args.apply` is true).
@@ -209,7 +209,7 @@ pub async fn run_ast_edit(
     cwd: &Path,
     args: AstEditArgs,
     cancel: CancellationToken,
-) -> DevkitResult<ToolResult> {
+) -> RebarResult<ToolResult> {
     run_ast_edit_detailed(cwd, args, cancel)
         .await
         .map(|outcome| outcome.tool_result)
@@ -230,10 +230,10 @@ struct CompiledGlob {
 }
 
 impl CompiledGlob {
-    fn new(raw: &str, allow_basename_match: bool) -> DevkitResult<Self> {
+    fn new(raw: &str, allow_basename_match: bool) -> RebarResult<Self> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Err(DevkitError::InvalidInput(
+            return Err(RebarError::InvalidInput(
                 "glob must be non-empty.".to_string(),
             ));
         }
@@ -245,7 +245,7 @@ impl CompiledGlob {
             .literal_separator(true)
             .build()
             .map_err(|err| {
-                DevkitError::InvalidInput(format!("Invalid glob pattern '{raw}': {err}"))
+                RebarError::InvalidInput(format!("Invalid glob pattern '{raw}': {err}"))
             })?
             .compile_matcher();
         let match_basename = allow_basename_match && !normalized.contains('/');
@@ -395,7 +395,7 @@ fn execute_ast_grep(
     explicit_lang: Option<SupportLang>,
     glob_filter: Option<&CompiledGlob>,
     cancel: &CancellationToken,
-) -> DevkitResult<AstGrepOutcome> {
+) -> RebarResult<AstGrepOutcome> {
     check_cancelled(cancel, "ast_grep")?;
 
     let mut pattern_cache: HashMap<SupportLang, Result<Pattern, String>> = HashMap::new();
@@ -431,7 +431,7 @@ fn execute_ast_grep(
             }
             Err(err_msg) => {
                 if explicit_lang.is_some() || file.explicit_single {
-                    return Err(DevkitError::InvalidInput(err_msg));
+                    return Err(RebarError::InvalidInput(err_msg));
                 }
                 if first_pattern_err.is_none() {
                     first_pattern_err = Some(err_msg);
@@ -510,7 +510,7 @@ fn execute_ast_grep(
 
     if !compiled_any_lang {
         if let Some(err_msg) = first_pattern_err {
-            return Err(DevkitError::InvalidInput(err_msg));
+            return Err(RebarError::InvalidInput(err_msg));
         }
     }
 
@@ -626,7 +626,7 @@ fn execute_ast_edit(
     explicit_lang: Option<SupportLang>,
     glob_filter: Option<&CompiledGlob>,
     cancel: &CancellationToken,
-) -> DevkitResult<AstEditOutcome> {
+) -> RebarResult<AstEditOutcome> {
     check_cancelled(cancel, "ast_edit")?;
 
     let mut pattern_cache: HashMap<SupportLang, Result<Pattern, String>> = HashMap::new();
@@ -662,7 +662,7 @@ fn execute_ast_edit(
             }
             Err(err_msg) => {
                 if explicit_lang.is_some() || file.explicit_single {
-                    return Err(DevkitError::InvalidInput(err_msg));
+                    return Err(RebarError::InvalidInput(err_msg));
                 }
                 if first_pattern_err.is_none() {
                     first_pattern_err = Some(err_msg);
@@ -695,14 +695,14 @@ fn execute_ast_edit(
             let end = start.saturating_add(edit.deleted_length);
             if end > source.len() || !source.is_char_boundary(start) || !source.is_char_boundary(end)
             {
-                return Err(DevkitError::Internal(format!(
+                return Err(RebarError::Internal(format!(
                     "Invalid edit byte range {start}..{end} in '{}'.",
                     file.rel_path
                 )));
             }
             let before = source[start..end].to_string();
             let after = String::from_utf8(edit.inserted_text).map_err(|err| {
-                DevkitError::Internal(format!(
+                RebarError::Internal(format!(
                     "Replacement in '{}' produced invalid UTF-8: {err}",
                     file.rel_path
                 ))
@@ -735,7 +735,7 @@ fn execute_ast_edit(
 
         total_replacements += non_overlapping.len();
         if total_replacements > MAX_REPLACEMENTS {
-            return Err(DevkitError::InvalidInput(format!(
+            return Err(RebarError::InvalidInput(format!(
                 "Rewrite preview reached its limit (max {MAX_REPLACEMENTS} replacements). Narrow path or glob; no changes applied."
             )));
         }
@@ -750,12 +750,12 @@ fn execute_ast_edit(
 
     if !compiled_any_lang {
         if let Some(err_msg) = first_pattern_err {
-            return Err(DevkitError::InvalidInput(err_msg));
+            return Err(RebarError::InvalidInput(err_msg));
         }
     }
 
     if !parse_errors.is_empty() {
-        return Err(DevkitError::InvalidInput(format!(
+        return Err(RebarError::InvalidInput(format!(
             "Incomplete rewrite preview; no changes applied. {}",
             parse_errors.join("; ")
         )));
@@ -864,7 +864,7 @@ fn read_unix_mode(_path: &Path) -> Option<u32> {
 fn commit_planned_edits(
     planned_files: &[PlannedFileEdit],
     cancel: &CancellationToken,
-) -> DevkitResult<(Vec<FileMutation>, Vec<PathBuf>)> {
+) -> RebarResult<(Vec<FileMutation>, Vec<PathBuf>)> {
     let mut staged: Vec<(&PlannedFileEdit, String, PathBuf, Option<u32>)> =
         Vec::with_capacity(planned_files.len());
     for file in planned_files {
@@ -896,7 +896,7 @@ fn commit_planned_edits(
                 }
             }
             if rollback_failures.is_empty() {
-                return Err(DevkitError::Io(std::io::Error::new(
+                return Err(RebarError::Io(std::io::Error::new(
                     write_err.kind(),
                     format!(
                         "Failed writing '{}': {write_err} (rolled back {} earlier file(s)).",
@@ -905,7 +905,7 @@ fn commit_planned_edits(
                     ),
                 )));
             }
-            return Err(DevkitError::Internal(format!(
+            return Err(RebarError::Internal(format!(
                 "Failed writing '{}': {write_err}; rollback failed for modified file(s): {}",
                 file.rel_path,
                 rollback_failures.join(", ")
@@ -939,17 +939,17 @@ fn find_first_parse_error<D: ast_grep_core::Doc>(
     None
 }
 
-fn check_cancelled(cancel: &CancellationToken, tool: &str) -> DevkitResult<()> {
+fn check_cancelled(cancel: &CancellationToken, tool: &str) -> RebarResult<()> {
     if cancel.is_cancelled() {
-        Err(DevkitError::Cancelled(format!("{tool} cancelled.")))
+        Err(RebarError::Cancelled(format!("{tool} cancelled.")))
     } else {
         Ok(())
     }
 }
 
-fn compile_pattern(pat: &str, lang: SupportLang) -> DevkitResult<Pattern> {
+fn compile_pattern(pat: &str, lang: SupportLang) -> RebarResult<Pattern> {
     Pattern::try_new(pat, lang).map_err(|err| {
-        DevkitError::InvalidInput(format!("Invalid AST pattern for {lang:?}: {err}"))
+        RebarError::InvalidInput(format!("Invalid AST pattern for {lang:?}: {err}"))
     })
 }
 
@@ -968,19 +968,19 @@ fn get_or_compile_pattern<'a>(
     }
 }
 
-fn read_source_file(path: &Path, explicit_single: bool) -> DevkitResult<Option<String>> {
+fn read_source_file(path: &Path, explicit_single: bool) -> RebarResult<Option<String>> {
     match fs::read_to_string(path) {
         Ok(content) => Ok(Some(content)),
         Err(err) if !explicit_single && err.kind() == std::io::ErrorKind::InvalidData => Ok(None),
-        Err(err) => Err(DevkitError::Io(err)),
+        Err(err) => Err(RebarError::Io(err)),
     }
 }
 
 /// Parse a user-supplied language identifier or common alias into [`SupportLang`].
-fn parse_lang(raw: &str) -> DevkitResult<SupportLang> {
+fn parse_lang(raw: &str) -> RebarResult<SupportLang> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(DevkitError::InvalidInput(
+        return Err(RebarError::InvalidInput(
             "lang must be non-empty.".to_string(),
         ));
     }
@@ -1024,7 +1024,7 @@ fn parse_lang(raw: &str) -> DevkitResult<SupportLang> {
 
     SupportLang::from_str(trimmed)
         .or_else(|_| SupportLang::from_str(&lower))
-        .map_err(|_| DevkitError::InvalidInput(format!("Unsupported language '{raw}'.")))
+        .map_err(|_| RebarError::InvalidInput(format!("Unsupported language '{raw}'.")))
 }
 
 /// Infer a [`SupportLang`] from a file path via `ast-grep-language` with common alias fallbacks.
@@ -1056,7 +1056,7 @@ fn collect_candidate_files(
     max_files: Option<usize>,
     cancel: &CancellationToken,
     tool_name: &str,
-) -> DevkitResult<Vec<CandidateFile>> {
+) -> RebarResult<Vec<CandidateFile>> {
     let canonical_cwd = fs::canonicalize(cwd).ok();
     let segments: Vec<&str> = raw_path
         .split(';')
@@ -1086,7 +1086,7 @@ fn collect_candidate_files(
                 resolve_against_cwd(cwd, &static_prefix.to_string_lossy())
             };
             if !walk_root.exists() {
-                return Err(DevkitError::NotFound(format!("Path not found: {seg}")));
+                return Err(RebarError::NotFound(format!("Path not found: {seg}")));
             }
             let path_glob = CompiledGlob::new(&path_glob_raw, false)?;
             walk_directory_into(
@@ -1107,9 +1107,9 @@ fn collect_candidate_files(
 
         let meta = fs::metadata(&literal_target).map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
-                DevkitError::NotFound(format!("Path not found: {seg}"))
+                RebarError::NotFound(format!("Path not found: {seg}"))
             } else {
-                DevkitError::Io(err)
+                RebarError::Io(err)
             }
         })?;
 
@@ -1124,7 +1124,7 @@ fn collect_candidate_files(
             let lang = match explicit_lang.or_else(|| infer_lang_from_path(&literal_target)) {
                 Some(l) => l,
                 None => {
-                    return Err(DevkitError::InvalidInput(format!(
+                    return Err(RebarError::InvalidInput(format!(
                         "Unsupported or unrecognized language for '{rel_path}'; specify lang explicitly."
                     )));
                 }
@@ -1140,7 +1140,7 @@ fn collect_candidate_files(
                 });
                 if let Some(limit) = max_files {
                     if files.len() > limit {
-                        return Err(DevkitError::InvalidInput(format!(
+                        return Err(RebarError::InvalidInput(format!(
                             "Rewrite preview reached its limit (max {limit} files). Narrow path or glob; no changes applied."
                         )));
                     }
@@ -1180,7 +1180,7 @@ fn walk_directory_into(
     tool_name: &str,
     seen: &mut HashSet<PathBuf>,
     out: &mut Vec<CandidateFile>,
-) -> DevkitResult<()> {
+) -> RebarResult<()> {
     let mut builder = WalkBuilder::new(walk_root);
     builder
         .hidden(true)
@@ -1250,7 +1250,7 @@ fn walk_directory_into(
 
         if let Some(limit) = max_files {
             if out.len() > limit {
-                return Err(DevkitError::InvalidInput(format!(
+                return Err(RebarError::InvalidInput(format!(
                     "Rewrite preview reached its limit (max {limit} files). Narrow path or glob; no changes applied."
                 )));
             }
@@ -1681,7 +1681,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(grep_err, DevkitError::Cancelled(_)));
+        assert!(matches!(grep_err, RebarError::Cancelled(_)));
 
         let edit_err = run_ast_edit(
             dir.path(),
@@ -1698,7 +1698,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(edit_err, DevkitError::Cancelled(_)));
+        assert!(matches!(edit_err, RebarError::Cancelled(_)));
     }
 
     #[tokio::test]

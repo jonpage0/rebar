@@ -23,13 +23,13 @@ use uuid::Uuid;
 
 use crate::lsp::{LspManager, LSP_READONLY_ACTIONS};
 use crate::stats::{self, StatsRecorder, UsageEvent};
-use crate::types::{ContentItem, DevkitError, DevkitResult, McpTool, ToolResult};
+use crate::types::{ContentItem, RebarError, RebarResult, McpTool, ToolResult};
 use crate::workspace::WorkspaceScope;
 
-pub const SERVER_NAME: &str = "agy-devkit";
+pub const SERVER_NAME: &str = "agy-rebar";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
-pub const SERVER_INSTRUCTIONS: &str = "Use native read_file/edit_file for routine reads and small edits. Use agy-devkit for LSP navigation/impact/renames, AST search/rewrites, persistent Python/JS eval (with await tool.result(\"res_N\") for large saved results), and large/block/multi-file edits via snapshot_read + block_edit. Pass diagnostics: true on edits for instant post-edit LSP checks, and use undo to safely reverse committed multi-file edits. Pass root to snapshot_read for a one-step open+read, or call open_workspace first. Reuse your workspace handle across turns.";
+pub const SERVER_INSTRUCTIONS: &str = "Use native read_file/edit_file for routine reads and small edits. Use agy-rebar for LSP navigation/impact/renames, AST search/rewrites, persistent Python/JS eval (with await tool.result(\"res_N\") for large saved results), and large/block/multi-file edits via snapshot_read + block_edit. Pass diagnostics: true on edits for instant post-edit LSP checks, and use undo to safely reverse committed multi-file edits. Pass root to snapshot_read for a one-step open+read, or call open_workspace first. Reuse your workspace handle across turns.";
 
 const HANDLE_DESCRIPTION: &str =
     "Handle returned by the first snapshot_read or open_workspace in this conversation.";
@@ -42,7 +42,7 @@ fn handle_schema() -> Value {
     })
 }
 
-/// Build the catalog of the 10 core devkit MCP tools.
+/// Build the catalog of the 10 core agy-rebar MCP tools.
 pub fn builtin_catalog() -> Vec<McpTool> {
     let readonly_actions: Vec<Value> = LSP_READONLY_ACTIONS
         .iter()
@@ -451,7 +451,7 @@ impl McpServer {
     }
 
     /// Run the MCP server on process stdin/stdout, handling stdin EOF, SIGINT, and SIGTERM.
-    pub async fn run_stdio(self: Arc<Self>) -> DevkitResult<()> {
+    pub async fn run_stdio(self: Arc<Self>) -> RebarResult<()> {
         let signal_token = self.shutdown_token.clone();
         let signal_task = tokio::spawn(async move {
             wait_for_shutdown_signal().await;
@@ -466,7 +466,7 @@ impl McpServer {
     }
 
     /// Run the MCP JSON-RPC loop over arbitrary async streams (stdin/stdout or in-memory duplex).
-    pub async fn run_io<R, W>(self: Arc<Self>, mut reader: R, writer: W) -> DevkitResult<()>
+    pub async fn run_io<R, W>(self: Arc<Self>, mut reader: R, writer: W) -> RebarResult<()>
     where
         R: AsyncBufRead + Unpin,
         W: AsyncWrite + Unpin + Send + 'static,
@@ -540,13 +540,13 @@ impl McpServer {
                         server.in_flight.lock().await.remove(&req_key);
                         if !server.stopping.load(Ordering::SeqCst) {
                             if let Err(err) = write_response(&out, &response).await {
-                                eprintln!("agy-devkit: failed writing MCP response: {err}");
+                                eprintln!("agy-rebar: failed writing MCP response: {err}");
                             }
                         }
                     });
                 }
                 Err(err) => {
-                    eprintln!("agy-devkit: stdin read error: {err}");
+                    eprintln!("agy-rebar: stdin read error: {err}");
                     break;
                 }
             }
@@ -775,12 +775,12 @@ impl McpServer {
         name: &str,
         arguments: Value,
         cancel: CancellationToken,
-    ) -> DevkitResult<ToolResult> {
+    ) -> RebarResult<ToolResult> {
         let mut args_map = match arguments {
             Value::Object(map) => map,
             Value::Null => Map::new(),
             _ => {
-                return Err(DevkitError::InvalidInput(
+                return Err(RebarError::InvalidInput(
                     "Tool arguments must be a JSON object.".to_string(),
                 ));
             }
@@ -793,7 +793,7 @@ impl McpServer {
 
         let first_read = name == "snapshot_read" && has_root;
         if has_root && (!first_read || has_workspace) {
-            return Err(DevkitError::InvalidInput(
+            return Err(RebarError::InvalidInput(
                 "Use root only for an initial snapshot_read, instead of workspace.".to_string(),
             ));
         }
@@ -803,14 +803,14 @@ impl McpServer {
                 root_val
             } else {
                 if workspace_val.is_some() {
-                    return Err(DevkitError::InvalidInput(
+                    return Err(RebarError::InvalidInput(
                         "Unexpected open_workspace argument: workspace".to_string(),
                     ));
                 }
                 let path = args_map.remove("path");
                 if !args_map.is_empty() {
                     let extra: Vec<&str> = args_map.keys().map(String::as_str).collect();
-                    return Err(DevkitError::InvalidInput(format!(
+                    return Err(RebarError::InvalidInput(format!(
                         "Unexpected open_workspace arguments: {}",
                         extra.join(", ")
                     )));
@@ -819,7 +819,7 @@ impl McpServer {
             };
 
             let Some(directory) = directory_val.as_ref().and_then(Value::as_str) else {
-                return Err(DevkitError::InvalidInput(
+                return Err(RebarError::InvalidInput(
                     "Missing workspace directory.".to_string(),
                 ));
             };
@@ -857,7 +857,7 @@ impl McpServer {
                 if self.stopping.load(Ordering::SeqCst) || cancel.is_cancelled() {
                     drop(guard);
                     scope.close().await;
-                    return Err(DevkitError::Cancelled("Open cancelled.".to_string()));
+                    return Err(RebarError::Cancelled("Open cancelled.".to_string()));
                 }
                 guard.insert(scope_id.clone(), scope);
             }
@@ -871,7 +871,7 @@ impl McpServer {
         }
 
         let Some(workspace_id) = workspace_val.as_ref().and_then(Value::as_str) else {
-            return Err(DevkitError::InvalidInput(
+            return Err(RebarError::InvalidInput(
                 "Pass your existing workspace handle, or start with snapshot_read(root, path) or open_workspace(path)."
                     .to_string(),
             ));
@@ -880,14 +880,14 @@ impl McpServer {
         if name == "close_workspace" {
             if !args_map.is_empty() {
                 let extra: Vec<&str> = args_map.keys().map(String::as_str).collect();
-                return Err(DevkitError::InvalidInput(format!(
+                return Err(RebarError::InvalidInput(format!(
                     "Unexpected close_workspace arguments: {}",
                     extra.join(", ")
                 )));
             }
             let scope = self.scopes.write().await.remove(workspace_id);
             let Some(scope) = scope else {
-                return Err(DevkitError::NotFound(
+                return Err(RebarError::NotFound(
                     "Unknown workspace handle. Use open_workspace; previous kernel state is not available on a new handle."
                         .to_string(),
                 ));
@@ -901,7 +901,7 @@ impl McpServer {
             guard.get(workspace_id).cloned()
         };
         let Some(scope) = scope else {
-            return Err(DevkitError::NotFound(
+            return Err(RebarError::NotFound(
                 "Unknown workspace handle. Use open_workspace; previous kernel state is not available on a new handle."
                     .to_string(),
             ));
@@ -1036,7 +1036,7 @@ mod tests {
             .await;
             assert_eq!(init["id"], req_id);
             assert_eq!(init["result"]["protocolVersion"], expected);
-            assert_eq!(init["result"]["serverInfo"]["name"], "agy-devkit");
+            assert_eq!(init["result"]["serverInfo"]["name"], "agy-rebar");
             assert_eq!(init["result"]["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
             assert_eq!(init["result"]["instructions"], SERVER_INSTRUCTIONS);
             let instructions = init["result"]["instructions"].as_str().unwrap();

@@ -13,7 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-use crate::types::{DevkitError, DevkitResult};
+use crate::types::{RebarError, RebarResult};
 
 /// Default number of items shown inline in a tool preview before truncation.
 pub const DEFAULT_PREVIEW_ITEMS: usize = 50;
@@ -100,7 +100,7 @@ impl ResultStore {
         truncated: bool,
         full_text: &str,
         items: Value,
-    ) -> DevkitResult<ResultMeta> {
+    ) -> RebarResult<ResultMeta> {
         let tool = tool.into();
         let summary = summary.into();
 
@@ -160,11 +160,11 @@ impl ResultStore {
 
     /// Look up metadata for a specific result ID, or the latest saved result when `id` is
     /// `None` or `Some("latest")`.
-    pub fn get(&self, id: Option<&str>) -> DevkitResult<ResultMeta> {
+    pub fn get(&self, id: Option<&str>) -> RebarResult<ResultMeta> {
         let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         match id.map(str::trim) {
             None | Some("") | Some("latest") => inner.results.last().cloned().ok_or_else(|| {
-                DevkitError::NotFound("No stored tool results in this workspace yet.".to_string())
+                RebarError::NotFound("No stored tool results in this workspace yet.".to_string())
             }),
             Some(target_id) => inner
                 .results
@@ -173,7 +173,7 @@ impl ResultStore {
                 .find(|meta| meta.id == target_id)
                 .cloned()
                 .ok_or_else(|| {
-                    DevkitError::NotFound(format!(
+                    RebarError::NotFound(format!(
                         "Result '{target_id}' not found in workspace result store."
                     ))
                 }),
@@ -186,7 +186,7 @@ impl ResultStore {
     ///   `text_path`, inlining `items` only when the JSON file is at most 256 KiB.
     /// - When `query`, `offset`, or `limit` is provided, filters `items` case-insensitively
     ///   and slices `[offset..offset + limit]`.
-    pub fn query_json(&self, args: &ResultQueryArgs) -> DevkitResult<Value> {
+    pub fn query_json(&self, args: &ResultQueryArgs) -> RebarResult<Value> {
         let meta = self.get(args.id.as_deref())?;
 
         if args.query.is_none() && args.offset == 0 && args.limit.is_none() {
@@ -281,9 +281,9 @@ impl ResultStore {
     }
 }
 
-fn write_atomic(target: &Path, bytes: &[u8]) -> DevkitResult<()> {
+fn write_atomic(target: &Path, bytes: &[u8]) -> RebarResult<()> {
     let parent = target.parent().ok_or_else(|| {
-        DevkitError::Internal(format!(
+        RebarError::Internal(format!(
             "Target path has no parent directory: {}",
             target.display()
         ))
@@ -296,11 +296,11 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> DevkitResult<()> {
 
     if let Err(err) = fs::write(&tmp_path, bytes) {
         let _ = fs::remove_file(&tmp_path);
-        return Err(DevkitError::Io(err));
+        return Err(RebarError::Io(err));
     }
     if let Err(err) = fs::rename(&tmp_path, target) {
         let _ = fs::remove_file(&tmp_path);
-        return Err(DevkitError::Io(err));
+        return Err(RebarError::Io(err));
     }
     Ok(())
 }
@@ -325,14 +325,14 @@ mod tests {
 
         // Empty store returns NotFound for latest and explicit IDs.
         assert!(store.list().is_empty());
-        assert!(matches!(store.get(None), Err(DevkitError::NotFound(_))));
+        assert!(matches!(store.get(None), Err(RebarError::NotFound(_))));
         assert!(matches!(
             store.get(Some("latest")),
-            Err(DevkitError::NotFound(_))
+            Err(RebarError::NotFound(_))
         ));
         assert!(matches!(
             store.get(Some("res_1")),
-            Err(DevkitError::NotFound(_))
+            Err(RebarError::NotFound(_))
         ));
 
         let m1 = store

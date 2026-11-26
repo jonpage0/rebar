@@ -13,15 +13,15 @@ use crate::stats::{
     clear_stats, default_stats_file_path, format_stats_report, parse_since_duration,
     summarize_stats, unix_timestamp_secs, CATALOG_TOOLS,
 };
-use crate::types::{DevkitError, DevkitResult};
+use crate::types::{RebarError, RebarResult};
 
-/// Standalone MCP server for persistent eval, LSP navigation/rename, AST search/rewrite,
-/// and snapshot-verified block edits.
+/// Structural Rust reinforcement for Antigravity: persistent eval, LSP navigation/impact/rename,
+/// AST search/rewrite, snapshot-verified block edits, transactional undo, and usage stats.
 #[derive(Parser, Debug)]
 #[command(
-    name = "agy-devkit",
+    name = "agy-rebar",
     version,
-    about = "Standalone MCP server and plugin installer for Antigravity and T3 Code"
+    about = "Standalone Rust MCP server and plugin installer for Antigravity and T3 Code"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -38,7 +38,7 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Install the standalone agy-devkit plugin into detected Antigravity and T3 Code profiles.
+    /// Install the standalone agy-rebar plugin into detected Antigravity and T3 Code profiles.
     Install {
         /// Which targets to install into (default: auto-detect Antigravity + T3 Code).
         #[arg(long, value_enum, default_value_t = TargetFilter::Auto)]
@@ -46,10 +46,10 @@ pub enum Command {
         /// Additional or explicit Antigravity config directory (repeatable, e.g. ~/.gemini/config or .agents).
         #[arg(long = "profile", value_name = "DIR")]
         profiles: Vec<PathBuf>,
-        /// Symlink the current agy-devkit binary instead of copying it (handy during local development).
+        /// Symlink the current agy-rebar binary instead of copying it (handy during local development).
         #[arg(long)]
         symlink: bool,
-        /// Remove legacy standalone `mcpServers.agy-devkit` entries and old `agy-devkit/rules/devkit.md` symlinks.
+        /// Remove legacy `agy-devkit` plugins, standalone `mcpServers` entries, and old rule symlinks.
         #[arg(long)]
         clean_legacy: bool,
         /// Show detected targets and planned actions without modifying any files.
@@ -62,7 +62,7 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Uninstall the agy-devkit plugin from detected Antigravity and T3 Code profiles.
+    /// Uninstall the agy-rebar plugin from detected Antigravity and T3 Code profiles.
     Uninstall {
         /// Which targets to uninstall from (default: auto-detect Antigravity + T3 Code).
         #[arg(long, value_enum, default_value_t = TargetFilter::Auto)]
@@ -88,7 +88,7 @@ pub enum Command {
         /// Delete the local usage ledger file.
         #[arg(long)]
         reset: bool,
-        /// Override the ledger file path (defaults to AGY_DEVKIT_STATS_FILE or <data_local_dir>/agy-devkit/usage.jsonl).
+        /// Override the ledger file path (defaults to AGY_REBAR_STATS_FILE or <data_local_dir>/agy-rebar/usage.jsonl).
         #[arg(long, value_name = "PATH")]
         file: Option<PathBuf>,
         /// Output machine-readable JSON instead of human-readable text.
@@ -226,7 +226,7 @@ pub fn run_doctor() -> DoctorReport {
 /// Format a [`DoctorReport`] for human-readable terminal display.
 pub fn format_doctor_report(report: &DoctorReport) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "agy-devkit {} doctor", report.version);
+    let _ = writeln!(out, "agy-rebar {} doctor", report.version);
     let _ = writeln!(out);
 
     let _ = writeln!(out, "Eval runtimes:");
@@ -280,8 +280,11 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
                 "not installed"
             };
             let mut notes = Vec::new();
+            if profile.legacy_devkit_plugin {
+                notes.push("legacy agy-devkit plugin present");
+            }
             if profile.legacy_mcp_entry {
-                notes.push("legacy mcpServers.agy-devkit present");
+                notes.push("legacy standalone mcpServers entry present");
             }
             if profile.legacy_agents_symlink.is_some() {
                 notes.push("legacy AGENTS.md symlink present");
@@ -309,7 +312,7 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
 }
 
 /// CLI entrypoint called from `main()`.
-pub async fn run() -> DevkitResult<()> {
+pub async fn run() -> RebarResult<()> {
     let cli = Cli::parse();
     match cli.command.unwrap_or(Command::Serve) {
         Command::Serve => {
@@ -385,7 +388,7 @@ pub async fn run() -> DevkitResult<()> {
             json,
         } => {
             let ledger_path = file.or_else(default_stats_file_path).ok_or_else(|| {
-                DevkitError::Internal(
+                RebarError::Internal(
                     "Could not determine local usage ledger path; pass --file <PATH>.".to_string(),
                 )
             })?;
@@ -431,20 +434,20 @@ mod tests {
 
     #[test]
     fn cli_parses_default_serve_doctor_install_uninstall_and_stats() {
-        let default_cli = Cli::parse_from(["agy-devkit"]);
+        let default_cli = Cli::parse_from(["agy-rebar"]);
         assert_eq!(default_cli.command, None);
 
-        let serve_cli = Cli::parse_from(["agy-devkit", "serve"]);
+        let serve_cli = Cli::parse_from(["agy-rebar", "serve"]);
         assert_eq!(serve_cli.command, Some(Command::Serve));
 
-        let doctor_cli = Cli::parse_from(["agy-devkit", "doctor"]);
+        let doctor_cli = Cli::parse_from(["agy-rebar", "doctor"]);
         assert_eq!(doctor_cli.command, Some(Command::Doctor { json: false }));
 
-        let doctor_json = Cli::parse_from(["agy-devkit", "doctor", "--json"]);
+        let doctor_json = Cli::parse_from(["agy-rebar", "doctor", "--json"]);
         assert_eq!(doctor_json.command, Some(Command::Doctor { json: true }));
 
         let install_cli = Cli::parse_from([
-            "agy-devkit",
+            "agy-rebar",
             "install",
             "--target",
             "t3",
@@ -464,7 +467,7 @@ mod tests {
             })
         );
 
-        let uninstall_cli = Cli::parse_from(["agy-devkit", "uninstall", "--dry-run"]);
+        let uninstall_cli = Cli::parse_from(["agy-rebar", "uninstall", "--dry-run"]);
         assert_eq!(
             uninstall_cli.command,
             Some(Command::Uninstall {
@@ -475,7 +478,7 @@ mod tests {
             })
         );
 
-        let stats_default = Cli::parse_from(["agy-devkit", "stats"]);
+        let stats_default = Cli::parse_from(["agy-rebar", "stats"]);
         assert_eq!(
             stats_default.command,
             Some(Command::Stats {
@@ -488,7 +491,7 @@ mod tests {
         );
 
         let stats_flags = Cli::parse_from([
-            "agy-devkit",
+            "agy-rebar",
             "stats",
             "--since",
             "7d",

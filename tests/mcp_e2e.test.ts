@@ -7,7 +7,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
 
 const REPO_ROOT = join(import.meta.dir, '..');
-const BIN = process.env.AGY_DEVKIT_BIN ?? join(REPO_ROOT, 'target/debug/agy-devkit');
+const BIN = process.env.AGY_REBAR_BIN ?? join(REPO_ROOT, 'target/debug/agy-rebar');
 
 type CallToolResult = ReturnType<typeof CallToolResultSchema.parse>;
 
@@ -32,7 +32,7 @@ function buildServerEnv(overrides?: Record<string, string>): Record<string, stri
       env[key] = value;
     }
   }
-  env.AGY_DEVKIT_STATS = '0';
+  env.AGY_REBAR_STATS = '0';
   if (overrides) {
     Object.assign(env, overrides);
   }
@@ -43,8 +43,8 @@ async function withServer(
   run: (ctx: Harness) => Promise<void>,
   options?: { env?: Record<string, string> },
 ) {
-  const cwd = await mkdtemp(join(tmpdir(), 'agy-devkit-e2e-'));
-  const client = new Client({ name: 'agy-devkit-e2e', version: '1' });
+  const cwd = await mkdtemp(join(tmpdir(), 'agy-rebar-e2e-'));
+  const client = new Client({ name: 'agy-rebar-e2e', version: '1' });
   try {
     // Do not inject node_modules/.bin into PATH: verifies the Rust binary discovers
     // the repo's TypeScript 7 `tsc --lsp` automatically via bundled node_modules lookup.
@@ -787,8 +787,8 @@ test('lsp action: impact traces callers, highlights affected test files, and sav
   });
 }, 45_000);
 
-test('records local usage.jsonl telemetry and reports unused tools via agy-devkit stats', async () => {
-  const statsDir = await mkdtemp(join(tmpdir(), 'agy-devkit-stats-e2e-'));
+test('records local usage.jsonl telemetry and reports unused tools via agy-rebar stats', async () => {
+  const statsDir = await mkdtemp(join(tmpdir(), 'agy-rebar-stats-e2e-'));
   const statsFile = join(statsDir, 'usage.jsonl');
   try {
     await withServer(
@@ -802,8 +802,8 @@ test('records local usage.jsonl telemetry and reports unused tools via agy-devki
       },
       {
         env: {
-          AGY_DEVKIT_STATS: '1',
-          AGY_DEVKIT_STATS_FILE: statsFile,
+          AGY_REBAR_STATS: '1',
+          AGY_REBAR_STATS_FILE: statsFile,
         },
       },
     );
@@ -830,7 +830,7 @@ test('records local usage.jsonl telemetry and reports unused tools via agy-devki
     expect(report.ok_calls).toBe(3);
     expect(report.error_calls).toBe(1);
     expect(report.clients).toHaveLength(1);
-    expect(report.clients[0]?.client).toBe('agy-devkit-e2e 1');
+    expect(report.clients[0]?.client).toBe('agy-rebar-e2e 1');
     expect(report.clients[0]?.calls).toBe(4);
     expect(report.workspaces).toHaveLength(1);
     expect(report.workspaces[0]?.calls).toBe(4);
@@ -856,7 +856,7 @@ test('records local usage.jsonl telemetry and reports unused tools via agy-devki
     expect(rendered).toContain('Unused tools (0 calls):');
     expect(rendered).toContain('undo');
     expect(rendered).toContain('Clients:');
-    expect(rendered).toContain('agy-devkit-e2e 1');
+    expect(rendered).toContain('agy-rebar-e2e 1');
 
     const resetProc = Bun.spawnSync([BIN, 'stats', '--file', statsFile, '--reset', '--json'], {
       cwd: REPO_ROOT,

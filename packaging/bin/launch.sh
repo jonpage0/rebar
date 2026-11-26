@@ -1,14 +1,14 @@
 #!/bin/sh
-# Universal POSIX launcher for the agy-devkit Antigravity plugin.
+# Universal POSIX launcher for the agy-rebar Antigravity plugin.
 # Stdout is reserved strictly for MCP JSON-RPC frames; all logs go to stderr.
 set -eu
 
 log() {
-  printf 'agy-devkit: %s\n' "$*" >&2
+  printf 'agy-rebar: %s\n' "$*" >&2
 }
 
 die() {
-  printf 'agy-devkit: error: %s\n' "$*" >&2
+  printf 'agy-rebar: error: %s\n' "$*" >&2
   exit 1
 }
 
@@ -19,7 +19,7 @@ if [ -z "${PLUGIN_ROOT:-}" ]; then
 fi
 
 # 1. Offline bundled binary takes precedence (zero network or PLUGIN_DATA required).
-bundled_bin="${PLUGIN_ROOT}/bin/agy-devkit"
+bundled_bin="${PLUGIN_ROOT}/bin/agy-rebar"
 if [ -f "$bundled_bin" ] && [ -x "$bundled_bin" ]; then
   if [ "$#" -gt 0 ]; then
     exec "$bundled_bin" "$@"
@@ -28,8 +28,8 @@ if [ -f "$bundled_bin" ] && [ -x "$bundled_bin" ]; then
   fi
 fi
 
-# 2. Resolve plugin version from AGY_DEVKIT_VERSION or plugin.json.
-version="${AGY_DEVKIT_VERSION:-}"
+# 2. Resolve plugin version from AGY_REBAR_VERSION or plugin.json.
+version="${AGY_REBAR_VERSION:-}"
 if [ -z "$version" ] && [ -f "${PLUGIN_ROOT}/plugin.json" ]; then
   version=$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${PLUGIN_ROOT}/plugin.json" | head -n 1)
 fi
@@ -40,8 +40,8 @@ case "$version" in
 esac
 
 # 3. Detect host OS and architecture.
-if [ -n "${AGY_DEVKIT_TARGET:-}" ]; then
-  target="$AGY_DEVKIT_TARGET"
+if [ -n "${AGY_REBAR_TARGET:-}" ]; then
+  target="$AGY_REBAR_TARGET"
 else
   uname_s=$(uname -s)
   uname_m=$(uname -m)
@@ -67,16 +67,16 @@ esac
 data_dir="${PLUGIN_DATA:-}"
 if [ -z "$data_dir" ]; then
   if [ -n "${XDG_CACHE_HOME:-}" ]; then
-    data_dir="${XDG_CACHE_HOME}/agy-devkit"
+    data_dir="${XDG_CACHE_HOME}/agy-rebar"
   elif [ -n "${HOME:-}" ]; then
-    data_dir="${HOME}/.cache/agy-devkit"
+    data_dir="${HOME}/.cache/agy-rebar"
   else
     die "PLUGIN_DATA is not set and no fallback cache directory is available"
   fi
 fi
 
 cache_dir="${data_dir}/bin"
-cached_bin="${cache_dir}/agy-devkit-${version}"
+cached_bin="${cache_dir}/agy-rebar-${version}"
 
 if [ -f "$cached_bin" ] && [ -x "$cached_bin" ]; then
   if [ "$#" -gt 0 ]; then
@@ -87,7 +87,7 @@ if [ -f "$cached_bin" ] && [ -x "$cached_bin" ]; then
 fi
 
 # 5. Locate pinned SHA-256 checksum before attempting download.
-asset_name="agy-devkit-${version}-${target}"
+asset_name="agy-rebar-${version}-${target}"
 checksums_file="${PLUGIN_ROOT}/checksums.sha256"
 if [ ! -f "$checksums_file" ]; then
   die "missing ${checksums_file}; install a release universal ZIP, an offline platform ZIP, or place the binary at ${bundled_bin}"
@@ -118,16 +118,16 @@ if [ "${#expected_sha}" -ne 64 ]; then
 fi
 
 # 6. Download binary into a temporary file on the same filesystem as the cache.
-repo="${AGY_DEVKIT_REPO:-jonpage/agy-devkit}"
-if [ -n "${AGY_DEVKIT_RELEASE_BASE_URL:-}" ]; then
-  base_url="${AGY_DEVKIT_RELEASE_BASE_URL%/}"
+repo="${AGY_REBAR_REPO:-jonpage/agy-rebar}"
+if [ -n "${AGY_REBAR_RELEASE_BASE_URL:-}" ]; then
+  base_url="${AGY_REBAR_RELEASE_BASE_URL%/}"
 else
   base_url="https://github.com/${repo}/releases/download/v${version}"
 fi
 download_url="${base_url}/${asset_name}"
 
 mkdir -p -- "$cache_dir"
-tmp_file="${cache_dir}/.agy-devkit-${version}.$$.tmp"
+tmp_file="${cache_dir}/.agy-rebar-${version}.$$.tmp"
 trap 'if [ -n "${tmp_file:-}" ]; then rm -f -- "$tmp_file"; fi' EXIT HUP INT TERM
 
 log "downloading ${asset_name} from ${download_url}"

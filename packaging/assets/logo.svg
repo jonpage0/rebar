@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Agy Devkit">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Agy Rebar">
   <defs>
     <linearGradient id="bg" x1="16" y1="8" x2="112" y2="120" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#1e293b"/>
@@ -6,37 +6,67 @@
       <stop offset="100%" stop-color="#090d16"/>
     </linearGradient>
     <linearGradient id="rim" x1="16" y1="8" x2="112" y2="120" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.45"/>
-      <stop offset="50%" stop-color="#6366f1" stop-opacity="0.25"/>
-      <stop offset="100%" stop-color="#334155" stop-opacity="0.4"/>
+      <stop offset="0%" stop-color="#fb923c" stop-opacity="0.55"/>
+      <stop offset="50%" stop-color="#94a3b8" stop-opacity="0.3"/>
+      <stop offset="100%" stop-color="#ea580c" stop-opacity="0.45"/>
     </linearGradient>
-    <radialGradient id="glow" cx="64" cy="64" r="42" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.32"/>
-      <stop offset="65%" stop-color="#22d3ee" stop-opacity="0.08"/>
+    <radialGradient id="glow" cx="64" cy="64" r="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ea580c" stop-opacity="0.28"/>
+      <stop offset="65%" stop-color="#f97316" stop-opacity="0.06"/>
       <stop offset="100%" stop-color="#0f172a" stop-opacity="0"/>
     </radialGradient>
-    <linearGradient id="code" x1="22" y1="40" x2="106" y2="88" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#22d3ee"/>
-      <stop offset="50%" stop-color="#38bdf8"/>
-      <stop offset="100%" stop-color="#818cf8"/>
+    <linearGradient id="steelH" x1="18" y1="0" x2="110" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#64748b"/>
+      <stop offset="48%" stop-color="#cbd5e1"/>
+      <stop offset="100%" stop-color="#475569"/>
     </linearGradient>
-    <linearGradient id="orbit" x1="20" y1="88" x2="108" y2="40" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.3"/>
-      <stop offset="50%" stop-color="#22d3ee" stop-opacity="0.75"/>
-      <stop offset="100%" stop-color="#fbbf24" stop-opacity="0.9"/>
+    <linearGradient id="steelV" x1="0" y1="18" x2="0" y2="110" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#94a3b8"/>
+      <stop offset="50%" stop-color="#e2e8f0"/>
+      <stop offset="100%" stop-color="#64748b"/>
     </linearGradient>
-    <linearGradient id="spark" x1="64" y1="32" x2="64" y2="96" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#fde68a"/>
-      <stop offset="45%" stop-color="#fbbf24"/>
-      <stop offset="100%" stop-color="#f59e0b"/>
+    <linearGradient id="rustTie" x1="36" y1="36" x2="92" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fdba74"/>
+      <stop offset="45%" stop-color="#f97316"/>
+      <stop offset="100%" stop-color="#c2410c"/>
     </linearGradient>
   </defs>
   <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bg)"/>
   <rect x="5" y="5" width="118" height="118" rx="27" fill="none" stroke="url(#rim)" stroke-width="2"/>
-  <circle cx="64" cy="64" r="42" fill="url(#glow)"/>
-  <ellipse cx="64" cy="64" rx="46" ry="19" transform="rotate(-30 64 64)" fill="none" stroke="url(#orbit)" stroke-width="3.5"/>
-  <path d="M42 40L22 64L42 88M86 40L106 64L86 88" fill="none" stroke="url(#code)" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M64 32Q68 58 86 64Q68 70 64 96Q60 70 42 64Q60 58 64 32Z" fill="url(#spark)"/>
-  <path d="M64 46L71 64L64 82L57 64Z" fill="#fffbeb" fill-opacity="0.45"/>
-  <circle cx="103.8" cy="41" r="4.5" fill="#fbbf24"/>
+  <circle cx="64" cy="64" r="44" fill="url(#glow)"/>
+
+  <!-- Crossed ribbed steel rebar lattice (#) -->
+  <g transform="rotate(-12 64 64)">
+    <!-- Horizontal rebar rods -->
+    <rect x="18" y="38" width="92" height="11" rx="5.5" fill="url(#steelH)"/>
+    <rect x="18" y="79" width="92" height="11" rx="5.5" fill="url(#steelH)"/>
+    <!-- Helical ribs on horizontal rods -->
+    <g stroke="#0f172a" stroke-opacity="0.45" stroke-width="2.2" stroke-linecap="round">
+      <path d="M27 38.5L23 48.5M37 38.5L33 48.5M56 38.5L52 48.5M66 38.5L62 48.5M76 38.5L72 48.5M95 38.5L91 48.5M104 38.5L100 48.5"/>
+      <path d="M27 79.5L23 89.5M37 79.5L33 89.5M56 79.5L52 89.5M66 79.5L62 89.5M76 79.5L72 89.5M95 79.5L91 89.5M104 79.5L100 89.5"/>
+    </g>
+
+    <!-- Vertical rebar rods -->
+    <rect x="38" y="18" width="11" height="92" rx="5.5" fill="url(#steelV)"/>
+    <rect x="79" y="18" width="11" height="92" rx="5.5" fill="url(#steelV)"/>
+    <!-- Helical ribs on vertical rods -->
+    <g stroke="#0f172a" stroke-opacity="0.45" stroke-width="2.2" stroke-linecap="round">
+      <path d="M38.5 27L48.5 23M38.5 36L48.5 32M38.5 57L48.5 53M38.5 67L48.5 63M38.5 76L48.5 72M38.5 96L48.5 92M38.5 104L48.5 100"/>
+      <path d="M79.5 27L89.5 23M79.5 36L89.5 32M79.5 57L89.5 53M79.5 67L89.5 63M79.5 76L89.5 72M79.5 96L89.5 92M79.5 104L89.5 100"/>
+    </g>
+
+    <!-- Oxidized Rust tie-wire lashes at the four rebar joints -->
+    <g stroke="url(#rustTie)" stroke-width="4.5" stroke-linecap="round">
+      <line x1="36" y1="51" x2="51" y2="36"/>
+      <line x1="77" y1="51" x2="92" y2="36"/>
+      <line x1="36" y1="92" x2="51" y2="77"/>
+      <line x1="77" y1="92" x2="92" y2="77"/>
+    </g>
+    <g fill="#fff7ed" fill-opacity="0.7">
+      <circle cx="43.5" cy="43.5" r="2.1"/>
+      <circle cx="84.5" cy="43.5" r="2.1"/>
+      <circle cx="43.5" cy="84.5" r="2.1"/>
+      <circle cx="84.5" cy="84.5" r="2.1"/>
+    </g>
+  </g>
 </svg>

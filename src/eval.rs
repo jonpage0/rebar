@@ -27,7 +27,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::types::{DevkitError, DevkitResult, ToolResult};
+use crate::types::{RebarError, RebarResult, ToolResult};
 
 /// Embedded persistent Python NDJSON worker script (`runners/runner.py`).
 const PYTHON_RUNNER: &str = include_str!("../runners/runner.py");
@@ -133,7 +133,7 @@ pub enum WorkerToHostMessage {
 }
 
 /// Boxed future returned by [`ToolBridge::call_tool`].
-pub type BridgeFuture<'a> = Pin<Box<dyn Future<Output = DevkitResult<ToolResult>> + Send + 'a>>;
+pub type BridgeFuture<'a> = Pin<Box<dyn Future<Output = RebarResult<ToolResult>> + Send + 'a>>;
 
 /// Callback interface allowing an active `eval` cell to invoke read-only workspace tools
 /// (`read`, `ast_grep`, `lsp`) without re-entering the per-workspace execution mutex.
@@ -229,9 +229,9 @@ enum InterruptReason {
 
 enum CellExecution {
     /// Worker remained healthy and can stay cached in [`EvalManager`].
-    Complete(DevkitResult<ToolResult>),
+    Complete(RebarResult<ToolResult>),
     /// Worker exited, crashed, or stopped responding; caller must kill and clear the slot.
-    RestartAndReturn(DevkitResult<ToolResult>),
+    RestartAndReturn(RebarResult<ToolResult>),
 }
 
 struct PendingToolCall<'a> {
@@ -250,7 +250,7 @@ fn start_tool_call<'a>(
 
 async fn poll_any_tool_call<'a>(
     pending: &mut Vec<PendingToolCall<'a>>,
-) -> (String, DevkitResult<ToolResult>) {
+) -> (String, RebarResult<ToolResult>) {
     std::future::poll_fn(|cx| {
         for idx in 0..pending.len() {
             if let Poll::Ready(result) = pending[idx].future.as_mut().poll(cx) {
@@ -282,7 +282,7 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 /// Discover the runtime executable for `language` in workspace `cwd`.
-fn discover_runtime(language: EvalLanguage, cwd: &Path) -> DevkitResult<PathBuf> {
+fn discover_runtime(language: EvalLanguage, cwd: &Path) -> RebarResult<PathBuf> {
     match language {
         EvalLanguage::Py => {
             let local_candidates = [
@@ -301,8 +301,8 @@ fn discover_runtime(language: EvalLanguage, cwd: &Path) -> DevkitResult<PathBuf>
             if let Ok(path) = which::which("python") {
                 return Ok(path);
             }
-            Err(DevkitError::Unavailable(
-                "Python 3 is required for `eval` with `language: \"py\"`. Install Python 3.9+ (or create a `.venv` in the workspace) and run `agy-devkit doctor` to verify."
+            Err(RebarError::Unavailable(
+                "Python 3 is required for `eval` with `language: \"py\"`. Install Python 3.9+ (or create a `.venv` in the workspace) and run `agy-rebar doctor` to verify."
                     .to_string(),
             ))
         }
@@ -313,8 +313,8 @@ fn discover_runtime(language: EvalLanguage, cwd: &Path) -> DevkitResult<PathBuf>
             if let Ok(path) = which::which("node") {
                 return Ok(path);
             }
-            Err(DevkitError::Unavailable(
-                "Bun or Node.js is required for `eval` with `language: \"js\"`. Install Bun (https://bun.sh) or Node.js 20+ and run `agy-devkit doctor` to verify."
+            Err(RebarError::Unavailable(
+                "Bun or Node.js is required for `eval` with `language: \"js\"`. Install Bun (https://bun.sh) or Node.js 20+ and run `agy-rebar doctor` to verify."
                     .to_string(),
             ))
         }
@@ -322,7 +322,7 @@ fn discover_runtime(language: EvalLanguage, cwd: &Path) -> DevkitResult<PathBuf>
 }
 
 /// Materialize the embedded runner script once into `artifacts_dir` and return its path.
-async fn ensure_runner_script(language: EvalLanguage, artifacts_dir: &Path) -> DevkitResult<PathBuf> {
+async fn ensure_runner_script(language: EvalLanguage, artifacts_dir: &Path) -> RebarResult<PathBuf> {
     tokio::fs::create_dir_all(artifacts_dir).await?;
     let (filename, contents) = match language {
         EvalLanguage::Py => ("runner.py", PYTHON_RUNNER),
@@ -366,9 +366,9 @@ fn spawn_stderr_drain(mut stderr: ChildStderr, buf: Arc<std::sync::Mutex<String>
 async fn write_stdin_frame(
     stdin: &mut Option<ChildStdin>,
     msg: &HostToWorkerMessage,
-) -> DevkitResult<()> {
+) -> RebarResult<()> {
     let Some(stdin) = stdin.as_mut() else {
-        return Err(DevkitError::External(
+        return Err(RebarError::External(
             "Eval worker stdin is closed.".to_string(),
         ));
     };
@@ -380,7 +380,7 @@ async fn write_stdin_frame(
 }
 
 enum CancellableWrite {
-    Written(DevkitResult<()>),
+    Written(RebarResult<()>),
     Cancelled,
 }
 
@@ -417,12 +417,12 @@ fn send_sigint(child: &Child) -> bool {
     }
 }
 
-fn resolve_timeout(timeout: Option<f64>) -> DevkitResult<Option<Duration>> {
+fn resolve_timeout(timeout: Option<f64>) -> RebarResult<Option<Duration>> {
     let Some(secs) = timeout else {
         return Ok(None);
     };
     if !secs.is_finite() || secs < 0.0 {
-        return Err(DevkitError::InvalidInput(
+        return Err(RebarError::InvalidInput(
             "eval timeout must be a non-negative finite number of seconds.".to_string(),
         ));
     }
@@ -492,7 +492,7 @@ impl WorkerSession {
         cwd: &Path,
         artifacts_dir: &Path,
         cancel: &CancellationToken,
-    ) -> DevkitResult<Self> {
+    ) -> RebarResult<Self> {
         let runtime = discover_runtime(language, cwd)?;
         let script_path = ensure_runner_script(language, artifacts_dir).await?;
 
@@ -508,7 +508,7 @@ impl WorkerSession {
             .kill_on_drop(true);
 
         let mut child = cmd.spawn().map_err(|err| {
-            DevkitError::External(format!(
+            RebarError::External(format!(
                 "Failed to spawn {} eval worker ({}): {err}",
                 language.label(),
                 runtime.display()
@@ -516,13 +516,13 @@ impl WorkerSession {
         })?;
 
         let stdin = child.stdin.take().ok_or_else(|| {
-            DevkitError::Internal("Eval worker missing piped stdin.".to_string())
+            RebarError::Internal("Eval worker missing piped stdin.".to_string())
         })?;
         let stdout = child.stdout.take().ok_or_else(|| {
-            DevkitError::Internal("Eval worker missing piped stdout.".to_string())
+            RebarError::Internal("Eval worker missing piped stdout.".to_string())
         })?;
         let stderr = child.stderr.take().ok_or_else(|| {
-            DevkitError::Internal("Eval worker missing piped stderr.".to_string())
+            RebarError::Internal("Eval worker missing piped stderr.".to_string())
         })?;
 
         let stderr_buf = Arc::new(std::sync::Mutex::new(String::new()));
@@ -546,7 +546,7 @@ impl WorkerSession {
         Ok(session)
     }
 
-    async fn wait_for_ready(&mut self, cancel: &CancellationToken) -> DevkitResult<()> {
+    async fn wait_for_ready(&mut self, cancel: &CancellationToken) -> RebarResult<()> {
         let deadline = tokio::time::sleep(STARTUP_TIMEOUT);
         tokio::pin!(deadline);
         let mut startup_noise = String::new();
@@ -554,7 +554,7 @@ impl WorkerSession {
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => {
-                    return Err(DevkitError::Cancelled("eval cancelled.".to_string()));
+                    return Err(RebarError::Cancelled("eval cancelled.".to_string()));
                 }
                 _ = &mut deadline => {
                     let stderr_text = self.stderr_snapshot();
@@ -571,7 +571,7 @@ impl WorkerSession {
                         msg.push_str("\nstdout:\n");
                         msg.push_str(startup_noise.trim());
                     }
-                    return Err(DevkitError::External(msg));
+                    return Err(RebarError::External(msg));
                 }
                 line_res = self.stdout_lines.next_line() => {
                     match line_res {
@@ -619,7 +619,7 @@ impl WorkerSession {
                                 msg.push_str("\nstdout:\n");
                                 msg.push_str(startup_noise.trim());
                             }
-                            return Err(DevkitError::External(msg));
+                            return Err(RebarError::External(msg));
                         }
                         Err(err) => {
                             let stderr_text = self.stderr_snapshot();
@@ -631,7 +631,7 @@ impl WorkerSession {
                                 msg.push_str("\nstderr:\n");
                                 msg.push_str(stderr_text.trim());
                             }
-                            return Err(DevkitError::External(msg));
+                            return Err(RebarError::External(msg));
                         }
                     }
                 }
@@ -668,7 +668,7 @@ impl WorkerSession {
         captured_stderr: &str,
         protocol_noise: &str,
         detail: Option<&str>,
-    ) -> DevkitError {
+    ) -> RebarError {
         let status = tokio::time::timeout(Duration::from_millis(500), self.child.wait())
             .await
             .ok()
@@ -701,7 +701,7 @@ impl WorkerSession {
         if !protocol_noise.trim().is_empty() {
             parts.push(format!("worker stdout:\n{}", protocol_noise.trim()));
         }
-        DevkitError::External(parts.join("\n"))
+        RebarError::External(parts.join("\n"))
     }
 
     async fn execute_cell(
@@ -945,7 +945,7 @@ impl WorkerSession {
 
         match reason {
             InterruptReason::Cancelled => {
-                let res = Err(DevkitError::Cancelled("eval cancelled.".to_string()));
+                let res = Err(RebarError::Cancelled("eval cancelled.".to_string()));
                 if worker_alive {
                     CellExecution::Complete(res)
                 } else {
@@ -1010,9 +1010,9 @@ pub async fn run_eval(
     args: EvalArgs,
     bridge: &dyn ToolBridge,
     cancel: CancellationToken,
-) -> DevkitResult<ToolResult> {
+) -> RebarResult<ToolResult> {
     if cancel.is_cancelled() {
-        return Err(DevkitError::Cancelled("eval cancelled.".to_string()));
+        return Err(RebarError::Cancelled("eval cancelled.".to_string()));
     }
 
     let timeout = resolve_timeout(args.timeout)?;
@@ -1020,13 +1020,13 @@ pub async fn run_eval(
     let mut guard = tokio::select! {
         biased;
         _ = cancel.cancelled() => {
-            return Err(DevkitError::Cancelled("eval cancelled.".to_string()));
+            return Err(RebarError::Cancelled("eval cancelled.".to_string()));
         }
         guard = slot.lock() => guard,
     };
 
     if cancel.is_cancelled() {
-        return Err(DevkitError::Cancelled("eval cancelled.".to_string()));
+        return Err(RebarError::Cancelled("eval cancelled.".to_string()));
     }
 
     if args.reset {
@@ -1066,7 +1066,7 @@ pub async fn run_eval(
             if let Some(dead) = guard.take() {
                 dead.force_kill().await;
             }
-            return Err(DevkitError::Cancelled("eval cancelled.".to_string()));
+            return Err(RebarError::Cancelled("eval cancelled.".to_string()));
         }
         CancellableWrite::Written(Ok(())) => {}
         CancellableWrite::Written(Err(send_err)) => {
@@ -1086,14 +1086,14 @@ pub async fn run_eval(
                         if let Some(dead) = guard.take() {
                             dead.force_kill().await;
                         }
-                        return Err(DevkitError::Cancelled("eval cancelled.".to_string()));
+                        return Err(RebarError::Cancelled("eval cancelled.".to_string()));
                     }
                     CancellableWrite::Written(Ok(())) => {}
                     CancellableWrite::Written(Err(err)) => {
                         if let Some(dead) = guard.take() {
                             dead.force_kill().await;
                         }
-                        return Err(DevkitError::External(format!(
+                        return Err(RebarError::External(format!(
                             "Failed sending eval cell to {} worker: {err}",
                             args.language.label()
                         )));
@@ -1103,7 +1103,7 @@ pub async fn run_eval(
                 if let Some(dead) = guard.take() {
                     dead.force_kill().await;
                 }
-                return Err(DevkitError::External(format!(
+                return Err(RebarError::External(format!(
                     "Failed sending eval cell to {} worker: {send_err}",
                     args.language.label()
                 )));
@@ -1145,7 +1145,7 @@ mod tests {
             _cancel: CancellationToken,
         ) -> BridgeFuture<'a> {
             let msg = format!("Unexpected tool call: {name}");
-            Box::pin(async move { Err(DevkitError::InvalidInput(msg)) })
+            Box::pin(async move { Err(RebarError::InvalidInput(msg)) })
         }
     }
 
@@ -1178,17 +1178,17 @@ mod tests {
                     "lsp" => Ok(ToolResult::text("usage.ts:2:24 count(41)")),
                     "read" | "snapshot_read" => {
                         if args.get("path").and_then(Value::as_str) == Some("missing.ts") {
-                            return Err(DevkitError::NotFound("ENOENT: missing.ts".to_string()));
+                            return Err(RebarError::NotFound("ENOENT: missing.ts".to_string()));
                         }
                         if args.get("path").and_then(Value::as_str) == Some("hang.ts") {
                             cancel.cancelled().await;
-                            return Err(DevkitError::Cancelled("mock read cancelled".to_string()));
+                            return Err(RebarError::Cancelled("mock read cancelled".to_string()));
                         }
                         tokio::time::sleep(Duration::from_millis(40)).await;
                         Ok(ToolResult::text("slow-read"))
                     }
                     "ast_grep" => Ok(ToolResult::text("fast-ast")),
-                    other => Err(DevkitError::InvalidInput(format!(
+                    other => Err(RebarError::InvalidInput(format!(
                         "Unexpected tool: {other}"
                     ))),
                 }
@@ -1347,7 +1347,7 @@ mod tests {
             code: &str,
             reset: bool,
             timeout: Option<f64>,
-        ) -> DevkitResult<ToolResult> {
+        ) -> RebarResult<ToolResult> {
             run_eval(
                 self.manager,
                 self.cwd,
@@ -1626,7 +1626,7 @@ print(miss.isError, a.text + '|' + b.text);
         )
         .await
         .unwrap_err();
-        assert!(matches!(cancel_err, DevkitError::Cancelled(_)));
+        assert!(matches!(cancel_err, RebarError::Cancelled(_)));
 
         if discover_runtime(EvalLanguage::Py, cwd_dir.path()).is_ok() {
             cell.eval(EvalLanguage::Py, "keep_py = 123", false, None)
@@ -1657,7 +1657,7 @@ print(miss.isError, a.text + '|' + b.text);
             let crashed = cell
                 .eval(EvalLanguage::Py, "import os; os._exit(1)", false, None)
                 .await;
-            assert!(matches!(crashed, Err(DevkitError::External(_))));
+            assert!(matches!(crashed, Err(RebarError::External(_))));
 
             let respawned = cell
                 .eval(EvalLanguage::Py, "print(2 + 2)", false, None)

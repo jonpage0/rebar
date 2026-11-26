@@ -13,7 +13,7 @@ use crate::eval::{self, BridgeFuture, EvalArgs, EvalManager, ToolBridge};
 use crate::journal::{EditJournal, FileMutation, UndoArgs};
 use crate::lsp::{self, LspArgs, LspManager, LspRenameArgs};
 use crate::results::{ResultQueryArgs, ResultStore};
-use crate::types::{ContentItem, DevkitError, DevkitResult, ToolResult};
+use crate::types::{ContentItem, RebarError, RebarResult, ToolResult};
 
 /// Shared per-workspace state accessible both to serialized tool calls and to
 /// in-cell `eval` bridge invocations (`tool.snapshot_read` / `tool.read`,
@@ -72,26 +72,26 @@ pub struct WorkspaceScope {
 
 impl WorkspaceScope {
     /// Open a new workspace handle for an absolute directory path.
-    pub async fn open(path: &str, lsp_manager: Arc<LspManager>) -> DevkitResult<Self> {
+    pub async fn open(path: &str, lsp_manager: Arc<LspManager>) -> RebarResult<Self> {
         let raw_path = Path::new(path);
         if !raw_path.is_absolute() {
-            return Err(DevkitError::InvalidInput(
+            return Err(RebarError::InvalidInput(
                 "Use the absolute workspace directory.".to_string(),
             ));
         }
 
         let cwd = tokio::fs::canonicalize(raw_path).await.map_err(|err| {
-            DevkitError::NotFound(format!("Cannot open workspace '{path}': {err}"))
+            RebarError::NotFound(format!("Cannot open workspace '{path}': {err}"))
         })?;
         let meta = tokio::fs::metadata(&cwd).await?;
         if !meta.is_dir() {
-            return Err(DevkitError::InvalidInput(
+            return Err(RebarError::InvalidInput(
                 "Workspace is not a directory.".to_string(),
             ));
         }
 
         let id = Uuid::new_v4().to_string();
-        let artifacts_dir = std::env::temp_dir().join(format!("agy-devkit-{id}"));
+        let artifacts_dir = std::env::temp_dir().join(format!("agy-rebar-{id}"));
         tokio::fs::create_dir_all(&artifacts_dir).await?;
 
         let results = ResultStore::new(artifacts_dir.clone());
@@ -132,19 +132,19 @@ impl WorkspaceScope {
         name: &str,
         args: Value,
         request_cancel: CancellationToken,
-    ) -> DevkitResult<ToolResult> {
+    ) -> RebarResult<ToolResult> {
         let (combined, _guard) = combine_tokens(self.state.cancel.clone(), request_cancel);
 
         let _exec_guard = tokio::select! {
             biased;
             _ = combined.cancelled() => {
-                return Err(DevkitError::Cancelled("Tool call cancelled.".to_string()));
+                return Err(RebarError::Cancelled("Tool call cancelled.".to_string()));
             }
             guard = self.exec_lock.lock() => guard,
         };
 
         if combined.is_cancelled() {
-            return Err(DevkitError::Cancelled("Tool call cancelled.".to_string()));
+            return Err(RebarError::Cancelled("Tool call cancelled.".to_string()));
         }
 
         dispatch_tool(&self.state, name, args, combined).await
@@ -159,7 +159,7 @@ impl WorkspaceScope {
         if let Err(err) = tokio::fs::remove_dir_all(&self.state.artifacts_dir).await {
             if err.kind() != std::io::ErrorKind::NotFound {
                 eprintln!(
-                    "agy-devkit: failed to clean up artifacts dir {}: {err}",
+                    "agy-rebar: failed to clean up artifacts dir {}: {err}",
                     self.state.artifacts_dir.display()
                 );
             }
@@ -216,17 +216,17 @@ async fn dispatch_bridge_tool(
     name: &str,
     args: Value,
     cancel: CancellationToken,
-) -> DevkitResult<ToolResult> {
+) -> RebarResult<ToolResult> {
     match name {
         "snapshot_read" | "read" => {
             let parsed: ReadArgs = serde_json::from_value(args).map_err(|e| {
-                DevkitError::InvalidInput(format!("Invalid snapshot_read arguments: {e}"))
+                RebarError::InvalidInput(format!("Invalid snapshot_read arguments: {e}"))
             })?;
             edit::run_read(&state.cwd, &state.edit_store, parsed, cancel).await
         }
         "ast_grep" => {
             let parsed: AstGrepArgs = serde_json::from_value(args).map_err(|e| {
-                DevkitError::InvalidInput(format!("Invalid ast_grep arguments: {e}"))
+                RebarError::InvalidInput(format!("Invalid ast_grep arguments: {e}"))
             })?;
             let mut outcome = ast::run_ast_grep_detailed(&state.cwd, parsed, cancel).await?;
             if outcome.total > 0 {
@@ -248,13 +248,13 @@ async fn dispatch_bridge_tool(
             // with extra fields like `new_name` or `apply` always report read-only.
             if let Some(action) = args.get("action").and_then(Value::as_str) {
                 if !lsp::is_readonly_action(action) {
-                    return Err(DevkitError::InvalidInput(format!(
+                    return Err(RebarError::InvalidInput(format!(
                         "The lsp tool is read-only; action '{action}' is not allowed. Use lsp_rename for symbol renames."
                     )));
                 }
             }
             let parsed: LspArgs = serde_json::from_value(args)
-                .map_err(|e| DevkitError::InvalidInput(format!("Invalid lsp arguments: {e}")))?;
+                .map_err(|e| RebarError::InvalidInput(format!("Invalid lsp arguments: {e}")))?;
             let mut detailed =
                 lsp::run_lsp_detailed(&state.lsp_manager, &state.cwd, parsed, cancel).await?;
             if let Some((summary, total, shown, truncated, full_text, items)) = detailed
@@ -279,7 +279,7 @@ async fn dispatch_bridge_tool(
                 ResultQueryArgs::default()
             } else {
                 serde_json::from_value(args).map_err(|e| {
-                    DevkitError::InvalidInput(format!("Invalid result arguments: {e}"))
+                    RebarError::InvalidInput(format!("Invalid result arguments: {e}"))
                 })?
             };
             let val = state.results.query_json(&parsed)?;
@@ -290,12 +290,12 @@ async fn dispatch_bridge_tool(
                 Value::Null => {}
                 Value::Object(ref map) if map.is_empty() => {}
                 Value::Object(_) => {
-                    return Err(DevkitError::InvalidInput(
+                    return Err(RebarError::InvalidInput(
                         "results takes no arguments.".to_string(),
                     ));
                 }
                 _ => {
-                    return Err(DevkitError::InvalidInput(
+                    return Err(RebarError::InvalidInput(
                         "Invalid results arguments: expected empty object.".to_string(),
                     ));
                 }
@@ -303,7 +303,7 @@ async fn dispatch_bridge_tool(
             let list = state.results.list();
             Ok(ToolResult::text(serde_json::to_string(&list)?))
         }
-        _ => Err(DevkitError::InvalidInput(format!(
+        _ => Err(RebarError::InvalidInput(format!(
             "Tool '{name}' is not available inside eval cells (allowed: snapshot_read, read, ast_grep, lsp, result, results)."
         ))),
     }
@@ -315,14 +315,14 @@ async fn dispatch_tool(
     name: &str,
     args: Value,
     cancel: CancellationToken,
-) -> DevkitResult<ToolResult> {
+) -> RebarResult<ToolResult> {
     match name {
         "snapshot_read" | "ast_grep" | "lsp" => {
             dispatch_bridge_tool(state, name, args, cancel).await
         }
         "block_edit" => {
             let parsed: EditArgs = serde_json::from_value(args).map_err(|e| {
-                DevkitError::InvalidInput(format!("Invalid block_edit arguments: {e}"))
+                RebarError::InvalidInput(format!("Invalid block_edit arguments: {e}"))
             })?;
             let want_diag = parsed.diagnostics;
             let mut outcome =
@@ -360,7 +360,7 @@ async fn dispatch_tool(
         }
         "ast_edit" => {
             let parsed: AstEditArgs = serde_json::from_value(args).map_err(|e| {
-                DevkitError::InvalidInput(format!("Invalid ast_edit arguments: {e}"))
+                RebarError::InvalidInput(format!("Invalid ast_edit arguments: {e}"))
             })?;
             let apply = parsed.apply;
             let want_diag = parsed.apply && parsed.diagnostics;
@@ -415,7 +415,7 @@ async fn dispatch_tool(
         }
         "lsp_rename" => {
             let parsed: LspRenameArgs = serde_json::from_value(args).map_err(|e| {
-                DevkitError::InvalidInput(format!("Invalid lsp_rename arguments: {e}"))
+                RebarError::InvalidInput(format!("Invalid lsp_rename arguments: {e}"))
             })?;
             let apply = parsed.apply;
             let tx_summary = format!("rename `{}` -> `{}`", parsed.symbol, parsed.new_name);
@@ -446,13 +446,13 @@ async fn dispatch_tool(
         }
         "undo" => {
             if cancel.is_cancelled() {
-                return Err(DevkitError::Cancelled("undo cancelled.".to_string()));
+                return Err(RebarError::Cancelled("undo cancelled.".to_string()));
             }
             let parsed: UndoArgs = if args.is_null() {
                 UndoArgs::default()
             } else {
                 serde_json::from_value(args).map_err(|e| {
-                    DevkitError::InvalidInput(format!("Invalid undo arguments: {e}"))
+                    RebarError::InvalidInput(format!("Invalid undo arguments: {e}"))
                 })?
             };
             let outcome = state.journal.undo(&state.cwd, &parsed)?;
@@ -475,7 +475,7 @@ async fn dispatch_tool(
         }
         "eval" => {
             let parsed: EvalArgs = serde_json::from_value(args)
-                .map_err(|e| DevkitError::InvalidInput(format!("Invalid eval arguments: {e}")))?;
+                .map_err(|e| RebarError::InvalidInput(format!("Invalid eval arguments: {e}")))?;
             let bridge = WorkspaceToolBridge {
                 state: Arc::clone(state),
             };
@@ -489,7 +489,7 @@ async fn dispatch_tool(
             )
             .await
         }
-        _ => Err(DevkitError::InvalidInput(format!("Unknown tool: {name}"))),
+        _ => Err(RebarError::InvalidInput(format!("Unknown tool: {name}"))),
     }
 }
 

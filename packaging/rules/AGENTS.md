@@ -1,6 +1,6 @@
-## Coding with agy-devkit
+## Coding with agy-rebar
 
-Use Antigravity's native `read_file`, `edit_file`, and `write_file` for everyday reads, small targeted edits, and creating new files. Use the devkit MCP server (`agy-devkit` in a direct install, `agy-devkit_tools` in a plugin install) for semantic code intelligence, structural refactors, persistent execution, and large/block/multi-file edits below.
+Use Antigravity's native `read_file`, `edit_file`, and `write_file` for everyday reads, small targeted edits, and creating new files. Use the `agy-rebar` MCP server (`agy-rebar` in a direct install, `agy-rebar_tools` in a plugin install) for semantic code intelligence, structural refactors, persistent execution, and large/block/multi-file edits below.
 
 Start with `snapshot_read` passing `root` (absolute project directory) and `path` to open a workspace and read together, or call `open_workspace` when starting with another tool. Reuse the returned `workspace` handle across turns in this conversation; after a server restart, open a fresh handle and redo any setup the task relies on.
 
@@ -14,4 +14,4 @@ Start with `snapshot_read` passing `root` (absolute project directory) and `path
 - **Searchable result handles (`res_N`):** Large `ast_grep` and `lsp` results return a concise preview plus a `res_N` handle; inspect, filter, or group the complete dataset inside `eval` via `await tool.result("res_N")` or `await tool.results()` without rerunning or flooding context.
 - **Computational exploration:** Use `eval` (`py` or `js`) for persistent stateful exploration where variables survive across calls instead of writing throwaway scripts. Cells can await `tool.lsp`, `tool.ast_grep`, `tool.snapshot_read` (or `tool.read`), `tool.result`, and `tool.results` on the same workspace. Use the normal terminal for builds, tests, and project commands.
 
-If a required tool is unavailable (for example, no language server supports the file or no `python3`/`bun`/`node` runtime is installed for `eval`), say what failed and use a suitable fallback; `agy-devkit doctor` reports detected language servers and eval runtimes. A permission denial is not a reason to retry the same operation through a different tool. Close the workspace when you no longer need its kernel state or edit snapshots, not at the end of every turn.
+If a required tool is unavailable (for example, no language server supports the file or no `python3`/`bun`/`node` runtime is installed for `eval`), say what failed and use a suitable fallback; `agy-rebar doctor` reports detected language servers and eval runtimes. A permission denial is not a reason to retry the same operation through a different tool. Close the workspace when you no longer need its kernel state or edit snapshots, not at the end of every turn.

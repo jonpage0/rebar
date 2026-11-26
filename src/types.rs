@@ -119,7 +119,7 @@ impl McpTool {
 
 /// Unified error type shared across MCP, workspace, CLI, and tool modules.
 #[derive(Debug, thiserror::Error)]
-pub enum DevkitError {
+pub enum RebarError {
     #[error("{0}")]
     InvalidInput(String),
 
@@ -148,4 +148,4 @@ pub enum DevkitError {
     Internal(String),
 }
 
-pub type DevkitResult<T> = Result<T, DevkitError>;
+pub type RebarResult<T> = Result<T, RebarError>;

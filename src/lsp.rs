@@ -29,7 +29,7 @@ use tokio::sync::{oneshot, Mutex, Notify, RwLock};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::types::{DevkitError, DevkitResult, ToolResult};
+use crate::types::{RebarError, RebarResult, ToolResult};
 
 /// Read-only actions exposed by the `lsp` tool (used for MCP `tools/list` and runtime enforcement).
 pub const LSP_READONLY_ACTIONS: &[&str] = &[
@@ -451,7 +451,7 @@ async fn discover_candidates(
             }
             let bundled_bin_dirs = collect_bundled_node_bin_dirs();
 
-            let ts_ls_init = json!({ "hostInfo": "agy-devkit" });
+            let ts_ls_init = json!({ "hostInfo": "agy-rebar" });
 
             // 1. Project-local binaries first.
             for bin_dir in &local_bin_dirs {
@@ -493,7 +493,7 @@ async fn discover_candidates(
                 );
             }
 
-            // 3. Fallback: agy-devkit's own bundled node_modules/.bin (e.g. TS 7 `tsc`).
+            // 3. Fallback: agy-rebar's own bundled node_modules/.bin (e.g. TS 7 `tsc`).
             for bin_dir in &bundled_bin_dirs {
                 if let Some(p) = find_local_executable(bin_dir, "tsgo") {
                     push_unique("tsgo", p, &["--lsp", "--stdio"], json!({}), json!({}));
@@ -675,18 +675,18 @@ async fn read_lsp_frame<R: AsyncBufRead + Unpin>(reader: &mut R) -> std::io::Res
     }
 }
 
-async fn write_json_message(writer: &Arc<Mutex<ChildStdin>>, message: &Value) -> DevkitResult<()> {
+async fn write_json_message(writer: &Arc<Mutex<ChildStdin>>, message: &Value) -> RebarResult<()> {
     let body = serde_json::to_vec(message)?;
     let frame = encode_lsp_frame(&body);
     let mut guard = writer.lock().await;
     guard
         .write_all(&frame)
         .await
-        .map_err(|err| DevkitError::External(format!("Failed writing to LSP stdin: {err}")))?;
+        .map_err(|err| RebarError::External(format!("Failed writing to LSP stdin: {err}")))?;
     guard
         .flush()
         .await
-        .map_err(|err| DevkitError::External(format!("Failed flushing LSP stdin: {err}")))?;
+        .map_err(|err| RebarError::External(format!("Failed flushing LSP stdin: {err}")))?;
     Ok(())
 }
 
@@ -827,7 +827,7 @@ impl LspClient {
         root_dir: &Path,
         family: LanguageFamily,
         cancel: &CancellationToken,
-    ) -> DevkitResult<Arc<Self>> {
+    ) -> RebarResult<Arc<Self>> {
         let mut child = Command::new(&candidate.command)
             .args(&candidate.args)
             .current_dir(root_dir)
@@ -837,7 +837,7 @@ impl LspClient {
             .kill_on_drop(true)
             .spawn()
             .map_err(|err| {
-                DevkitError::Unavailable(format!(
+                RebarError::Unavailable(format!(
                     "Failed to spawn LSP server '{}' ({}): {err}",
                     candidate.server_id,
                     candidate.command.display()
@@ -845,10 +845,10 @@ impl LspClient {
             })?;
 
         let stdin = child.stdin.take().ok_or_else(|| {
-            DevkitError::Internal("LSP child stdin pipe was not captured.".to_string())
+            RebarError::Internal("LSP child stdin pipe was not captured.".to_string())
         })?;
         let stdout = child.stdout.take().ok_or_else(|| {
-            DevkitError::Internal("LSP child stdout pipe was not captured.".to_string())
+            RebarError::Internal("LSP child stdout pipe was not captured.".to_string())
         })?;
         let stderr = child.stderr.take();
 
@@ -1140,7 +1140,7 @@ impl LspClient {
         self.alive.load(Ordering::Acquire)
     }
 
-    async fn notify(&self, method: &str, params: Value) -> DevkitResult<()> {
+    async fn notify(&self, method: &str, params: Value) -> RebarResult<()> {
         let msg = json!({
             "jsonrpc": "2.0",
             "method": method,
@@ -1155,9 +1155,9 @@ impl LspClient {
         params: Value,
         timeout: Duration,
         cancel: &CancellationToken,
-    ) -> Result<Result<Value, RpcError>, DevkitError> {
+    ) -> Result<Result<Value, RpcError>, RebarError> {
         if cancel.is_cancelled() {
-            return Err(DevkitError::Cancelled(format!("LSP '{method}' cancelled.")));
+            return Err(RebarError::Cancelled(format!("LSP '{method}' cancelled.")));
         }
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -1167,7 +1167,7 @@ impl LspClient {
             if !self.is_alive() {
                 drop(pending_guard);
                 let tail = self.stderr_tail.lock().await.trim().to_string();
-                return Err(DevkitError::External(if tail.is_empty() {
+                return Err(RebarError::External(if tail.is_empty() {
                     format!("LSP server '{}' is no longer running.", self.server_id)
                 } else {
                     format!("LSP server '{}' exited: {tail}", self.server_id)
@@ -1193,12 +1193,12 @@ impl LspClient {
             _ = cancel.cancelled() => {
                 self.pending.lock().await.remove(&id);
                 let _ = self.notify("$/cancelRequest", json!({ "id": id })).await;
-                Err(DevkitError::Cancelled(format!("LSP '{method}' cancelled.")))
+                Err(RebarError::Cancelled(format!("LSP '{method}' cancelled.")))
             }
             res = rx => {
                 match res {
                     Ok(rpc_res) => Ok(rpc_res),
-                    Err(_) => Err(DevkitError::External(format!(
+                    Err(_) => Err(RebarError::External(format!(
                         "LSP server '{}' closed while handling '{method}'.",
                         self.server_id
                     ))),
@@ -1207,7 +1207,7 @@ impl LspClient {
             _ = tokio::time::sleep(timeout) => {
                 self.pending.lock().await.remove(&id);
                 let _ = self.notify("$/cancelRequest", json!({ "id": id })).await;
-                Err(DevkitError::External(format!(
+                Err(RebarError::External(format!(
                     "LSP request '{method}' on '{}' timed out after {}s.",
                     self.server_id,
                     timeout.as_secs()
@@ -1222,7 +1222,7 @@ impl LspClient {
         params: Value,
         timeout: Duration,
         cancel: &CancellationToken,
-    ) -> DevkitResult<Value> {
+    ) -> RebarResult<Value> {
         let mut attempts = 0;
         loop {
             attempts += 1;
@@ -1233,13 +1233,13 @@ impl LspClient {
                 {
                     tokio::select! {
                         _ = cancel.cancelled() => {
-                            return Err(DevkitError::Cancelled(format!("LSP '{method}' cancelled.")));
+                            return Err(RebarError::Cancelled(format!("LSP '{method}' cancelled.")));
                         }
                         _ = tokio::time::sleep(Duration::from_millis(150)) => {}
                     }
                 }
                 Err(rpc_err) => {
-                    return Err(DevkitError::External(format!(
+                    return Err(RebarError::External(format!(
                         "{} ({}): {}",
                         self.server_id, method, rpc_err
                     )));
@@ -1308,12 +1308,12 @@ impl LspClient {
         file_path: &Path,
         language_id: &str,
         force_republish: bool,
-    ) -> DevkitResult<(Url, i32, bool)> {
+    ) -> RebarResult<(Url, i32, bool)> {
         let content = tokio::fs::read_to_string(file_path).await.map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
-                DevkitError::NotFound(format!("File not found: {}", file_path.display()))
+                RebarError::NotFound(format!("File not found: {}", file_path.display()))
             } else {
-                DevkitError::Io(err)
+                RebarError::Io(err)
             }
         })?;
         self.sync_file_content(file_path, language_id, &content, force_republish)
@@ -1327,7 +1327,7 @@ impl LspClient {
         language_id: &str,
         content: &str,
         force_republish: bool,
-    ) -> DevkitResult<(Url, i32, bool)> {
+    ) -> RebarResult<(Url, i32, bool)> {
         let uri = path_to_url(file_path)?;
         let key = uri_norm_key(&uri);
         let hash = sha256_bytes(content);
@@ -1490,7 +1490,7 @@ impl LspClient {
         expected_version: i32,
         min_revision: u64,
         cancel: &CancellationToken,
-    ) -> DevkitResult<Vec<Diagnostic>> {
+    ) -> RebarResult<Vec<Diagnostic>> {
         let key = uri_norm_key(uri);
 
         // Prefer LSP 3.17 pull diagnostics when advertised (e.g. TypeScript 7 `tsc --lsp` / `tsgo`).
@@ -1502,7 +1502,7 @@ impl LspClient {
             let mut pull_fallback = false;
             loop {
                 if cancel.is_cancelled() {
-                    return Err(DevkitError::Cancelled("diagnostics cancelled.".to_string()));
+                    return Err(RebarError::Cancelled("diagnostics cancelled.".to_string()));
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
@@ -1557,7 +1557,7 @@ impl LspClient {
                     Err(rpc_err) if rpc_err.should_retrigger_diagnostic_pull() => {
                         tokio::select! {
                             _ = cancel.cancelled() => {
-                                return Err(DevkitError::Cancelled("diagnostics cancelled.".to_string()));
+                                return Err(RebarError::Cancelled("diagnostics cancelled.".to_string()));
                             }
                             _ = tokio::time::sleep(Duration::from_millis(200)) => {}
                         }
@@ -1567,7 +1567,7 @@ impl LspClient {
                         break;
                     }
                     Err(rpc_err) => {
-                        return Err(DevkitError::External(format!(
+                        return Err(RebarError::External(format!(
                             "{} (textDocument/diagnostic): {rpc_err}",
                             self.server_id
                         )));
@@ -1594,7 +1594,7 @@ impl LspClient {
 
         loop {
             if cancel.is_cancelled() {
-                return Err(DevkitError::Cancelled("diagnostics cancelled.".to_string()));
+                return Err(RebarError::Cancelled("diagnostics cancelled.".to_string()));
             }
 
             let notified = self.diagnostics_notify.notified();
@@ -1653,7 +1653,7 @@ impl LspClient {
 
             tokio::select! {
                 _ = cancel.cancelled() => {
-                    return Err(DevkitError::Cancelled("diagnostics cancelled.".to_string()));
+                    return Err(RebarError::Cancelled("diagnostics cancelled.".to_string()));
                 }
                 _ = &mut notified => {}
                 _ = tokio::time::sleep(sleep_dur) => {}
@@ -1938,9 +1938,9 @@ impl LspManager {
         root_dir: &Path,
         cwd: &Path,
         cancel: &CancellationToken,
-    ) -> DevkitResult<Arc<LspClient>> {
+    ) -> RebarResult<Arc<LspClient>> {
         if self.shutting_down.load(Ordering::Acquire) {
-            return Err(DevkitError::Cancelled(
+            return Err(RebarError::Cancelled(
                 "LSP manager is shutting down.".to_string(),
             ));
         }
@@ -1966,7 +1966,7 @@ impl LspManager {
         let _guard = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                return Err(DevkitError::Cancelled(
+                return Err(RebarError::Cancelled(
                     "LSP server startup cancelled.".to_string(),
                 ));
             }
@@ -1974,7 +1974,7 @@ impl LspManager {
         };
 
         if self.shutting_down.load(Ordering::Acquire) {
-            return Err(DevkitError::Cancelled(
+            return Err(RebarError::Cancelled(
                 "LSP manager is shutting down.".to_string(),
             ));
         }
@@ -1989,8 +1989,8 @@ impl LspManager {
 
         let candidates = discover_candidates(family, &norm_root, cwd).await;
         if candidates.is_empty() {
-            return Err(DevkitError::Unavailable(format!(
-                "No language server found for {}. {} Run `agy-devkit doctor` to inspect detected servers.",
+            return Err(RebarError::Unavailable(format!(
+                "No language server found for {}. {} Run `agy-rebar doctor` to inspect detected servers.",
                 family.display_name(),
                 family.install_hint()
             )));
@@ -1999,7 +1999,7 @@ impl LspManager {
         let mut errors = Vec::new();
         for candidate in &candidates {
             if self.shutting_down.load(Ordering::Acquire) || cancel.is_cancelled() {
-                return Err(DevkitError::Cancelled(
+                return Err(RebarError::Cancelled(
                     "LSP server startup cancelled.".to_string(),
                 ));
             }
@@ -2016,16 +2016,16 @@ impl LspManager {
                     };
                     if aborted {
                         client.shutdown().await;
-                        return Err(DevkitError::Cancelled(
+                        return Err(RebarError::Cancelled(
                             "LSP server startup cancelled.".to_string(),
                         ));
                     }
                     return Ok(client);
                 }
-                Err(DevkitError::Cancelled(msg)) => return Err(DevkitError::Cancelled(msg)),
+                Err(RebarError::Cancelled(msg)) => return Err(RebarError::Cancelled(msg)),
                 Err(err) => {
                     eprintln!(
-                        "agy-devkit: LSP candidate '{}' ({}) failed to initialize: {err}",
+                        "agy-rebar: LSP candidate '{}' ({}) failed to initialize: {err}",
                         candidate.server_id,
                         candidate.command.display()
                     );
@@ -2034,7 +2034,7 @@ impl LspManager {
             }
         }
 
-        Err(DevkitError::Unavailable(format!(
+        Err(RebarError::Unavailable(format!(
             "Failed to start any {} language server ({}).",
             family.display_name(),
             errors.join("; ")
@@ -2046,9 +2046,9 @@ impl LspManager {
         file_path: &Path,
         cwd: &Path,
         cancel: &CancellationToken,
-    ) -> DevkitResult<(Arc<LspClient>, &'static str)> {
+    ) -> RebarResult<(Arc<LspClient>, &'static str)> {
         let (family, language_id) = detect_language(file_path).ok_or_else(|| {
-            DevkitError::Unavailable(format!(
+            RebarError::Unavailable(format!(
                 "No built-in language server mapping for '{}'.",
                 file_path.display()
             ))
@@ -2219,9 +2219,9 @@ fn canonicalize_or_normalize(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| lexical_normalize(path))
 }
 
-async fn resolve_target_file(cwd: &Path, raw_file: &str) -> DevkitResult<PathBuf> {
+async fn resolve_target_file(cwd: &Path, raw_file: &str) -> RebarResult<PathBuf> {
     if raw_file.is_empty() {
-        return Err(DevkitError::InvalidInput(
+        return Err(RebarError::InvalidInput(
             "file must be non-empty.".to_string(),
         ));
     }
@@ -2232,28 +2232,28 @@ async fn resolve_target_file(cwd: &Path, raw_file: &str) -> DevkitResult<PathBuf
     };
     let canonical = tokio::fs::canonicalize(&candidate).await.map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
-            DevkitError::NotFound(format!("File not found: {raw_file}"))
+            RebarError::NotFound(format!("File not found: {raw_file}"))
         } else {
-            DevkitError::Io(err)
+            RebarError::Io(err)
         }
     })?;
     let meta = tokio::fs::metadata(&canonical).await?;
     if !meta.is_file() {
-        return Err(DevkitError::InvalidInput(format!(
+        return Err(RebarError::InvalidInput(format!(
             "Target is not a regular file: {raw_file}"
         )));
     }
     Ok(canonical)
 }
 
-fn path_to_url(path: &Path) -> DevkitResult<Url> {
+fn path_to_url(path: &Path) -> RebarResult<Url> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir()?.join(path)
     };
     Url::from_file_path(&abs).map_err(|()| {
-        DevkitError::InvalidInput(format!(
+        RebarError::InvalidInput(format!(
             "Cannot convert path to file:// URI: {}",
             abs.display()
         ))
@@ -2363,10 +2363,10 @@ fn is_bare_identifier(s: &str) -> bool {
 fn parse_symbol_and_occurrence(
     spec: &str,
     occurrence_override: Option<usize>,
-) -> DevkitResult<(String, usize)> {
+) -> RebarResult<(String, usize)> {
     if let Some(occ) = occurrence_override {
         if occ == 0 {
-            return Err(DevkitError::InvalidInput(
+            return Err(RebarError::InvalidInput(
                 "occurrence must be >= 1 (1-based).".to_string(),
             ));
         }
@@ -2377,7 +2377,7 @@ fn parse_symbol_and_occurrence(
         if !head.is_empty() && !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
             let occ = tail.parse::<usize>().unwrap_or(1);
             if occ == 0 {
-                return Err(DevkitError::InvalidInput(
+                return Err(RebarError::InvalidInput(
                     "symbol occurrence suffix must be >= 1.".to_string(),
                 ));
             }
@@ -2481,7 +2481,7 @@ fn resolve_position_in_text(
     column_1based: Option<u32>,
     symbol_spec: Option<&str>,
     occurrence: Option<usize>,
-) -> DevkitResult<Position> {
+) -> RebarResult<Position> {
     let lines: Vec<&str> = text
         .split('\n')
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
@@ -2489,7 +2489,7 @@ fn resolve_position_in_text(
 
     if let Some(line_num) = line_1based {
         if line_num == 0 || (line_num as usize) > lines.len() {
-            return Err(DevkitError::InvalidInput(format!(
+            return Err(RebarError::InvalidInput(format!(
                 "line {} is out of range (file has {} lines).",
                 line_num,
                 lines.len()
@@ -2504,12 +2504,12 @@ fn resolve_position_in_text(
                 offsets = find_symbol_byte_offsets(target_line, &sym, true);
             }
             if offsets.is_empty() {
-                return Err(DevkitError::NotFound(format!(
+                return Err(RebarError::NotFound(format!(
                     "Symbol '{sym}' not found on line {line_num}."
                 )));
             }
             if occ > offsets.len() {
-                return Err(DevkitError::InvalidInput(format!(
+                return Err(RebarError::InvalidInput(format!(
                     "Symbol '{sym}' occurrence {occ} is out of bounds on line {line_num} (found {}).",
                     offsets.len()
                 )));
@@ -2523,7 +2523,7 @@ fn resolve_position_in_text(
 
         if let Some(col) = column_1based {
             if col == 0 {
-                return Err(DevkitError::InvalidInput(
+                return Err(RebarError::InvalidInput(
                     "column must be >= 1 (1-based).".to_string(),
                 ));
             }
@@ -2560,17 +2560,17 @@ fn resolve_position_in_text(
                 }
             }
             if seen > 0 {
-                return Err(DevkitError::InvalidInput(format!(
+                return Err(RebarError::InvalidInput(format!(
                     "Symbol '{sym}' occurrence {occ} is out of bounds in file (found {seen})."
                 )));
             }
         }
-        return Err(DevkitError::NotFound(format!(
+        return Err(RebarError::NotFound(format!(
             "Symbol '{sym}' not found in file."
         )));
     }
 
-    Err(DevkitError::InvalidInput(
+    Err(RebarError::InvalidInput(
         "Position lookup requires `line` (1-based) or `symbol`.".to_string(),
     ))
 }
@@ -2581,7 +2581,7 @@ async fn resolve_position_in_file(
     column_1based: Option<u32>,
     symbol_spec: Option<&str>,
     occurrence: Option<usize>,
-) -> DevkitResult<Position> {
+) -> RebarResult<Position> {
     let text = tokio::fs::read_to_string(file_path).await?;
     resolve_position_in_text(&text, line_1based, column_1based, symbol_spec, occurrence)
 }
@@ -3552,7 +3552,7 @@ fn suffix_context(line: &str, byte_idx: usize, max_chars: usize) -> (&str, bool)
 ///
 /// Each edit line is formatted as:
 /// `<relpath>:<line>:<col>  "<prefix><old><suffix>" → "<prefix><new><suffix>"`
-async fn format_rename_preview(edit: &WorkspaceEdit, cwd: &Path) -> DevkitResult<String> {
+async fn format_rename_preview(edit: &WorkspaceEdit, cwd: &Path) -> RebarResult<String> {
     let ops = extract_workspace_ops(edit);
     if ops.is_empty() {
         return Ok("Rename returned no edits.".to_string());
@@ -3722,7 +3722,7 @@ fn position_to_byte_offset(content: &str, line_starts: &[usize], pos: Position) 
 
 /// Apply LSP `TextEdit`s to `content` in reverse `(line, character)` order, validating
 /// against overlapping ranges and preserving exact line endings and UTF-16 semantics.
-fn apply_text_edits_to_string(content: &str, edits: &[TextEdit]) -> DevkitResult<String> {
+fn apply_text_edits_to_string(content: &str, edits: &[TextEdit]) -> RebarResult<String> {
     if edits.is_empty() {
         return Ok(content.to_string());
     }
@@ -3742,7 +3742,7 @@ fn apply_text_edits_to_string(content: &str, edits: &[TextEdit]) -> DevkitResult
         let start_byte = position_to_byte_offset(content, &line_starts, edit.range.start);
         let end_byte = position_to_byte_offset(content, &line_starts, edit.range.end);
         if start_byte > end_byte {
-            return Err(DevkitError::External(format!(
+            return Err(RebarError::External(format!(
                 "Invalid LSP edit range: {}:{}..{}:{}",
                 edit.range.start.line.saturating_add(1),
                 edit.range.start.character.saturating_add(1),
@@ -3791,7 +3791,7 @@ fn apply_text_edits_to_string(content: &str, edits: &[TextEdit]) -> DevkitResult
         let later = &pair[0];
         let earlier = &pair[1];
         if earlier.end_byte > later.start_byte {
-            return Err(DevkitError::External(format!(
+            return Err(RebarError::External(format!(
                 "Overlapping LSP edits: {}:{}-{}:{} conflicts with {}:{}-{}:{}.",
                 earlier.range.start.line.saturating_add(1),
                 earlier.range.start.character.saturating_add(1),
@@ -3854,7 +3854,7 @@ async fn collect_files_in_dir(root: &Path) -> Vec<PathBuf> {
 async fn apply_workspace_edit_files(
     edit: &WorkspaceEdit,
     cwd: &Path,
-) -> DevkitResult<AppliedWorkspaceEdit> {
+) -> RebarResult<AppliedWorkspaceEdit> {
     let ops = extract_workspace_ops(edit);
     if ops.is_empty() {
         return Ok(AppliedWorkspaceEdit {
@@ -3890,7 +3890,7 @@ async fn apply_workspace_edit_files(
         for op in ops {
             if let PlannedWorkspaceOp::TextEdits { uri, edits } = op {
                 let path = url_to_path(&uri).ok_or_else(|| {
-                    DevkitError::External(format!("Unsupported non-file URI in edit: {uri}"))
+                    RebarError::External(format!("Unsupported non-file URI in edit: {uri}"))
                 })?;
                 let norm_path = canonicalize_or_normalize(&path);
                 let before_bytes = tokio::fs::read(&norm_path).await?;
@@ -3922,7 +3922,7 @@ async fn apply_workspace_edit_files(
                 for (prev_path, prev_bytes) in written_backups.into_iter().rev() {
                     let _ = tokio::fs::write(&prev_path, &prev_bytes).await;
                 }
-                return Err(DevkitError::Io(err));
+                return Err(RebarError::Io(err));
             }
             let after_hash = Some(sha256_hex(item.updated.as_bytes()));
             written_backups.push((item.norm_path.clone(), item.before_bytes.clone()));
@@ -3944,7 +3944,7 @@ async fn apply_workspace_edit_files(
             match op {
                 PlannedWorkspaceOp::TextEdits { uri, edits } => {
                     let path = url_to_path(&uri).ok_or_else(|| {
-                        DevkitError::External(format!("Unsupported non-file URI in edit: {uri}"))
+                        RebarError::External(format!("Unsupported non-file URI in edit: {uri}"))
                     })?;
                     let norm_path = canonicalize_or_normalize(&path);
                     let before_bytes = tokio::fs::read(&norm_path).await?;
@@ -3987,7 +3987,7 @@ async fn apply_workspace_edit_files(
                     ignore_if_exists,
                 } => {
                     let path = url_to_path(&uri).ok_or_else(|| {
-                        DevkitError::External(format!("Unsupported non-file URI: {uri}"))
+                        RebarError::External(format!("Unsupported non-file URI: {uri}"))
                     })?;
                     let existed_file = path.is_file();
                     if path.exists() {
@@ -3995,7 +3995,7 @@ async fn apply_workspace_edit_files(
                             continue;
                         }
                         if !overwrite {
-                            return Err(DevkitError::External(format!(
+                            return Err(RebarError::External(format!(
                                 "Cannot create existing file: {}",
                                 path.display()
                             )));
@@ -4048,17 +4048,17 @@ async fn apply_workspace_edit_files(
                     ignore_if_exists,
                 } => {
                     let old_path = url_to_path(&old_uri).ok_or_else(|| {
-                        DevkitError::External(format!("Unsupported non-file URI: {old_uri}"))
+                        RebarError::External(format!("Unsupported non-file URI: {old_uri}"))
                     })?;
                     let new_path = url_to_path(&new_uri).ok_or_else(|| {
-                        DevkitError::External(format!("Unsupported non-file URI: {new_uri}"))
+                        RebarError::External(format!("Unsupported non-file URI: {new_uri}"))
                     })?;
                     if new_path.exists() {
                         if ignore_if_exists && !overwrite {
                             continue;
                         }
                         if !overwrite {
-                            return Err(DevkitError::External(format!(
+                            return Err(RebarError::External(format!(
                                 "Cannot overwrite existing rename target: {}",
                                 new_path.display()
                             )));
@@ -4151,13 +4151,13 @@ async fn apply_workspace_edit_files(
                     ignore_if_not_exists,
                 } => {
                     let path = url_to_path(&uri).ok_or_else(|| {
-                        DevkitError::External(format!("Unsupported non-file URI: {uri}"))
+                        RebarError::External(format!("Unsupported non-file URI: {uri}"))
                     })?;
                     if !path.exists() {
                         if ignore_if_not_exists {
                             continue;
                         }
-                        return Err(DevkitError::NotFound(format!(
+                        return Err(RebarError::NotFound(format!(
                             "Cannot delete missing path: {}",
                             path.display()
                         )));
@@ -4270,7 +4270,7 @@ async fn apply_workspace_edit_to_disk(
     client: &LspClient,
     edit: &WorkspaceEdit,
     cwd: &Path,
-) -> DevkitResult<(String, Vec<LspDiskMutation>, Vec<PathBuf>)> {
+) -> RebarResult<(String, Vec<LspDiskMutation>, Vec<PathBuf>)> {
     let applied = apply_workspace_edit_files(edit, cwd).await?;
 
     // Close open documents removed or moved away from their old paths.
@@ -4329,7 +4329,7 @@ pub async fn run_lsp(
     cwd: &Path,
     args: LspArgs,
     cancel: CancellationToken,
-) -> DevkitResult<ToolResult> {
+) -> RebarResult<ToolResult> {
     run_lsp_detailed(manager, cwd, args, cancel)
         .await
         .map(|detailed| detailed.tool_result)
@@ -4341,18 +4341,18 @@ pub async fn run_lsp_detailed(
     cwd: &Path,
     args: LspArgs,
     cancel: CancellationToken,
-) -> DevkitResult<LspDetailedResult> {
+) -> RebarResult<LspDetailedResult> {
     if !is_readonly_action(&args.action) {
-        return Err(DevkitError::InvalidInput(format!(
+        return Err(RebarError::InvalidInput(format!(
             "The lsp tool is read-only; action '{}' is not allowed. Use lsp_rename for symbol renames.",
             args.action
         )));
     }
     if cancel.is_cancelled() {
-        return Err(DevkitError::Cancelled("lsp cancelled.".to_string()));
+        return Err(RebarError::Cancelled("lsp cancelled.".to_string()));
     }
     if args.limit == Some(0) {
-        return Err(DevkitError::InvalidInput(
+        return Err(RebarError::InvalidInput(
             "limit must be >= 1.".to_string(),
         ));
     }
@@ -4377,7 +4377,7 @@ pub async fn run_lsp_detailed(
     }
 
     let raw_file = args.file.as_deref().ok_or_else(|| {
-        DevkitError::InvalidInput(format!(
+        RebarError::InvalidInput(format!(
             "file parameter is required for LSP action '{action}'."
         ))
     })?;
@@ -4463,7 +4463,7 @@ pub async fn run_lsp_detailed(
                 None
             } else {
                 serde_json::from_value(val).map_err(|err| {
-                    DevkitError::External(format!("Failed parsing documentSymbol response: {err}"))
+                    RebarError::External(format!("Failed parsing documentSymbol response: {err}"))
                 })?
             };
 
@@ -4618,7 +4618,7 @@ pub async fn run_lsp_detailed(
                 None
             } else {
                 serde_json::from_value(val).map_err(|err| {
-                    DevkitError::External(format!("Failed parsing {method} response: {err}"))
+                    RebarError::External(format!("Failed parsing {method} response: {err}"))
                 })?
             };
             let locations = normalize_goto_response(resp);
@@ -4662,7 +4662,7 @@ pub async fn run_lsp_detailed(
                     Vec::new()
                 } else {
                     serde_json::from_value(val).map_err(|err| {
-                        DevkitError::External(format!("Failed parsing references response: {err}"))
+                        RebarError::External(format!("Failed parsing references response: {err}"))
                     })?
                 };
 
@@ -4678,7 +4678,7 @@ pub async fn run_lsp_detailed(
                     .await;
                 tokio::select! {
                     _ = cancel.cancelled() => {
-                        return Err(DevkitError::Cancelled("lsp references cancelled.".to_string()));
+                        return Err(RebarError::Cancelled("lsp references cancelled.".to_string()));
                     }
                     _ = tokio::time::sleep(Duration::from_millis(250)) => {}
                 }
@@ -4739,7 +4739,7 @@ pub async fn run_lsp_detailed(
                 )));
             }
             let hover: Hover = serde_json::from_value(val).map_err(|err| {
-                DevkitError::External(format!("Failed parsing hover response: {err}"))
+                RebarError::External(format!("Failed parsing hover response: {err}"))
             })?;
             let text = extract_hover_text(&hover);
             if text.is_empty() {
@@ -4780,7 +4780,7 @@ pub async fn run_lsp_detailed(
                 Vec::new()
             } else {
                 serde_json::from_value(prep_val).map_err(|err| {
-                    DevkitError::External(format!(
+                    RebarError::External(format!(
                         "Failed parsing prepareCallHierarchy response: {err}"
                     ))
                 })?
@@ -4807,7 +4807,7 @@ pub async fn run_lsp_detailed(
                     Vec::new()
                 } else {
                     serde_json::from_value(val).map_err(|err| {
-                        DevkitError::External(format!(
+                        RebarError::External(format!(
                             "Failed parsing incomingCalls response: {err}"
                         ))
                     })?
@@ -4882,7 +4882,7 @@ pub async fn run_lsp_detailed(
                     Vec::new()
                 } else {
                     serde_json::from_value(val).map_err(|err| {
-                        DevkitError::External(format!(
+                        RebarError::External(format!(
                             "Failed parsing outgoingCalls response: {err}"
                         ))
                     })?
@@ -4946,7 +4946,7 @@ pub async fn run_lsp_detailed(
 
         "impact" => run_impact(&client, &target_file, language_id, cwd, &args, &cancel).await,
 
-        other => Err(DevkitError::InvalidInput(format!(
+        other => Err(RebarError::InvalidInput(format!(
             "Unsupported LSP action: '{other}'."
         ))),
     }
@@ -4959,7 +4959,7 @@ async fn run_impact(
     cwd: &Path,
     args: &LspArgs,
     cancel: &CancellationToken,
-) -> DevkitResult<LspDetailedResult> {
+) -> RebarResult<LspDetailedResult> {
     let target_text = tokio::fs::read_to_string(target_file).await?;
     let (uri, _, _) = client
         .sync_file_content(target_file, language_id, &target_text, false)
@@ -5021,7 +5021,7 @@ async fn run_impact(
                 client.server_id
             ));
         }
-        Err(DevkitError::Cancelled(msg)) => return Err(DevkitError::Cancelled(msg)),
+        Err(RebarError::Cancelled(msg)) => return Err(RebarError::Cancelled(msg)),
         Err(err) => {
             call_hierarchy_error = Some(err.to_string());
         }
@@ -5043,7 +5043,7 @@ async fn run_impact(
 
         while let Some((current_item, current_depth, parent_idx)) = queue.pop_front() {
             if cancel.is_cancelled() {
-                return Err(DevkitError::Cancelled("lsp impact cancelled.".to_string()));
+                return Err(RebarError::Cancelled("lsp impact cancelled.".to_string()));
             }
             if !graph.can_expand(current_depth) {
                 continue;
@@ -5060,7 +5060,7 @@ async fn run_impact(
                 .await
             {
                 Ok(Ok(val)) if !val.is_null() => serde_json::from_value(val).unwrap_or_default(),
-                Err(DevkitError::Cancelled(msg)) => return Err(DevkitError::Cancelled(msg)),
+                Err(RebarError::Cancelled(msg)) => return Err(RebarError::Cancelled(msg)),
                 _ => Vec::new(),
             };
 
@@ -5157,7 +5157,7 @@ async fn run_impact(
 
     for attempt in 0..max_ref_attempts {
         if cancel.is_cancelled() {
-            return Err(DevkitError::Cancelled("lsp impact cancelled.".to_string()));
+            return Err(RebarError::Cancelled("lsp impact cancelled.".to_string()));
         }
         match client
             .request_rpc(
@@ -5179,7 +5179,7 @@ async fn run_impact(
                     Vec::new()
                 } else {
                     serde_json::from_value(val).map_err(|err| {
-                        DevkitError::External(format!("Failed parsing references response: {err}"))
+                        RebarError::External(format!("Failed parsing references response: {err}"))
                     })?
                 };
                 if attempt + 1 >= max_ref_attempts || !ref_locations.is_empty() {
@@ -5190,7 +5190,7 @@ async fn run_impact(
                     .await;
                 tokio::select! {
                     _ = cancel.cancelled() => {
-                        return Err(DevkitError::Cancelled("lsp impact cancelled.".to_string()));
+                        return Err(RebarError::Cancelled("lsp impact cancelled.".to_string()));
                     }
                     _ = tokio::time::sleep(Duration::from_millis(200)) => {}
                 }
@@ -5205,7 +5205,7 @@ async fn run_impact(
                 ));
                 break;
             }
-            Err(DevkitError::Cancelled(msg)) => return Err(DevkitError::Cancelled(msg)),
+            Err(RebarError::Cancelled(msg)) => return Err(RebarError::Cancelled(msg)),
             Err(err) => {
                 refs_error = Some(err.to_string());
                 break;
@@ -5215,7 +5215,7 @@ async fn run_impact(
 
     if !call_hierarchy_succeeded && !refs_succeeded {
         if let Some(err_msg) = call_hierarchy_error.or(refs_error) {
-            return Err(DevkitError::External(err_msg));
+            return Err(RebarError::External(err_msg));
         }
     }
 
@@ -5326,7 +5326,7 @@ async fn run_impact(
     })
 }
 
-async fn run_status(manager: &LspManager, cwd: &Path) -> DevkitResult<ToolResult> {
+async fn run_status(manager: &LspManager, cwd: &Path) -> RebarResult<ToolResult> {
     let active = manager.active_clients_snapshot().await;
     let mut lines = Vec::new();
 
@@ -5380,14 +5380,14 @@ async fn run_workspace_symbols(
     cwd: &Path,
     args: &LspArgs,
     cancel: &CancellationToken,
-) -> DevkitResult<LspDetailedResult> {
+) -> RebarResult<LspDetailedResult> {
     let query = args
         .query
         .as_deref()
         .map(str::trim)
         .filter(|q| !q.is_empty())
         .ok_or_else(|| {
-            DevkitError::InvalidInput(
+            RebarError::InvalidInput(
                 "query parameter must be non-empty for workspace symbol search (file: \"*\")."
                     .to_string(),
             )
@@ -5408,7 +5408,7 @@ async fn run_workspace_symbols(
     if clients.is_empty() {
         for &family in LanguageFamily::ALL {
             if cancel.is_cancelled() {
-                return Err(DevkitError::Cancelled(
+                return Err(RebarError::Cancelled(
                     "workspace symbols cancelled.".to_string(),
                 ));
             }
@@ -5418,7 +5418,7 @@ async fn run_workspace_symbols(
                     .await
                 {
                     Ok(client) => clients.push(client),
-                    Err(DevkitError::Cancelled(msg)) => return Err(DevkitError::Cancelled(msg)),
+                    Err(RebarError::Cancelled(msg)) => return Err(RebarError::Cancelled(msg)),
                     Err(_) => {}
                 }
             }
@@ -5426,7 +5426,7 @@ async fn run_workspace_symbols(
     }
 
     if clients.is_empty() {
-        return Err(DevkitError::Unavailable(format!(
+        return Err(RebarError::Unavailable(format!(
             "No language server active or detected for workspace '{}'.",
             cwd.display()
         )));
@@ -5439,7 +5439,7 @@ async fn run_workspace_symbols(
 
     for client in clients {
         if cancel.is_cancelled() {
-            return Err(DevkitError::Cancelled(
+            return Err(RebarError::Cancelled(
                 "workspace symbols cancelled.".to_string(),
             ));
         }
@@ -5480,7 +5480,7 @@ async fn run_workspace_symbols(
     }
 
     if !queried_any && !errors.is_empty() {
-        return Err(DevkitError::External(format!(
+        return Err(RebarError::External(format!(
             "Workspace symbol search failed: {}",
             errors.join("; ")
         )));
@@ -5577,7 +5577,7 @@ async fn run_workspace_cached_diagnostics(
     manager: &LspManager,
     cwd: &Path,
     limit: Option<usize>,
-) -> DevkitResult<LspDetailedResult> {
+) -> RebarResult<LspDetailedResult> {
     let norm_cwd = canonicalize_or_normalize(cwd);
     let clients = manager.active_clients_snapshot().await;
     let mut per_file: BTreeMap<String, Vec<Diagnostic>> = BTreeMap::new();
@@ -5772,7 +5772,7 @@ pub async fn collect_post_edit_diagnostics(
                     collected.push((target.rel_path.clone(), d));
                 }
             }
-            Err(DevkitError::Cancelled(_)) => break,
+            Err(RebarError::Cancelled(_)) => break,
             Err(_) => {}
         }
     }
@@ -5869,7 +5869,7 @@ pub async fn run_lsp_rename(
     cwd: &Path,
     args: LspRenameArgs,
     cancel: CancellationToken,
-) -> DevkitResult<ToolResult> {
+) -> RebarResult<ToolResult> {
     run_lsp_rename_detailed(manager, cwd, args, cancel)
         .await
         .map(|outcome| outcome.tool_result)
@@ -5882,19 +5882,19 @@ pub async fn run_lsp_rename_detailed(
     cwd: &Path,
     args: LspRenameArgs,
     cancel: CancellationToken,
-) -> DevkitResult<LspRenameOutcome> {
+) -> RebarResult<LspRenameOutcome> {
     if args.line < 1 {
-        return Err(DevkitError::InvalidInput(
+        return Err(RebarError::InvalidInput(
             "line must be >= 1 (1-based).".to_string(),
         ));
     }
     if args.file.is_empty() || args.symbol.is_empty() || args.new_name.is_empty() {
-        return Err(DevkitError::InvalidInput(
+        return Err(RebarError::InvalidInput(
             "file, symbol, and new_name must be non-empty.".to_string(),
         ));
     }
     if cancel.is_cancelled() {
-        return Err(DevkitError::Cancelled("lsp_rename cancelled.".to_string()));
+        return Err(RebarError::Cancelled("lsp_rename cancelled.".to_string()));
     }
 
     let target_file = resolve_target_file(cwd, &args.file).await?;
@@ -5946,7 +5946,7 @@ pub async fn run_lsp_rename_detailed(
     }
 
     let workspace_edit: WorkspaceEdit = serde_json::from_value(val).map_err(|err| {
-        DevkitError::External(format!("Failed parsing textDocument/rename response: {err}"))
+        RebarError::External(format!("Failed parsing textDocument/rename response: {err}"))
     })?;
 
     if !args.apply {
@@ -6326,7 +6326,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(matches!(err, DevkitError::Cancelled(_)));
+        assert!(matches!(err, RebarError::Cancelled(_)));
     }
 
     #[test]

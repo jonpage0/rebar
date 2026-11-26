@@ -1,15 +1,15 @@
 [package]
-name = "agy-devkit"
+name = "agy-rebar"
 version = "0.3.0"
 edition = "2021"
-description = "Standalone MCP server for coding tools: persistent eval, LSP navigation/rename, AST search/rewrite, and snapshot-verified read/edit."
+description = "Structural Rust reinforcement for Antigravity: persistent Python/JS eval, LSP navigation/impact/rename, AST search/rewrite, snapshot-verified block edits, transactional undo, and usage stats."
 
 [lib]
-name = "agy_devkit"
+name = "agy_rebar"
 path = "src/lib.rs"
 
 [[bin]]
-name = "agy-devkit"
+name = "agy-rebar"
 path = "src/main.rs"
 
 [dependencies]

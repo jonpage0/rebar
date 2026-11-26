@@ -9,9 +9,10 @@ use serde::Serialize;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::types::{DevkitError, DevkitResult};
+use crate::types::{RebarError, RebarResult};
 
-pub const PLUGIN_NAME: &str = "agy-devkit";
+pub const PLUGIN_NAME: &str = "agy-rebar";
+pub const LEGACY_PLUGIN_NAME: &str = "agy-devkit";
 
 const EMBEDDED_PLUGIN_JSON: &str = include_str!("../packaging/plugin.json");
 const EMBEDDED_MCP_CONFIG_JSON: &str = include_str!("../packaging/mcp_config.json");
@@ -98,6 +99,7 @@ pub struct ProfileStatus {
     pub plugin_dir: String,
     pub plugin_installed: bool,
     pub plugin_disabled_in_config: bool,
+    pub legacy_devkit_plugin: bool,
     pub legacy_mcp_entry: bool,
     pub legacy_agents_symlink: Option<String>,
 }
@@ -111,6 +113,7 @@ pub struct TargetInstallOutcome {
     pub action: String,
     pub binary_mode: String,
     pub validated: Option<bool>,
+    pub cleaned_legacy_plugin: bool,
     pub cleaned_legacy_mcp: bool,
     pub cleaned_legacy_agents_symlink: bool,
     pub warnings: Vec<String>,
@@ -274,7 +277,13 @@ fn has_legacy_mcp_entry(config_dir: &Path) -> bool {
     };
     doc.get("mcpServers")
         .and_then(Value::as_object)
-        .is_some_and(|servers| servers.contains_key(PLUGIN_NAME))
+        .is_some_and(|servers| {
+            servers.contains_key(PLUGIN_NAME) || servers.contains_key(LEGACY_PLUGIN_NAME)
+        })
+}
+
+fn has_legacy_devkit_plugin(config_dir: &Path) -> bool {
+    config_dir.join("plugins").join(LEGACY_PLUGIN_NAME).exists()
 }
 
 fn is_plugin_disabled_in_config(config_dir: &Path) -> bool {
@@ -291,7 +300,7 @@ fn is_plugin_disabled_in_config(config_dir: &Path) -> bool {
 }
 
 /// Detect whether `<profile_root>/AGENTS.md` is a symlink pointing (directly or
-/// transitively) to a legacy `agy-devkit/rules/devkit.md` file.
+/// transitively) to a legacy `agy-devkit/rules/devkit.md` or `agy-rebar/rules/rebar.md` file.
 fn find_legacy_agents_symlink(config_dir: &Path) -> Option<PathBuf> {
     let profile_root = config_dir.parent()?;
     let agents_md = profile_root.join("AGENTS.md");
@@ -303,20 +312,23 @@ fn find_legacy_agents_symlink(config_dir: &Path) -> Option<PathBuf> {
     let direct_target = fs::read_link(&agents_md).ok()?;
     let resolved = fs::canonicalize(&agents_md).unwrap_or(direct_target);
     let rendered = resolved.to_string_lossy();
-    if rendered.contains("agy-devkit") && rendered.ends_with("rules/devkit.md") {
+    if (rendered.contains("agy-devkit") && rendered.ends_with("rules/devkit.md"))
+        || (rendered.contains("agy-rebar") && rendered.ends_with("rules/rebar.md"))
+    {
         Some(agents_md)
     } else {
         None
     }
 }
 
-/// Inspect all detected Antigravity and T3 Code profiles (used by `agy-devkit doctor`).
+/// Inspect all detected Antigravity and T3 Code profiles (used by `agy-rebar doctor`).
 pub fn inspect_profiles(roots: &DiscoveryRoots) -> Vec<ProfileStatus> {
     discover_targets(roots, TargetFilter::Auto, &[])
         .into_iter()
         .map(|target| {
             let plugin_installed = target.plugin_dir.join("plugin.json").is_file();
             let plugin_disabled_in_config = is_plugin_disabled_in_config(&target.config_dir);
+            let legacy_devkit_plugin = has_legacy_devkit_plugin(&target.config_dir);
             let legacy_mcp_entry = has_legacy_mcp_entry(&target.config_dir);
             let legacy_agents_symlink = find_legacy_agents_symlink(&target.config_dir)
                 .map(|p| p.display().to_string());
@@ -327,6 +339,7 @@ pub fn inspect_profiles(roots: &DiscoveryRoots) -> Vec<ProfileStatus> {
                 plugin_dir: target.plugin_dir.display().to_string(),
                 plugin_installed,
                 plugin_disabled_in_config,
+                legacy_devkit_plugin,
                 legacy_mcp_entry,
                 legacy_agents_symlink,
             }
@@ -335,7 +348,7 @@ pub fn inspect_profiles(roots: &DiscoveryRoots) -> Vec<ProfileStatus> {
 }
 
 #[cfg(unix)]
-fn set_executable(path: &Path) -> DevkitResult<()> {
+fn set_executable(path: &Path) -> RebarResult<()> {
     use std::os::unix::fs::PermissionsExt;
     let mut perms = fs::metadata(path)?.permissions();
     perms.set_mode(0o755);
@@ -344,30 +357,30 @@ fn set_executable(path: &Path) -> DevkitResult<()> {
 }
 
 #[cfg(not(unix))]
-fn set_executable(_path: &Path) -> DevkitResult<()> {
+fn set_executable(_path: &Path) -> RebarResult<()> {
     Ok(())
 }
 
 #[cfg(unix)]
-fn create_binary_symlink(source: &Path, dest: &Path) -> DevkitResult<()> {
+fn create_binary_symlink(source: &Path, dest: &Path) -> RebarResult<()> {
     std::os::unix::fs::symlink(source, dest)?;
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn create_binary_symlink(source: &Path, dest: &Path) -> DevkitResult<()> {
+fn create_binary_symlink(source: &Path, dest: &Path) -> RebarResult<()> {
     fs::copy(source, dest)?;
     Ok(())
 }
 
-fn write_atomic_text(path: &Path, contents: &str) -> DevkitResult<()> {
+fn write_atomic_text(path: &Path, contents: &str) -> RebarResult<()> {
     let parent = path
         .parent()
-        .ok_or_else(|| DevkitError::InvalidInput(format!("Invalid file path: {}", path.display())))?;
-    let tmp = parent.join(format!(".agy-devkit-tmp-{}", Uuid::new_v4().simple()));
+        .ok_or_else(|| RebarError::InvalidInput(format!("Invalid file path: {}", path.display())))?;
+    let tmp = parent.join(format!(".agy-rebar-tmp-{}", Uuid::new_v4().simple()));
     let existing_perms = fs::metadata(path).ok().map(|m| m.permissions());
 
-    let write_res = (|| -> DevkitResult<()> {
+    let write_res = (|| -> RebarResult<()> {
         fs::write(&tmp, contents)?;
         if let Some(perms) = existing_perms {
             let _ = fs::set_permissions(&tmp, perms);
@@ -382,7 +395,7 @@ fn write_atomic_text(path: &Path, contents: &str) -> DevkitResult<()> {
     write_res
 }
 
-fn remove_legacy_mcp_entry(config_dir: &Path) -> DevkitResult<bool> {
+fn remove_legacy_mcp_entry(config_dir: &Path) -> RebarResult<bool> {
     let mcp_path = config_dir.join("mcp_config.json");
     let raw = match fs::read_to_string(&mcp_path) {
         Ok(text) => text,
@@ -394,8 +407,11 @@ fn remove_legacy_mcp_entry(config_dir: &Path) -> DevkitResult<bool> {
     let removed = doc
         .get_mut("mcpServers")
         .and_then(Value::as_object_mut)
-        .and_then(|servers| servers.remove(PLUGIN_NAME))
-        .is_some();
+        .is_some_and(|servers| {
+            let removed_current = servers.remove(PLUGIN_NAME).is_some();
+            let removed_legacy = servers.remove(LEGACY_PLUGIN_NAME).is_some();
+            removed_current || removed_legacy
+        });
 
     if !removed {
         return Ok(false);
@@ -437,14 +453,14 @@ fn install_single_target(
     source_binary: &Path,
     options: &InstallOptions,
     legacy_agents: Option<PathBuf>,
-) -> DevkitResult<TargetInstallOutcome> {
+) -> RebarResult<TargetInstallOutcome> {
     let canonical_source = fs::canonicalize(source_binary).unwrap_or_else(|_| source_binary.to_path_buf());
     let dest_binary_final = target.plugin_dir.join("bin").join(PLUGIN_NAME);
 
     if options.symlink {
         let final_norm = dedup_key(&dest_binary_final);
         if final_norm == dedup_key(&canonical_source) {
-            return Err(DevkitError::InvalidInput(format!(
+            return Err(RebarError::InvalidInput(format!(
                 "Cannot use --symlink when running directly from the target plugin binary ({}).",
                 dest_binary_final.display()
             )));
@@ -452,6 +468,7 @@ fn install_single_target(
     }
 
     let existed = target.plugin_dir.exists();
+    let legacy_devkit_plugin = has_legacy_devkit_plugin(&target.config_dir);
     let legacy_mcp = has_legacy_mcp_entry(&target.config_dir);
     let disabled_in_config = is_plugin_disabled_in_config(&target.config_dir);
 
@@ -470,9 +487,15 @@ fn install_single_target(
     };
 
     if options.dry_run {
+        if legacy_devkit_plugin && !options.clean_legacy {
+            warnings.push(format!(
+                "Legacy `{LEGACY_PLUGIN_NAME}` plugin detected at {}/plugins/{LEGACY_PLUGIN_NAME} (pass --clean-legacy to remove it and avoid duplicate servers).",
+                target.config_dir.display()
+            ));
+        }
         if legacy_mcp && !options.clean_legacy {
             warnings.push(format!(
-                "Legacy standalone `mcpServers.{PLUGIN_NAME}` entry detected in {}/mcp_config.json (pass --clean-legacy to remove it and avoid duplicate servers).",
+                "Legacy standalone `mcpServers` entry detected in {}/mcp_config.json (pass --clean-legacy to remove it and avoid duplicate servers).",
                 target.config_dir.display()
             ));
         }
@@ -497,6 +520,7 @@ fn install_single_target(
             },
             binary_mode,
             validated: None,
+            cleaned_legacy_plugin: legacy_devkit_plugin && options.clean_legacy,
             cleaned_legacy_mcp: legacy_mcp && options.clean_legacy,
             cleaned_legacy_agents_symlink: legacy_agents.is_some() && options.clean_legacy,
             warnings,
@@ -507,7 +531,7 @@ fn install_single_target(
     fs::create_dir_all(&plugins_dir)?;
 
     let stage_dir = plugins_dir.join(format!(".{PLUGIN_NAME}-stage-{}", Uuid::new_v4().simple()));
-    let stage_res = (|| -> DevkitResult<()> {
+    let stage_res = (|| -> RebarResult<()> {
         fs::create_dir_all(stage_dir.join("bin"))?;
         fs::create_dir_all(stage_dir.join("rules"))?;
         fs::create_dir_all(stage_dir.join("assets"))?;
@@ -560,13 +584,27 @@ fn install_single_target(
         let _ = fs::remove_dir_all(backup);
     }
 
+    let mut cleaned_legacy_plugin = false;
+    if legacy_devkit_plugin {
+        let legacy_plugin_dir = target.config_dir.join("plugins").join(LEGACY_PLUGIN_NAME);
+        if options.clean_legacy {
+            fs::remove_dir_all(&legacy_plugin_dir)?;
+            cleaned_legacy_plugin = true;
+        } else {
+            warnings.push(format!(
+                "Legacy `{LEGACY_PLUGIN_NAME}` plugin still exists at {} (re-run with --clean-legacy to remove the old plugin directory).",
+                legacy_plugin_dir.display()
+            ));
+        }
+    }
+
     let mut cleaned_legacy_mcp = false;
     if legacy_mcp {
         if options.clean_legacy {
             cleaned_legacy_mcp = remove_legacy_mcp_entry(&target.config_dir)?;
         } else {
             warnings.push(format!(
-                "Legacy standalone `mcpServers.{PLUGIN_NAME}` entry still exists in {}/mcp_config.json (re-run with --clean-legacy to remove the duplicate registration).",
+                "Legacy standalone `mcpServers` entry still exists in {}/mcp_config.json (re-run with --clean-legacy to remove the duplicate registration).",
                 target.config_dir.display()
             ));
         }
@@ -610,20 +648,21 @@ fn install_single_target(
         },
         binary_mode,
         validated,
+        cleaned_legacy_plugin,
         cleaned_legacy_mcp,
         cleaned_legacy_agents_symlink,
         warnings,
     })
 }
 
-/// Install the standalone `agy-devkit` Antigravity plugin into all selected/detected profiles.
+/// Install the standalone `agy-rebar` Antigravity plugin into all selected/detected profiles.
 pub fn run_install(
     roots: &DiscoveryRoots,
     source_binary: &Path,
     options: &InstallOptions,
-) -> DevkitResult<InstallReport> {
+) -> RebarResult<InstallReport> {
     if !source_binary.is_file() {
-        return Err(DevkitError::NotFound(format!(
+        return Err(RebarError::NotFound(format!(
             "Source binary not found at {}",
             source_binary.display()
         )));
@@ -631,7 +670,7 @@ pub fn run_install(
 
     let targets = discover_targets(roots, options.target, &options.profiles);
     if targets.is_empty() {
-        return Err(DevkitError::NotFound(
+        return Err(RebarError::NotFound(
             "No Antigravity or T3 Code profiles were detected. Pass `--target antigravity` to initialize ~/.gemini/config or `--profile <config-dir>` to specify a directory."
                 .to_string(),
         ));
@@ -663,11 +702,11 @@ pub fn run_install(
     })
 }
 
-/// Uninstall the `agy-devkit` Antigravity plugin from all selected/detected profiles.
+/// Uninstall the `agy-rebar` Antigravity plugin from all selected/detected profiles.
 pub fn run_uninstall(
     roots: &DiscoveryRoots,
     options: &UninstallOptions,
-) -> DevkitResult<UninstallReport> {
+) -> RebarResult<UninstallReport> {
     let targets = discover_targets(roots, options.target, &options.profiles);
     let mut outcomes = Vec::with_capacity(targets.len());
 
@@ -699,7 +738,7 @@ pub fn run_uninstall(
 pub fn format_install_report(report: &InstallReport) -> String {
     let mut out = String::new();
     let mode_note = if report.dry_run { " (dry run)" } else { "" };
-    let _ = writeln!(out, "agy-devkit {} install{mode_note}", report.version);
+    let _ = writeln!(out, "agy-rebar {} install{mode_note}", report.version);
     let _ = writeln!(out, "Source binary: {}", report.source_binary);
     let _ = writeln!(out);
 
@@ -714,10 +753,22 @@ pub fn format_install_report(report: &InstallReport) -> String {
             "  [{}] {} -> {} ({}){}",
             item.action, item.label, item.plugin_dir, item.binary_mode, valid_note
         );
+        if item.cleaned_legacy_plugin {
+            let _ = writeln!(
+                out,
+                "    - {} legacy `{LEGACY_PLUGIN_NAME}` plugin from {}/plugins/{LEGACY_PLUGIN_NAME}",
+                if report.dry_run {
+                    "would remove"
+                } else {
+                    "removed"
+                },
+                item.config_dir
+            );
+        }
         if item.cleaned_legacy_mcp {
             let _ = writeln!(
                 out,
-                "    - {} legacy `mcpServers.{PLUGIN_NAME}` from {}/mcp_config.json",
+                "    - {} legacy standalone `mcpServers` entry from {}/mcp_config.json",
                 if report.dry_run {
                     "would remove"
                 } else {
@@ -746,7 +797,7 @@ pub fn format_install_report(report: &InstallReport) -> String {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "Start a fresh Antigravity or T3 Code thread to load `agy-devkit_tools`."
+            "Start a fresh Antigravity or T3 Code thread to load `agy-rebar_tools`."
         );
     }
 
@@ -756,7 +807,7 @@ pub fn format_install_report(report: &InstallReport) -> String {
 pub fn format_uninstall_report(report: &UninstallReport) -> String {
     let mut out = String::new();
     let mode_note = if report.dry_run { " (dry run)" } else { "" };
-    let _ = writeln!(out, "agy-devkit uninstall{mode_note}");
+    let _ = writeln!(out, "agy-rebar uninstall{mode_note}");
     let _ = writeln!(out);
     if report.targets.is_empty() {
         let _ = writeln!(out, "  No Antigravity or T3 Code profiles detected.");
@@ -774,7 +825,7 @@ mod tests {
     use tempfile::TempDir;
 
     fn make_fake_binary(dir: &Path) -> PathBuf {
-        let bin = dir.join("fake-agy-devkit");
+        let bin = dir.join("fake-agy-rebar");
         fs::write(&bin, "#!/bin/sh\necho ok\n").unwrap();
         set_executable(&bin).unwrap();
         bin
@@ -845,6 +896,10 @@ mod tests {
 }
 "#;
         fs::write(t3_profile.join("config/mcp_config.json"), legacy_mcp).unwrap();
+        // Populate a legacy `plugins/agy-devkit` directory on T3 profile to verify migration cleanup.
+        let legacy_plugin_dir = t3_profile.join("config/plugins/agy-devkit");
+        fs::create_dir_all(&legacy_plugin_dir).unwrap();
+        fs::write(legacy_plugin_dir.join("plugin.json"), "{}\n").unwrap();
 
         // Create a legacy symlink to agy-devkit/rules/devkit.md on T3 profile
         // and a regular non-symlink AGENTS.md on gemini (which MUST NOT be removed!).
@@ -875,12 +930,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(dry.targets.len(), 2);
-        assert!(!gemini.join("config/plugins/agy-devkit").exists());
-        assert!(!t3_profile.join("config/plugins/agy-devkit").exists());
+        assert!(!gemini.join("config/plugins/agy-rebar").exists());
+        assert!(!t3_profile.join("config/plugins/agy-rebar").exists());
+        assert!(legacy_plugin_dir.exists());
         assert!(dry.targets[1]
             .warnings
             .iter()
             .any(|w| w.contains("mcp_config.json")));
+        assert!(dry.targets[1]
+            .warnings
+            .iter()
+            .any(|w| w.contains("plugins/agy-devkit")));
 
         // Real install with --clean-legacy.
         let installed = run_install(
@@ -899,14 +959,16 @@ mod tests {
         assert_eq!(installed.targets.len(), 2);
         assert_eq!(installed.targets[0].action, "installed");
         assert_eq!(installed.targets[1].action, "installed");
+        assert!(installed.targets[1].cleaned_legacy_plugin);
         assert!(installed.targets[1].cleaned_legacy_mcp);
         #[cfg(unix)]
         assert!(installed.targets[1].cleaned_legacy_agents_symlink);
+        assert!(!legacy_plugin_dir.exists());
 
         // Verify all plugin files exist on both Antigravity and T3 Code.
         for plugin_dir in [
-            gemini.join("config/plugins/agy-devkit"),
-            t3_profile.join("config/plugins/agy-devkit"),
+            gemini.join("config/plugins/agy-rebar"),
+            t3_profile.join("config/plugins/agy-rebar"),
         ] {
             assert!(plugin_dir.join("plugin.json").is_file());
             assert!(plugin_dir.join("mcp_config.json").is_file());
@@ -914,7 +976,7 @@ mod tests {
             assert!(plugin_dir.join("README.md").is_file());
             assert!(plugin_dir.join("assets/logo.svg").is_file());
             assert!(plugin_dir.join("bin/launch.sh").is_file());
-            assert!(plugin_dir.join("bin/agy-devkit").is_file());
+            assert!(plugin_dir.join("bin/agy-rebar").is_file());
         }
 
         // Verify legacy agy-devkit was removed while unrelated `dig` was preserved.
@@ -946,7 +1008,7 @@ mod tests {
         assert!(updated.targets.iter().all(|t| t.action == "updated"));
         #[cfg(unix)]
         assert!(
-            fs::symlink_metadata(t3_profile.join("config/plugins/agy-devkit/bin/agy-devkit"))
+            fs::symlink_metadata(t3_profile.join("config/plugins/agy-rebar/bin/agy-rebar"))
                 .unwrap()
                 .file_type()
                 .is_symlink()
@@ -963,15 +1025,15 @@ mod tests {
         )
         .unwrap();
         assert!(uninstalled.targets.iter().all(|t| t.action == "removed"));
-        assert!(!gemini.join("config/plugins/agy-devkit").exists());
-        assert!(!t3_profile.join("config/plugins/agy-devkit").exists());
+        assert!(!gemini.join("config/plugins/agy-rebar").exists());
+        assert!(!t3_profile.join("config/plugins/agy-rebar").exists());
     }
 
     #[test]
     fn symlink_install_refuses_self_referential_binary() {
         let tmp = TempDir::new().unwrap();
         let config_dir = tmp.path().join("custom-config");
-        let plugin_bin = config_dir.join("plugins/agy-devkit/bin/agy-devkit");
+        let plugin_bin = config_dir.join("plugins/agy-rebar/bin/agy-rebar");
         fs::create_dir_all(plugin_bin.parent().unwrap()).unwrap();
         fs::write(&plugin_bin, "#!/bin/sh\n").unwrap();
 
@@ -994,7 +1056,6 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("--symlink"));
     }
-
     #[cfg(unix)]
     #[test]
     fn clean_legacy_removes_chained_t3_agents_symlink() {

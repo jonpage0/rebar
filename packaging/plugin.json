@@ -1,13 +1,13 @@
 {
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
-  "name": "agy-devkit",
-  "displayName": "Agy Devkit",
+  "name": "agy-rebar",
+  "displayName": "Agy Rebar",
   "version": "0.3.0",
-  "description": "Standalone local coding toolkit with persistent Python and JavaScript kernels, snapshot-based edits with transactional undo, language-server navigation and impact analysis, AST search, and previewable refactors.",
+  "description": "Structural Rust reinforcement for Antigravity: persistent Python and JavaScript kernels, snapshot-verified block edits with transactional undo, LSP navigation and blast-radius impact analysis, AST search, and previewable refactors.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Jon Page"
   },
-  "repository": "https://github.com/jonpage/agy-devkit",
-  "homepage": "https://github.com/jonpage/agy-devkit#readme"
+  "repository": "https://github.com/jonpage/agy-rebar",
+  "homepage": "https://github.com/jonpage/agy-rebar#readme"
 }
