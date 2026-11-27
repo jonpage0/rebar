@@ -399,7 +399,6 @@ impl EditJournal {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.next_id += 1;
         let seq = inner.next_id;
-        let id = format!("tx_{seq}");
         let tool = tool.into();
         let summary = summary.into();
         let timestamp_unix = SystemTime::now()
@@ -407,7 +406,7 @@ impl EditJournal {
             .map_or(0, |d| d.as_secs());
 
         let mut tx = Transaction {
-            id: id.clone(),
+            id: format!("tx_{seq}"),
             seq,
             tool,
             summary,
@@ -423,6 +422,7 @@ impl EditJournal {
             try_persist_transaction(cfg, &mut inner, &mut tx);
         }
 
+        let id = tx.id.clone();
         let just_persisted = tx.persisted;
         inner.transactions.push_back(tx);
 
@@ -1095,6 +1095,118 @@ fn write_private_atomic(target: &Path, tmp_prefix: &str, bytes: &[u8]) -> std::i
     write_result
 }
 
+/// Atomically publish a brand-new `tx_<seq>.json` file without ever overwriting an existing record
+/// created by another session or workspace handle sharing the same journal directory.
+///
+/// Uses a `0600` temp file + `sync_data()` + `hard_link()` so concurrent readers never observe
+/// partial writes and concurrent writers receive `ErrorKind::AlreadyExists` to claim the next ID.
+fn publish_new_private_atomic(
+    target: &Path,
+    tmp_prefix: &str,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    let parent = target.parent().ok_or_else(|| {
+        std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("target path has no parent directory: {}", target.display()),
+        )
+    })?;
+    let tmp_path = parent.join(format!(".{tmp_prefix}.{}.tmp", Uuid::new_v4().simple()));
+
+    let write_tmp = (|| -> std::io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_data()?;
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_tmp {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    match fs::hard_link(&tmp_path, target) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp_path);
+            Ok(())
+        }
+        Err(err) if err.kind() == ErrorKind::Unsupported => {
+            let _ = fs::remove_file(&tmp_path);
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(target)?;
+            file.write_all(bytes)?;
+            file.flush()?;
+            file.sync_data()?;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(err)
+        }
+    }
+}
+
+fn scan_max_tx_seq_on_disk(journal_dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(journal_dir) else {
+        return 0;
+    };
+    let mut max_seq = 0u64;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        if let Some(seq) = file_name.to_str().and_then(parse_tx_filename) {
+            max_seq = max_seq.max(seq);
+        }
+    }
+    max_seq
+}
+
+fn collect_disk_referenced_blobs(journal_dir: &Path) -> HashSet<String> {
+    let mut referenced = HashSet::new();
+    let Ok(entries) = fs::read_dir(journal_dir) else {
+        return referenced;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        if file_name.to_str().and_then(parse_tx_filename).is_none() {
+            continue;
+        }
+        let Ok(raw) = fs::read(entry.path()) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_slice::<PersistedTransaction>(&raw) else {
+            continue;
+        };
+        for m in parsed.mutations {
+            if let Some(hash) = m.before_blob_hash {
+                if is_valid_sha256_hex(&hash) {
+                    referenced.insert(hash);
+                }
+            }
+        }
+    }
+    referenced
+}
+
 fn load_verified_blob(
     blobs_dir: &Path,
     hash: &str,
@@ -1238,7 +1350,7 @@ fn try_persist_transaction(
             }
         }
 
-        let persisted_mutations = tx
+        let persisted_mutations: Vec<PersistedMutation> = tx
             .mutations
             .iter()
             .zip(&mutation_hashes)
@@ -1252,19 +1364,54 @@ fn try_persist_transaction(
             })
             .collect();
 
-        let record = PersistedTransaction {
-            id: tx.id.clone(),
-            seq: tx.seq,
-            tool: tx.tool.clone(),
-            summary: tx.summary.clone(),
-            timestamp_unix: tx.timestamp_unix,
-            reverted: tx.reverted,
-            mutations: persisted_mutations,
-        };
-        let json_bytes = serde_json::to_vec(&record)?;
-        let target = tx_file_path(&cfg.dir, tx.seq);
-        let tmp_prefix = format!("tx_{}", tx.seq);
-        write_private_atomic(&target, &tmp_prefix, &json_bytes)?;
+        // Sync with any newer `tx_<seq>.json` written by sibling sessions or handles, then claim
+        // a globally unique `tx_<seq>.json` via exclusive publication (retrying on AlreadyExists).
+        let disk_max = scan_max_tx_seq_on_disk(&cfg.dir);
+        if disk_max >= tx.seq {
+            let bumped = disk_max.saturating_add(1);
+            tx.seq = bumped;
+            tx.id = format!("tx_{bumped}");
+            inner.next_id = inner.next_id.max(bumped);
+        }
+
+        const MAX_CLAIM_ATTEMPTS: usize = 1024;
+        let mut published = false;
+        for _ in 0..MAX_CLAIM_ATTEMPTS {
+            let record = PersistedTransaction {
+                id: tx.id.clone(),
+                seq: tx.seq,
+                tool: tx.tool.clone(),
+                summary: tx.summary.clone(),
+                timestamp_unix: tx.timestamp_unix,
+                reverted: tx.reverted,
+                mutations: persisted_mutations.clone(),
+            };
+            let json_bytes = serde_json::to_vec(&record)?;
+            let target = tx_file_path(&cfg.dir, tx.seq);
+            let tmp_prefix = format!("tx_{}", tx.seq);
+            match publish_new_private_atomic(&target, &tmp_prefix, &json_bytes) {
+                Ok(()) => {
+                    published = true;
+                    break;
+                }
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                    let next_seq = inner
+                        .next_id
+                        .max(tx.seq)
+                        .max(scan_max_tx_seq_on_disk(&cfg.dir))
+                        .saturating_add(1);
+                    tx.seq = next_seq;
+                    tx.id = format!("tx_{next_seq}");
+                    inner.next_id = next_seq;
+                }
+                Err(err) => return Err(RebarError::Io(err)),
+            }
+        }
+        if !published {
+            return Err(RebarError::External(
+                "Exhausted attempts claiming a unique journal transaction ID.".to_string(),
+            ));
+        }
         Ok(())
     })();
 
@@ -1344,8 +1491,11 @@ fn gc_unreferenced_blobs(
     transactions: &VecDeque<Transaction>,
     blob_sizes: &mut HashMap<String, u64>,
 ) {
-    let referenced = collect_referenced_blobs(transactions);
+    let mut referenced = collect_referenced_blobs(transactions);
     blob_sizes.retain(|hash, _| referenced.contains(hash));
+    // Also preserve every blob referenced by any surviving `tx_*.json` on disk so
+    // concurrent sessions/handles sharing `journal_dir` never delete each other's blobs.
+    referenced.extend(collect_disk_referenced_blobs(journal_dir));
 
     let blobs_dir = blobs_dir_path(journal_dir);
     let Ok(entries) = fs::read_dir(&blobs_dir) else {
@@ -2941,5 +3091,93 @@ mod tests {
 
         std::env::set_var("REBAR_JOURNAL", "0");
         assert_eq!(default_journal_dir(ws_a.path()), None);
+    }
+
+    #[test]
+    fn concurrent_journals_on_same_dir_allocate_distinct_ids_and_preserve_each_others_blobs() {
+        let ws = tempfile::tempdir().unwrap();
+        let journal_root = tempfile::tempdir().unwrap();
+        let journal_dir = journal_root.path().join("shared-ws");
+
+        let file_x = ws.path().join("x.txt");
+        let file_y = ws.path().join("y.txt");
+        let file_z = ws.path().join("z.txt");
+        fs::write(&file_x, b"x-after\n").unwrap();
+        fs::write(&file_y, b"y-after\n").unwrap();
+        fs::write(&file_z, b"z-after\n").unwrap();
+
+        // Two separate sessions/handles open the same journal directory simultaneously.
+        let session_a =
+            EditJournal::with_persistence_limits(journal_dir.clone(), 1, 1024 * 1024).unwrap();
+        let session_b = EditJournal::with_persistence(journal_dir.clone()).unwrap();
+
+        let tx_a1 = session_a
+            .record(
+                "block_edit",
+                "edit x.txt",
+                vec![FileMutation {
+                    original_path: file_x.clone(),
+                    new_path: None,
+                    before_bytes: Some(b"x-before\n".to_vec()),
+                    before_mode: None,
+                    after_hash: Some(sha256_hex(b"x-after\n")),
+                    deleted: false,
+                }],
+            )
+            .unwrap();
+        assert_eq!(tx_a1, "tx_1");
+
+        // Session B (whose in-memory next_id is still 0) must claim tx_2 without overwriting tx_1!
+        let tx_b1 = session_b
+            .record(
+                "block_edit",
+                "edit y.txt",
+                vec![FileMutation {
+                    original_path: file_y.clone(),
+                    new_path: None,
+                    before_bytes: Some(b"y-before-unique\n".to_vec()),
+                    before_mode: None,
+                    after_hash: Some(sha256_hex(b"y-after\n")),
+                    deleted: false,
+                }],
+            )
+            .unwrap();
+        assert_eq!(tx_b1, "tx_2");
+
+        // Session A records another edit (evicting its own tx_1 due to max_transactions=1 and
+        // running blob GC) — it must claim tx_3 and MUST NOT delete session B's blob for tx_2!
+        let tx_a2 = session_a
+            .record(
+                "block_edit",
+                "edit z.txt",
+                vec![FileMutation {
+                    original_path: file_z.clone(),
+                    new_path: None,
+                    before_bytes: Some(b"z-before\n".to_vec()),
+                    before_mode: None,
+                    after_hash: Some(sha256_hex(b"z-after\n")),
+                    deleted: false,
+                }],
+            )
+            .unwrap();
+        assert_eq!(tx_a2, "tx_3");
+
+        // Offline recovery (fresh journal) sees tx_2 and tx_3 intact, and undoing tx_2 restores y.txt.
+        let reloaded = EditJournal::with_persistence(journal_dir).unwrap();
+        let ids: Vec<String> = reloaded.list(ws.path()).into_iter().map(|t| t.id).collect();
+        assert!(ids.contains(&"tx_2".to_string()), "missing tx_2: {ids:?}");
+        assert!(ids.contains(&"tx_3".to_string()), "missing tx_3: {ids:?}");
+
+        let undone = reloaded
+            .undo(
+                ws.path(),
+                &UndoArgs {
+                    tx_id: Some("tx_2".to_string()),
+                    ..UndoArgs::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(undone.tx_id, "tx_2");
+        assert_eq!(fs::read(&file_y).unwrap(), b"y-before-unique\n");
     }
 }

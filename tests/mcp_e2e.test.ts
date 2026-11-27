@@ -901,16 +901,30 @@ test('Antigravity client caps eval output <= 8 KiB, spills to res_N, and support
       });
       expect(Buffer.byteLength(spilled, 'utf8')).toBeLessThanOrEqual(8192);
       expect(spilled).toContain('[Full result saved as res_1');
+      // D5: Python eval spill emits valid Python kwargs (`offset=..., limit=...`, `regex=True`), never JS object literals.
+      expect(spilled).toContain('regex=True');
+      expect(spilled).not.toContain('{ offset:');
 
-      // Python regex + multi-term BM25 ranking over spilled eval output.
+      // D4 + D5: Follow the emitted Python `offset=` hint directly inside a Python cell and verify it
+      // executes without NameError and returns the exact first omitted line right after the head block!
+      const offsetMatch = spilled.match(/await tool\.result\("res_1", offset=(\d+), limit=(\d+)\)/);
+      expect(offsetMatch).not.toBeNull();
+      const nextOffset = Number(offsetMatch![1]);
+      const headChunk = spilled.split('\n... [omitted ')[0]!;
+      const lastHeadLine = headChunk.trimEnd().split('\n').at(-1)!;
+      expect(lastHeadLine).toContain(`line_${String(nextOffset - 1).padStart(3, '0')}:`);
+
+      // Python regex + multi-term BM25 ranking + executing emitted Python continuation call verbatim.
       const pyQuery = await call('eval', {
         workspace,
         language: 'py',
         code: [
           'import json',
+          `next_page = ${offsetMatch![0]}`,
           'rx = await tool.result("res_1", query=r"line_120:.*timeout$", regex=True)',
           'bm = await tool.result("res_1", query="billing retry")',
           'print(json.dumps({',
+          '    "next_first_line": next_page.items[0]["line"],',
           '    "rx_count": len(rx.items),',
           '    "rx_line": rx.items[0]["line"],',
           '    "bm_count": len(bm.items),',
@@ -919,6 +933,7 @@ test('Antigravity client caps eval output <= 8 KiB, spills to res_N, and support
         ].join('\n'),
       });
       expect(JSON.parse(pyQuery)).toEqual({
+        next_first_line: nextOffset + 1,
         rx_count: 1,
         rx_line: 121,
         bm_count: 2,
@@ -989,6 +1004,22 @@ test('snapshot_read :outline, session dedup + :full bypass, and block_edit sym: 
     const forced = await call('snapshot_read', { workspace, path: 'service.ts:full' });
     expect(forced).toContain('return n * 3;');
 
+    // D3: eval bridge `tool.read` bypasses dedup AND never suppresses model's first read.
+    await writeFile(join(cwd, 'bridge_only.txt'), 'bridge line 1\nbridge line 2\n');
+    const evalBridgeOut = await call('eval', {
+      workspace,
+      language: 'py',
+      code: [
+        'a = await tool.read(path="service.ts:1-3")',
+        'b = await tool.read(path="bridge_only.txt")',
+        'print("return x + 1;" in a.text and "unchanged since earlier" not in a.text and len(b.text) > 0)',
+      ].join('\n'),
+    });
+    expect(evalBridgeOut).toBe('True');
+    const modelFirstBridgeFile = await call('snapshot_read', { workspace, path: 'bridge_only.txt' });
+    expect(modelFirstBridgeFile).toContain('1:bridge line 1');
+    expect(modelFirstBridgeFile).not.toContain('unchanged since earlier');
+
     // 3. Ambiguous unqualified `sym:run` fails loudly listing both candidates.
     const ambigErr = await call(
       'block_edit',
@@ -1001,7 +1032,8 @@ test('snapshot_read :outline, session dedup + :full bypass, and block_edit sym: 
     expect(ambigErr).toContain('Worker::run');
     expect(ambigErr).toContain('Runner::run');
 
-    // 4. Qualified `sym:Worker::run` replaces exact method cleanly.
+    // 4. Qualified `sym:Worker::run` replaces exact method cleanly, and D2 post-edit re-read
+    // returns fresh lines under the new tag (never a false "unchanged" dedup stub).
     await call('block_edit', {
       workspace,
       input: [
@@ -1015,6 +1047,10 @@ test('snapshot_read :outline, session dedup + :full bypass, and block_edit sym: 
     const updated = await readFile(file, 'utf8');
     expect(updated).toContain('return x + 100;');
     expect(updated).toContain('return x + 2;');
+
+    const postEditRead = await call('snapshot_read', { workspace, path: 'service.ts:1-5' });
+    expect(postEditRead).toContain('return x + 100;');
+    expect(postEditRead).not.toContain('unchanged since earlier');
   });
 }, 30_000);
 
@@ -1029,7 +1065,18 @@ test('lsp impact degrades cleanly to tree-sitter fallback and surfaces HEAD-anch
         ...(date ? { GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date } : {}),
       });
       const proc = Bun.spawnSync(
-        ['git', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', ...args],
+        [
+          'git',
+          '-c',
+          'core.fsmonitor=false',
+          '-c',
+          'core.hooksPath=/dev/null',
+          '-c',
+          'commit.gpgsign=false',
+          '-c',
+          'tag.gpgsign=false',
+          ...args,
+        ],
         { cwd, env, stdout: 'pipe', stderr: 'pipe' },
       );
       expect(proc.exitCode).toBe(0);

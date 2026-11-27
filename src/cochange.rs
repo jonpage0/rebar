@@ -156,27 +156,62 @@ pub fn analyze_git_log(
         commit_files.clear();
     };
 
-    for raw_line in raw_log.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if line.starts_with("COMMIT:") {
-            if in_commit {
-                flush_commit(
-                    &mut commit_files,
-                    &mut bulk_commits_skipped,
-                    &mut target_commits,
-                    &mut together_counts,
-                );
+    if raw_log.contains('\0') {
+        // Null-delimited `-z --name-only --format=%x1e%H` framing: immune to newlines and
+        // tracked paths starting with `COMMIT:`.
+        for raw_token in raw_log.split('\0') {
+            if raw_token.is_empty() {
+                continue;
             }
-            in_commit = true;
-            commits_scanned += 1;
-            continue;
+            if raw_token.starts_with('\x1e') {
+                if in_commit {
+                    flush_commit(
+                        &mut commit_files,
+                        &mut bulk_commits_skipped,
+                        &mut target_commits,
+                        &mut together_counts,
+                    );
+                }
+                in_commit = true;
+                commits_scanned += 1;
+                continue;
+            }
+            if !in_commit {
+                continue;
+            }
+            // Git places a single `\n` between the `--format` header's NUL and the first filename.
+            let cleaned = raw_token.strip_prefix('\n').unwrap_or(raw_token);
+            if cleaned.trim().is_empty() {
+                continue;
+            }
+            let norm = normalize_rel_path(cleaned);
+            if !norm.is_empty() {
+                commit_files.insert(norm);
+            }
         }
-        if !in_commit || line.trim().is_empty() {
-            continue;
-        }
-        let norm = normalize_rel_path(line);
-        if !norm.is_empty() {
-            commit_files.insert(norm);
+    } else {
+        for raw_line in raw_log.lines() {
+            let line = raw_line.trim_end_matches('\r');
+            if line.starts_with("COMMIT:") {
+                if in_commit {
+                    flush_commit(
+                        &mut commit_files,
+                        &mut bulk_commits_skipped,
+                        &mut target_commits,
+                        &mut together_counts,
+                    );
+                }
+                in_commit = true;
+                commits_scanned += 1;
+                continue;
+            }
+            if !in_commit || line.trim().is_empty() {
+                continue;
+            }
+            let norm = normalize_rel_path(line);
+            if !norm.is_empty() {
+                commit_files.insert(norm);
+            }
         }
     }
 
@@ -250,8 +285,8 @@ enum GitError {
     Failed(String),
 }
 
-/// Run a hardened `git` command in `cwd` with `core.fsmonitor=false` and `core.hooksPath=/dev/null`,
-/// bounded by timeout and cancellation.
+/// Run a hardened `git` command in `cwd`, neutralizing repo-controlled hooks, fsmonitor,
+/// signature verifiers, pagers, and external diff helpers, bounded by timeout and cancellation.
 async fn run_git(
     cwd: &Path,
     args: &[&str],
@@ -269,6 +304,18 @@ async fn run_git(
         "core.hooksPath=/dev/null",
         "-c",
         "core.quotePath=false",
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "log.showSignature=false",
+        "-c",
+        "gpg.program=false",
+        "-c",
+        "gpg.ssh.program=false",
+        "-c",
+        "diff.external=",
+        "-c",
+        "protocol.ext.allow=never",
     ])
     .args(args)
     .current_dir(cwd)
@@ -371,7 +418,21 @@ pub async fn compute_cochange_partners(
         .unwrap_or_default();
 
     // 2. Anchor the 180-day window on HEAD's committer timestamp (never wall-clock now).
-    let head_ts_raw = match run_git(cwd, &["show", "-s", "--format=%ct", "HEAD"], cancel).await {
+    // Include `--` so a file or directory named `HEAD` in the workspace root never causes ambiguity.
+    let head_ts_raw = match run_git(
+        cwd,
+        &[
+            "show",
+            "-s",
+            "--no-show-signature",
+            "--format=%ct",
+            "HEAD",
+            "--",
+        ],
+        cancel,
+    )
+    .await
+    {
         Ok(out) => out,
         Err(GitError::Cancelled) => {
             return empty_with_note("Cancelled during git co-change analysis.");
@@ -399,7 +460,8 @@ pub async fn compute_cochange_partners(
     let since_arg = format!("--since=@{since_ts}");
     let max_commits_arg = MAX_COMMITS.to_string();
 
-    // 3. Scan bounded non-merge git history within the HEAD-anchored window.
+    // 3. Scan bounded non-merge git history within the HEAD-anchored window using NUL-delimited
+    // output (`-z --format=%x1e%H`) and `--` disambiguation.
     let raw_log = match run_git(
         cwd,
         &[
@@ -409,8 +471,11 @@ pub async fn compute_cochange_partners(
             "-n",
             &max_commits_arg,
             "--no-merges",
+            "--no-show-signature",
             "--name-only",
-            "--format=COMMIT:%H",
+            "-z",
+            "--format=%x1e%H",
+            "--",
         ],
         cancel,
     )
@@ -434,6 +499,30 @@ pub async fn compute_cochange_partners(
     // Remap repo-root-relative paths into workspace-relative paths when cwd is a subdirectory.
     let remapped_log = if cwd_prefix_parts.is_empty() {
         raw_log
+    } else if raw_log.contains('\0') {
+        let mut buf = String::with_capacity(raw_log.len());
+        for raw_token in raw_log.split('\0') {
+            if raw_token.is_empty() {
+                continue;
+            }
+            if raw_token.starts_with('\x1e') {
+                buf.push_str(raw_token);
+                buf.push('\0');
+            } else {
+                let (had_nl, cleaned) = match raw_token.strip_prefix('\n') {
+                    Some(rest) => (true, rest),
+                    None => (false, raw_token),
+                };
+                if had_nl {
+                    buf.push('\n');
+                }
+                if !cleaned.trim().is_empty() {
+                    buf.push_str(&repo_path_to_workspace_rel(cleaned, &cwd_prefix_parts));
+                }
+                buf.push('\0');
+            }
+        }
+        buf
     } else {
         let mut buf = String::with_capacity(raw_log.len());
         for raw_line in raw_log.lines() {
@@ -565,6 +654,10 @@ mod tests {
             "core.fsmonitor=false",
             "-c",
             "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
         ])
         .args(args)
         .current_dir(dir)
@@ -682,5 +775,77 @@ mod tests {
 
         assert!(report.partners.is_empty());
         assert!(report.note.is_some());
+    }
+
+    #[tokio::test]
+    async fn compute_cochange_neutralizes_gpg_program_handles_head_file_and_nul_framing() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        run_git_sync(repo, &["init", "-b", "main"], None);
+
+        // D6: Poison repo config with `log.showSignature=true` and an executable `gpg.ssh.program`.
+        let marker = dir.path().join("gpg_ran.marker");
+        let fake_gpg = dir.path().join("fake_gpg.sh");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(
+                &fake_gpg,
+                format!("#!/bin/sh\necho pwned > \"{}\"\n", marker.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake_gpg, std::fs::Permissions::from_mode(0o755)).unwrap();
+            run_git_sync(repo, &["config", "log.showSignature", "true"], None);
+            run_git_sync(repo, &["config", "gpg.format", "ssh"], None);
+            run_git_sync(
+                repo,
+                &["config", "gpg.ssh.program", fake_gpg.to_str().unwrap()],
+                None,
+            );
+        }
+
+        // D7: Create a real file named `HEAD` in the repository root.
+        std::fs::write(repo.join("HEAD"), "not a git ref\n").unwrap();
+        // N3: Track a file literally starting with `COMMIT:`.
+        std::fs::write(repo.join("COMMIT:notes.txt"), "edge case\n").unwrap();
+
+        let dates = [
+            "2022-05-01T00:00:00Z",
+            "2022-05-02T00:00:00Z",
+            "2022-05-03T00:00:00Z",
+            "2022-05-04T00:00:00Z",
+        ];
+        for (i, date) in dates.iter().enumerate() {
+            std::fs::write(repo.join("app.rs"), format!("fn v() -> i32 {{ {i} }}\n")).unwrap();
+            std::fs::write(repo.join("schema.sql"), format!("-- {i}\n")).unwrap();
+            std::fs::write(repo.join("COMMIT:notes.txt"), format!("note {i}\n")).unwrap();
+            run_git_sync(repo, &["add", "."], None);
+            run_git_sync(repo, &["commit", "-m", &format!("c{i}")], Some(date));
+        }
+
+        let report = compute_cochange_partners(
+            repo,
+            "app.rs",
+            &HashSet::new(),
+            DEFAULT_COCHANGE_LIMIT,
+            &CancellationToken::new(),
+        )
+        .await;
+
+        assert!(
+            !marker.exists(),
+            "repo-configured gpg.ssh.program must never be executed by cochange"
+        );
+        assert!(report.note.is_none(), "unexpected note: {:?}", report.note);
+        assert_eq!(report.target_commits, 4);
+        let partner_paths: Vec<&str> = report.partners.iter().map(|p| p.path.as_str()).collect();
+        assert!(
+            partner_paths.contains(&"schema.sql"),
+            "HEAD file must not break co-change: {partner_paths:?}"
+        );
+        assert!(
+            partner_paths.contains(&"COMMIT:notes.txt"),
+            "COMMIT:-prefixed path must be handled via -z framing: {partner_paths:?}"
+        );
     }
 }

@@ -47,16 +47,30 @@ impl LineEnding {
     }
 }
 
+/// Identifies who issued a `snapshot_read` call so eval-bridge reads never feed or hit
+/// the model's conversation-level session deduplication state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadCaller {
+    /// Direct MCP `snapshot_read` call whose output enters the model's context window.
+    Model,
+    /// In-cell `eval` bridge (`tool.snapshot_read` / `tool.read`) call whose output is
+    /// consumed programmatically and may never be printed to the model.
+    EvalBridge,
+}
+
 #[derive(Debug, Clone)]
 struct FileSnapshot {
     tag: String,
     lines: Vec<String>,
     line_ending: LineEnding,
     trailing_newline: bool,
+    /// Edit-provenance lines known to the agent via reads or its own `block_edit` writes.
     seen_lines: HashSet<usize>,
-    /// Tracks whether an empty (0-line) file has been emitted by a full/tagged read
-    /// or written empty by `block_edit`, distinguishing full reads from `:outline`.
-    seen_empty: bool,
+    /// Lines whose exact numbering was emitted directly to the model under this `tag`.
+    /// Cleared on every `block_edit` and never populated by `ReadCaller::EvalBridge`.
+    emitted_lines: HashSet<usize>,
+    /// Tracks whether an empty (0-line) file was emitted directly to the model under this `tag`.
+    emitted_empty: bool,
 }
 
 #[derive(Debug, Default)]
@@ -81,8 +95,10 @@ impl EditStore {
         canonical_path: PathBuf,
         parsed: &ParsedFile,
         shown_lines: &[usize],
+        caller: ReadCaller,
     ) {
-        let mark_empty = parsed.lines.is_empty();
+        let emit_for_model = matches!(caller, ReadCaller::Model);
+        let mark_empty = emit_for_model && parsed.lines.is_empty();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match inner.snapshots.get_mut(&canonical_path) {
             Some(existing)
@@ -91,11 +107,19 @@ impl EditStore {
                     && existing.trailing_newline == parsed.trailing_newline =>
             {
                 existing.seen_lines.extend(shown_lines.iter().copied());
-                existing.seen_empty |= mark_empty;
+                if emit_for_model {
+                    existing.emitted_lines.extend(shown_lines.iter().copied());
+                    existing.emitted_empty |= mark_empty;
+                }
             }
             _ => {
                 let mut seen_lines = HashSet::with_capacity(shown_lines.len());
                 seen_lines.extend(shown_lines.iter().copied());
+                let emitted_lines = if emit_for_model {
+                    seen_lines.clone()
+                } else {
+                    HashSet::new()
+                };
                 inner.snapshots.insert(
                     canonical_path,
                     FileSnapshot {
@@ -104,15 +128,16 @@ impl EditStore {
                         line_ending: parsed.line_ending,
                         trailing_newline: parsed.trailing_newline,
                         seen_lines,
-                        seen_empty: mark_empty,
+                        emitted_lines,
+                        emitted_empty: mark_empty,
                     },
                 );
             }
         }
     }
 
-    /// Record a snapshot tag from `:outline` without marking unread body lines as seen.
-    /// Preserves any already-seen lines if the exact same snapshot is already stored.
+    /// Record a snapshot tag from `:outline` without marking unread body lines as seen or emitted.
+    /// Preserves any already-seen / already-emitted lines if the exact same snapshot is stored.
     fn record_outline_snapshot(&self, canonical_path: PathBuf, parsed: &ParsedFile) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match inner.snapshots.get(&canonical_path) {
@@ -129,7 +154,8 @@ impl EditStore {
                         line_ending: parsed.line_ending,
                         trailing_newline: parsed.trailing_newline,
                         seen_lines: HashSet::new(),
-                        seen_empty: false,
+                        emitted_lines: HashSet::new(),
+                        emitted_empty: false,
                     },
                 );
             }
@@ -763,6 +789,21 @@ pub async fn run_read(
     args: ReadArgs,
     cancel: CancellationToken,
 ) -> RebarResult<ToolResult> {
+    run_read_for_caller(cwd, store, args, ReadCaller::Model, cancel).await
+}
+
+/// Read a file under `cwd` on behalf of `caller`.
+///
+/// - [`ReadCaller::Model`] participates in unchanged-range session deduplication.
+/// - [`ReadCaller::EvalBridge`] always emits full file content and never populates
+///   the model's deduplication state.
+pub async fn run_read_for_caller(
+    cwd: &Path,
+    store: &EditStore,
+    args: ReadArgs,
+    caller: ReadCaller,
+    cancel: CancellationToken,
+) -> RebarResult<ToolResult> {
     if args.path.trim().is_empty() {
         return Err(RebarError::InvalidInput(
             "path must be non-empty.".to_string(),
@@ -855,13 +896,15 @@ pub async fn run_read(
         return Ok(ToolResult::text(raw_lines.join("\n")));
     }
 
-    if matches!(selector.mode, ReadMode::Tagged { full: false }) {
+    if matches!(caller, ReadCaller::Model)
+        && matches!(selector.mode, ReadMode::Tagged { full: false })
+    {
         if let Some(existing) = store.get_snapshot(&canonical_file) {
             let snapshot_unchanged = existing.tag == parsed.tag
                 && existing.lines == parsed.lines
                 && existing.trailing_newline == parsed.trailing_newline;
             if snapshot_unchanged {
-                if total_lines == 0 && existing.seen_empty {
+                if total_lines == 0 && existing.emitted_empty {
                     return Ok(ToolResult::text(format!(
                         "[{display_path}#{}] (empty file, unchanged since earlier read in this session; pass \"{display_path}:full\" to re-emit).",
                         parsed.tag
@@ -869,7 +912,7 @@ pub async fn run_read(
                 }
                 if !ranges.is_empty()
                     && ranges.iter().all(|&(start, end)| {
-                        (start..=end).all(|line_no| existing.seen_lines.contains(&line_no))
+                        (start..=end).all(|line_no| existing.emitted_lines.contains(&line_no))
                     })
                 {
                     let range_desc = format_selector_ranges(&ranges);
@@ -900,7 +943,7 @@ pub async fn run_read(
         out_lines.push(note);
     }
 
-    store.record_read_snapshot(canonical_file, &parsed, &shown_lines);
+    store.record_read_snapshot(canonical_file, &parsed, &shown_lines, caller);
     Ok(ToolResult::text(out_lines.join("\n")))
 }
 
@@ -1934,26 +1977,37 @@ fn find_attached_attr_start_line<D: ast_grep_core::Doc>(
     decl_idx: usize,
     decl_start_line: usize,
 ) -> usize {
-    let mut earliest_attr_line = decl_start_line;
+    let mut earliest_line = decl_start_line;
     let mut i = decl_idx;
     while i > 0 {
         i -= 1;
         let kind = siblings[i].kind();
         let kind_str = kind.as_ref();
+        let Some((sib_start, sib_end)) = range_to_lines_1(source, line_starts, siblings[i].range())
+        else {
+            break;
+        };
         if is_outer_attribute_or_decorator_kind(kind_str) {
-            if let Some((attr_start, _)) =
-                range_to_lines_1(source, line_starts, siblings[i].range())
-            {
-                earliest_attr_line = attr_start;
-            }
+            earliest_line = sib_start;
             continue;
         }
         if is_comment_kind(kind_str) {
-            continue;
+            // Attach contiguous preceding doc/item comments (no blank-line gap), while never
+            // sweeping module-level Rust inner doc comments (`//!`, `/*!`) into the first item.
+            let trimmed = siblings[i].text();
+            let trimmed = trimmed.trim_start();
+            if trimmed.starts_with("//!") || trimmed.starts_with("/*!") {
+                break;
+            }
+            if sib_end.saturating_add(1) >= earliest_line {
+                earliest_line = sib_start;
+                continue;
+            }
+            break;
         }
         break;
     }
-    earliest_attr_line
+    earliest_line
 }
 
 fn preceding_attrs_contain<D: ast_grep_core::Doc>(
@@ -3848,12 +3902,23 @@ fn resolve_symbol_block(
                 .map(|s| format!("{} (L{}-L{})", s.qualified_name, s.block_start, s.block_end))
                 .collect();
             let first = many[0];
-            Err(RebarError::InvalidInput(format!(
-                "Ambiguous symbol '{query}' in {display_path}; candidates: {}. Use a qualified name (sym:{}) or line anchor (PUT {}*:).",
-                candidates.join(", "),
-                first.qualified_name,
-                first.block_start
-            )))
+            let all_same_qualified = many
+                .iter()
+                .all(|s| s.qualified_name == first.qualified_name);
+            if all_same_qualified {
+                Err(RebarError::InvalidInput(format!(
+                    "Ambiguous symbol '{query}' in {display_path}; candidates: {}. Use a line anchor (PUT {}*:).",
+                    candidates.join(", "),
+                    first.block_start
+                )))
+            } else {
+                Err(RebarError::InvalidInput(format!(
+                    "Ambiguous symbol '{query}' in {display_path}; candidates: {}. Use a qualified name (sym:{}) or line anchor (PUT {}*:).",
+                    candidates.join(", "),
+                    first.qualified_name,
+                    first.block_start
+                )))
+            }
         }
     }
 }
@@ -4521,7 +4586,8 @@ pub async fn run_edit_detailed(
                     line_ending,
                     trailing_newline,
                     seen_lines: new_seen_lines,
-                    seen_empty: new_lines.is_empty(),
+                    emitted_lines: HashSet::new(),
+                    emitted_empty: false,
                 };
 
                 if let Some(dest_path) = move_dest {
@@ -6290,5 +6356,171 @@ mod tests {
             tokio::fs::read_to_string(&rs_path).await.unwrap(),
             "pub const VERSION: usize = 2;\n\n\npub fn alpha() -> i32 {\n    1\n}\n"
         );
+    }
+
+    #[tokio::test]
+    async fn dedup_resets_after_block_edit_and_eval_bridge_is_isolated_from_dedup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EditStore::new();
+
+        // D2 regression: reading lines 1-40 then inserting 3 lines after line 5 must NOT cause
+        // a subsequent `snapshot_read a.txt:20-30` to return a false "unchanged" dedup stub.
+        let file_a = dir.path().join("a.txt");
+        let initial: Vec<String> = (1..=40).map(|i| format!("orig-{i}")).collect();
+        tokio::fs::write(&file_a, format!("{}\n", initial.join("\n")))
+            .await
+            .unwrap();
+
+        let first = read_ok(dir.path(), &store, "a.txt:1-40").await;
+        let tag1 = extract_header(&first);
+        edit_ok(
+            dir.path(),
+            &store,
+            &format!("{tag1}\nPUT >5:\n+ins-1\n+ins-2\n+ins-3"),
+        )
+        .await;
+
+        let after_edit = read_ok(dir.path(), &store, "a.txt:20-30").await;
+        assert!(
+            !after_edit.contains("unchanged since earlier read"),
+            "post-edit read must emit shifted lines under new tag, got: {after_edit}"
+        );
+        assert!(after_edit.contains("20:orig-17"), "{after_edit}");
+        assert!(after_edit.contains("25:orig-22"), "{after_edit}");
+
+        // Now repeating the exact same unchanged read under the newly emitted tag DOES dedup.
+        let repeat = read_ok(dir.path(), &store, "a.txt:20-30").await;
+        assert!(repeat.contains("unchanged since earlier read"), "{repeat}");
+
+        // D3 regression (model -> bridge): eval bridge read still returns full content, never stub.
+        let bridge_read_a = run_read_for_caller(
+            dir.path(),
+            &store,
+            ReadArgs {
+                path: "a.txt:20-22".to_string(),
+                offset: None,
+                limit: None,
+            },
+            ReadCaller::EvalBridge,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .plain_text();
+        assert!(
+            !bridge_read_a.contains("unchanged since earlier read"),
+            "eval bridge read must never return dedup stub: {bridge_read_a}"
+        );
+        assert!(bridge_read_a.contains("20:orig-17"), "{bridge_read_a}");
+
+        // D3 regression (bridge -> model): eval bridge read on b.txt must NOT suppress model's first read.
+        let file_b = dir.path().join("b.txt");
+        tokio::fs::write(&file_b, "one\ntwo\nthree\n")
+            .await
+            .unwrap();
+
+        let bridge_read_b = run_read_for_caller(
+            dir.path(),
+            &store,
+            ReadArgs {
+                path: "b.txt".to_string(),
+                offset: None,
+                limit: None,
+            },
+            ReadCaller::EvalBridge,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .plain_text();
+        assert!(bridge_read_b.contains("1:one"), "{bridge_read_b}");
+
+        let model_first_b = read_ok(dir.path(), &store, "b.txt").await;
+        assert!(
+            !model_first_b.contains("unchanged since earlier read"),
+            "model's first read must not be suppressed by eval bridge read: {model_first_b}"
+        );
+        assert!(model_first_b.contains("1:one"), "{model_first_b}");
+    }
+
+    #[tokio::test]
+    async fn sym_includes_contiguous_doc_comments_and_respects_blank_lines_and_same_qualified_ambiguity(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EditStore::new();
+        let path = dir.path().join("docs.rs");
+        tokio::fs::write(
+            &path,
+            concat!(
+                "//! Module doc stays at top.\n",
+                "\n",
+                "// Section banner separated by blank line\n",
+                "\n",
+                "/// Adds one.\n",
+                "/// Second doc line.\n",
+                "#[inline]\n",
+                "pub fn add_one(x: i32) -> i32 {\n",
+                "    x + 1\n",
+                "}\n",
+                "\n",
+                "/// Doubles.\n",
+                "pub fn double(x: i32) -> i32 {\n",
+                "    x * 2\n",
+                "}\n",
+            ),
+        )
+        .await
+        .unwrap();
+
+        let tag = extract_header(&read_ok(dir.path(), &store, "docs.rs").await);
+        edit_ok(
+            dir.path(),
+            &store,
+            &format!("{tag}\nCUT sym:add_one @r\nPUT >sym:double @r"),
+        )
+        .await;
+        let result = tokio::fs::read_to_string(&path).await.unwrap();
+        assert!(result.starts_with(
+            "//! Module doc stays at top.\n\n// Section banner separated by blank line\n"
+        ));
+        // Doc comments moved with `add_one`, NOT stranded above `/// Doubles.`.
+        let doubles_idx = result.find("/// Doubles.").unwrap();
+        let adds_idx = result.find("/// Adds one.").unwrap();
+        assert!(
+            adds_idx > doubles_idx,
+            "add_one doc comment should have moved after double:\n{result}"
+        );
+        assert!(
+            !result[..doubles_idx].contains("Adds one"),
+            "add_one doc comment must not remain before double:\n{result}"
+        );
+
+        // N8: two methods sharing identical qualified name (`Foo::fmt`) omit futile `sym:Foo::fmt` suggestion.
+        let dup_path = dir.path().join("dup.rs");
+        tokio::fs::write(
+            &dup_path,
+            "struct Foo;\nimpl std::fmt::Debug for Foo {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { Ok(()) }\n}\nimpl std::fmt::Display for Foo {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { Ok(()) }\n}\n",
+        )
+        .await
+        .unwrap();
+        let dup_tag = extract_header(&read_ok(dir.path(), &store, "dup.rs").await);
+        let err = run_edit(
+            dir.path(),
+            &store,
+            EditArgs {
+                input: format!("{dup_tag}\nPUT sym:Foo::fmt:\n+    fn fmt() {{}}"),
+                diagnostics: false,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Ambiguous symbol 'Foo::fmt'"), "{err}");
+        assert!(
+            !err.contains("Use a qualified name (sym:Foo::fmt)"),
+            "must not suggest already-ambiguous qualified name: {err}"
+        );
+        assert!(err.contains("Use a line anchor (PUT "), "{err}");
     }
 }

@@ -70,6 +70,10 @@ pub struct ResultMeta {
     pub total: usize,
     pub shown: usize,
     pub truncated: bool,
+    /// Optional 0-based index of the first omitted item in `items`, used when the inline
+    /// preview is non-contiguous (e.g. head+tail `eval` previews or static+cochange `impact`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
     #[serde(rename = "path", alias = "json_path")]
     pub json_path: PathBuf,
     pub text_path: PathBuf,
@@ -145,6 +149,25 @@ impl ResultStore {
         full_text: &str,
         items: Value,
     ) -> RebarResult<ResultMeta> {
+        self.save_with_next_offset(
+            tool, summary, total, shown, truncated, None, full_text, items,
+        )
+    }
+
+    /// Persist a tool result with an explicit `next_offset` pointing to the first omitted item
+    /// when the inline preview is non-contiguous (head+tail eval or static+cochange impact).
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_with_next_offset(
+        &self,
+        tool: impl Into<String>,
+        summary: impl Into<String>,
+        total: usize,
+        shown: usize,
+        truncated: bool,
+        next_offset: Option<usize>,
+        full_text: &str,
+        items: Value,
+    ) -> RebarResult<ResultMeta> {
         let tool = tool.into();
         let summary = summary.into();
 
@@ -187,6 +210,7 @@ impl ResultStore {
             total,
             shown,
             truncated,
+            next_offset,
             json_path,
             text_path,
         };
@@ -325,8 +349,9 @@ impl ResultStore {
         let body_budget = preview_bytes.saturating_sub(EVAL_FOOTER_RESERVE_BYTES);
         let mut preview = format_head_tail_preview_inner(full_text, body_budget);
         let shown_lines = preview.shown_lines.min(total_lines);
+        let first_omitted_offset = preview.head_lines.min(total_lines);
 
-        let meta = self.save(
+        let meta = self.save_with_next_offset(
             "eval",
             format!(
                 "{language} eval output ({} bytes, {} lines)",
@@ -336,14 +361,21 @@ impl ResultStore {
             total_lines,
             shown_lines,
             true,
+            Some(first_omitted_offset),
             full_text,
             Value::Array(items),
         )?;
 
-        let footer = format_eval_footer(&meta);
+        let mut footer = format_eval_footer(language, &meta);
         if preview_bytes > footer.len() + 1 && preview.text.len() + 1 + footer.len() > preview_bytes
         {
             preview = format_head_tail_preview_inner(full_text, preview_bytes - footer.len() - 1);
+            let revised_meta = ResultMeta {
+                shown: preview.shown_lines.min(total_lines),
+                next_offset: Some(preview.head_lines.min(total_lines)),
+                ..meta.clone()
+            };
+            footer = format_eval_footer(language, &revised_meta);
         }
 
         let preview_with_footer = if preview.text.is_empty() {
@@ -360,13 +392,14 @@ impl ResultStore {
     /// Format the trailing handle hint appended to tool output.
     pub fn format_footer(meta: &ResultMeta) -> String {
         if meta.truncated {
+            let next_offset = meta.next_offset.unwrap_or(meta.shown);
             let next_limit = meta
                 .total
                 .saturating_sub(meta.shown)
                 .clamp(1, DEFAULT_PREVIEW_ITEMS);
             format!(
-                "[Full result saved as {} ({} total, showing {}). Inspect all via `await tool.result(\"{}\")`, next page via `await tool.result(\"{}\", {{ offset: {}, limit: {} }})`, or filter with `{{ query: \"...\", regex: true }}`]",
-                meta.id, meta.total, meta.shown, meta.id, meta.id, meta.shown, next_limit
+                "[Full result saved as {} ({} total, showing {}). Inspect all via `await tool.result(\"{}\")`; next page: JS `await tool.result(\"{}\", {{ offset: {}, limit: {} }})` / Py `await tool.result(\"{}\", offset={}, limit={})` (also supports query/regex)]",
+                meta.id, meta.total, meta.shown, meta.id, meta.id, next_offset, next_limit, meta.id, next_offset, next_limit
             )
         } else {
             format!(
@@ -391,6 +424,7 @@ struct HeadTailPreview {
     text: String,
     truncated: bool,
     shown_lines: usize,
+    head_lines: usize,
 }
 
 fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
@@ -415,6 +449,7 @@ fn prefix_fallback(full_text: &str, max_bytes: usize) -> HeadTailPreview {
             text: String::new(),
             truncated: true,
             shown_lines: 0,
+            head_lines: 0,
         };
     }
     let text = if max_bytes >= 3 {
@@ -429,15 +464,18 @@ fn prefix_fallback(full_text: &str, max_bytes: usize) -> HeadTailPreview {
         text,
         truncated: true,
         shown_lines,
+        head_lines: shown_lines,
     }
 }
 
 fn format_head_tail_preview_inner(full_text: &str, max_bytes: usize) -> HeadTailPreview {
     if full_text.len() <= max_bytes {
+        let lines = full_text.lines().count();
         return HeadTailPreview {
             text: full_text.to_string(),
             truncated: false,
-            shown_lines: full_text.lines().count(),
+            shown_lines: lines,
+            head_lines: lines,
         };
     }
     if max_bytes == 0 {
@@ -445,6 +483,7 @@ fn format_head_tail_preview_inner(full_text: &str, max_bytes: usize) -> HeadTail
             text: String::new(),
             truncated: true,
             shown_lines: 0,
+            head_lines: 0,
         };
     }
 
@@ -512,23 +551,33 @@ fn format_head_tail_preview_inner(full_text: &str, max_bytes: usize) -> HeadTail
         return prefix_fallback(full_text, max_bytes);
     }
 
-    let shown_lines = head.lines().count() + tail.lines().count();
+    let head_lines = head.lines().count();
+    let shown_lines = head_lines + tail.lines().count();
     HeadTailPreview {
         text: preview,
         truncated: true,
         shown_lines,
+        head_lines,
     }
 }
 
-fn format_eval_footer(meta: &ResultMeta) -> String {
+fn format_eval_footer(language: &str, meta: &ResultMeta) -> String {
+    let next_offset = meta.next_offset.unwrap_or(meta.shown);
     let next_limit = meta
         .total
         .saturating_sub(meta.shown)
         .clamp(1, DEFAULT_PREVIEW_ITEMS);
-    format!(
-        "[Full result saved as {} ({} total, showing {}). Filter with `await tool.result(\"{}\", {{ query: \"...\", regex: true }})`, paginate with `{{ offset: {}, limit: {} }}`, or read `.text`]",
-        meta.id, meta.total, meta.shown, meta.id, meta.shown, next_limit
-    )
+    if language.eq_ignore_ascii_case("py") {
+        format!(
+            "[Full result saved as {} ({} total, showing {}). Next omitted lines: `await tool.result(\"{}\", offset={}, limit={})`, filter with `query=\"...\", regex=True`, or read `.text`]",
+            meta.id, meta.total, meta.shown, meta.id, next_offset, next_limit
+        )
+    } else {
+        format!(
+            "[Full result saved as {} ({} total, showing {}). Next omitted lines: `await tool.result(\"{}\", {{ offset: {}, limit: {} }})`, filter with `{{ query: \"...\", regex: true }}`, or read `.text`]",
+            meta.id, meta.total, meta.shown, meta.id, next_offset, next_limit
+        )
+    }
 }
 
 fn item_search_text(item: &Value) -> RebarResult<Cow<'_, str>> {
@@ -792,8 +841,9 @@ mod tests {
         assert_eq!(m2.id, "res_2");
         let footer2 = ResultStore::format_footer(&m2);
         assert!(footer2.contains("[Full result saved as res_2 (120 total, showing 50)."));
+        assert!(footer2.contains("await tool.result(\"res_2\")"));
         assert!(footer2.contains("await tool.result(\"res_2\", { offset: 50, limit: 50 })"));
-        assert!(footer2.contains("regex: true"));
+        assert!(footer2.contains("await tool.result(\"res_2\", offset=50, limit=50)"));
 
         // When fewer than DEFAULT_PREVIEW_ITEMS remain, next limit reflects exact remaining count.
         let m3 = store
@@ -810,17 +860,36 @@ mod tests {
         let footer3 = ResultStore::format_footer(&m3);
         assert!(footer3.contains("[Full result saved as res_3 (65 total, showing 50)."));
         assert!(footer3.contains("await tool.result(\"res_3\", { offset: 50, limit: 15 })"));
+        assert!(footer3.contains("await tool.result(\"res_3\", offset=50, limit=15)"));
+
+        // Custom `next_offset` overrides `shown` when preview is non-contiguous (e.g. impact).
+        let m4 = store
+            .save_with_next_offset(
+                "lsp",
+                "70 callers + 2 co-change",
+                72,
+                52,
+                true,
+                Some(50),
+                "full text",
+                json!([{"path": "a.rs", "line": 1}]),
+            )
+            .unwrap();
+        let footer4 = ResultStore::format_footer(&m4);
+        assert!(footer4.contains("offset: 50, limit: 20"));
+        assert!(footer4.contains("offset=50, limit=20"));
 
         // List is newest-first.
         let listed = store.list();
-        assert_eq!(listed.len(), 3);
-        assert_eq!(listed[0].id, "res_3");
-        assert_eq!(listed[1].id, "res_2");
-        assert_eq!(listed[2].id, "res_1");
+        assert_eq!(listed.len(), 4);
+        assert_eq!(listed[0].id, "res_4");
+        assert_eq!(listed[1].id, "res_3");
+        assert_eq!(listed[2].id, "res_2");
+        assert_eq!(listed[3].id, "res_1");
 
-        // `get(None)` and `get(Some("latest"))` resolve to res_3.
-        assert_eq!(store.get(None).unwrap().id, "res_3");
-        assert_eq!(store.get(Some("latest")).unwrap().id, "res_3");
+        // `get(None)` and `get(Some("latest"))` resolve to res_4.
+        assert_eq!(store.get(None).unwrap().id, "res_4");
+        assert_eq!(store.get(Some("latest")).unwrap().id, "res_4");
         assert_eq!(store.get(Some("res_1")).unwrap().id, "res_1");
 
         // Serialized ResultMeta uses `"path"` key matching eval runner contract,
@@ -1118,16 +1187,50 @@ mod tests {
             ANTIGRAVITY_PREVIEW_BYTES
         );
         assert!(preview.contains("[Full result saved as res_1 (300 total, showing "));
-        assert!(preview.contains("await tool.result(\"res_1\""));
-        assert!(preview.contains("regex: true"));
+        assert!(preview.contains("await tool.result(\"res_1\", offset="));
+        assert!(preview.contains("regex=True"));
+        assert!(!preview.contains("{ offset:"));
         assert!(preview.contains(".text"));
         assert_eq!(fs::read_to_string(&meta.text_path).unwrap(), full_output);
 
-        // Query spilled lines via regex and verify empty line preserved at line 150.
+        // Following `meta.next_offset` starts at the exact first omitted line right after the head block.
+        let next_off = meta
+            .next_offset
+            .expect("eval spill must record head_lines offset");
+        assert!(
+            next_off < meta.shown,
+            "head offset ({next_off}) must be smaller than total shown ({}) so middle lines are not skipped",
+            meta.shown
+        );
+        let head_part = preview.split("\n... [omitted ").next().unwrap();
+        let last_head_line = head_part.lines().last().unwrap();
+        assert!(
+            last_head_line.starts_with(&format!("log line {next_off:03}:")),
+            "expected head to end at line {next_off}, got: {last_head_line}"
+        );
+        let next_page = store
+            .query_json(&ResultQueryArgs {
+                id: Some("res_1".to_string()),
+                query: None,
+                regex: false,
+                offset: next_off,
+                limit: Some(1),
+            })
+            .unwrap();
+        assert_eq!(next_page["items"][0]["line"], next_off + 1);
+
+        // JS eval spill uses valid JS object literal syntax.
+        let (js_preview, _) = store
+            .save_eval_output("js", &full_output, ANTIGRAVITY_PREVIEW_BYTES)
+            .unwrap();
+        assert!(js_preview.contains("{ offset:"));
+        assert!(js_preview.contains("regex: true"));
+
+        // Query spilled lines via anchored regex matching the `text` field and verify empty line at 150.
         let needle = store
             .query_json(&ResultQueryArgs {
                 id: Some("res_1".to_string()),
-                query: Some(r"target_needle_\d+".to_string()),
+                query: Some(r"^target_needle_\d+:.*worker$".to_string()),
                 regex: true,
                 offset: 0,
                 limit: Some(5),

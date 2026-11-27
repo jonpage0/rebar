@@ -133,6 +133,9 @@ pub struct LspDetailedResult {
     pub tool_result: ToolResult,
     /// Optional structured dataset: `(summary, total_count, shown_count, truncated, full_text, items_json)`.
     pub stored: Option<(String, usize, usize, bool, String, serde_json::Value)>,
+    /// Optional 0-based index of the first omitted item in `items_json` when the preview is
+    /// non-contiguous (e.g. `impact` showing static callers 1..=50 plus trailing co-change partners).
+    pub next_offset: Option<usize>,
 }
 
 impl LspDetailedResult {
@@ -140,6 +143,7 @@ impl LspDetailedResult {
         Self {
             tool_result,
             stored: None,
+            next_offset: None,
         }
     }
 }
@@ -3298,6 +3302,7 @@ struct FormattedImpact {
     total: usize,
     shown: usize,
     truncated: bool,
+    next_offset: Option<usize>,
     items_json: Value,
 }
 
@@ -3419,6 +3424,11 @@ fn format_impact_output(
         for row in &cochange_rows {
             let _ = write!(full_text, "\n{row}");
         }
+    } else if let Some(note) = cochange.and_then(|r| r.note.as_deref()) {
+        let _ = write!(
+            full_text,
+            "\nCo-change partners (git heuristic): skipped — {note}"
+        );
     }
 
     // Preview text under `preview_bytes` with tail-first heuristic shedding:
@@ -3531,10 +3541,22 @@ fn format_impact_output(
                 "\n... ({omitted} co-change partners omitted due to preview budget)"
             );
         }
+    } else if let Some(note) = cochange.and_then(|r| r.note.as_deref()) {
+        let note_line = format!("\nCo-change partners (git heuristic): skipped — {note}");
+        if preview_text.len() + note_line.len() <= preview_bytes {
+            preview_text.push_str(&note_line);
+        }
     }
 
     let shown = shown_static + shown_cochange;
     let truncated = shown_static < static_total || shown_cochange < cochange_partners.len();
+    // If static rows were trimmed while trailing co-change partners were shown, the first
+    // unshown item in `items` sits at index `shown_static` (not `shown_static + shown_cochange`).
+    let next_offset = if shown_static < static_total {
+        Some(shown_static)
+    } else {
+        None
+    };
 
     let summary = if cochange_partners.is_empty() {
         format!(
@@ -3554,6 +3576,7 @@ fn format_impact_output(
         total,
         shown,
         truncated,
+        next_offset,
         items_json: Value::Array(items),
     }
 }
@@ -4756,6 +4779,7 @@ pub async fn run_lsp_detailed_with_budget(
                     full_text,
                     Value::Array(items),
                 )),
+                next_offset: None,
             })
         }
 
@@ -4896,6 +4920,7 @@ pub async fn run_lsp_detailed_with_budget(
                     full_text,
                     items_json,
                 )),
+                next_offset: None,
             })
         }
 
@@ -5030,6 +5055,7 @@ pub async fn run_lsp_detailed_with_budget(
             Ok(LspDetailedResult {
                 tool_result: ToolResult::text(formatted.preview_text),
                 stored,
+                next_offset: None,
             })
         }
 
@@ -5188,6 +5214,7 @@ pub async fn run_lsp_detailed_with_budget(
                         full_text,
                         Value::Array(json_items),
                     )),
+                    next_offset: None,
                 })
             } else {
                 let val = client
@@ -5255,6 +5282,7 @@ pub async fn run_lsp_detailed_with_budget(
                         full_text,
                         Value::Array(json_items),
                     )),
+                    next_offset: None,
                 })
             }
         }
@@ -5801,6 +5829,7 @@ async fn run_impact(
     Ok(LspDetailedResult {
         tool_result: ToolResult::text(formatted.preview_text),
         stored,
+        next_offset: formatted.next_offset,
     })
 }
 
@@ -6048,6 +6077,7 @@ async fn run_workspace_symbols(
             full_text,
             Value::Array(items),
         )),
+        next_offset: None,
     })
 }
 
@@ -6122,6 +6152,7 @@ async fn run_workspace_cached_diagnostics(
             full_text,
             Value::Array(items),
         )),
+        next_offset: None,
     })
 }
 
@@ -7783,5 +7814,113 @@ mod tests {
         );
         assert!(formatted.preview_text.contains("more not shown."));
         assert_eq!(formatted.items_json.as_array().unwrap().len(), 20);
+    }
+
+    #[test]
+    fn impact_next_offset_preserves_unshown_static_callers_and_surfaces_cochange_skip_note() {
+        // D4 regression: 70 static callers + 2 co-change partners -> preview shows 50 static +
+        // 2 co-change (shown=52), so `next_offset` MUST be Some(50), not 52 (which would skip
+        // callers #51 and #52).
+        let entries: Vec<ImpactEntry> = (1..=70u32)
+            .map(|i| ImpactEntry {
+                depth: 1,
+                rel_path: format!("src/caller_{i:02}.rs"),
+                line: i,
+                column: 1,
+                symbol: format!("call_{i:02}"),
+                snippet: format!("target({i});"),
+                is_test: false,
+                via: "call_hierarchy".to_string(),
+            })
+            .collect();
+        let cochange = crate::cochange::CoChangeReport {
+            partners: vec![
+                crate::cochange::CoChangePartner {
+                    path: "schema.sql".to_string(),
+                    together: 4,
+                    target_commits: 4,
+                    confidence: 1.0,
+                },
+                crate::cochange::CoChangePartner {
+                    path: "docs.md".to_string(),
+                    together: 3,
+                    target_commits: 4,
+                    confidence: 0.75,
+                },
+            ],
+            target_commits: 4,
+            commits_scanned: 10,
+            bulk_commits_skipped: 0,
+            note: None,
+        };
+
+        let formatted = format_impact_output(
+            "target",
+            "src/core.rs",
+            1,
+            1,
+            &ImpactSource::LspVerified,
+            &entries,
+            Some(&cochange),
+            50,
+            16_384,
+        );
+        assert_eq!(formatted.total, 72);
+        assert_eq!(formatted.shown, 52);
+        assert!(formatted.truncated);
+        assert_eq!(formatted.next_offset, Some(50));
+
+        // Follow `next_offset` in ResultStore and verify item at offset 50 is caller_51.rs!
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::results::ResultStore::new(dir.path().to_path_buf());
+        let meta = store
+            .save_with_next_offset(
+                "lsp",
+                formatted.summary,
+                formatted.total,
+                formatted.shown,
+                formatted.truncated,
+                formatted.next_offset,
+                &formatted.full_text,
+                formatted.items_json,
+            )
+            .unwrap();
+        let footer = crate::results::ResultStore::format_footer(&meta);
+        assert!(footer.contains("offset=50, limit=20"), "{footer}");
+        let page = store
+            .query_json(&crate::results::ResultQueryArgs {
+                id: Some(meta.id),
+                query: None,
+                regex: false,
+                offset: meta.next_offset.unwrap(),
+                limit: Some(2),
+            })
+            .unwrap();
+        assert_eq!(page["items"][0]["path"], "src/caller_51.rs");
+        assert_eq!(page["items"][1]["path"], "src/caller_52.rs");
+
+        // N2: when co-change has a skip note and no partners, surface the note line honestly.
+        let skipped_cc = crate::cochange::CoChangeReport {
+            note: Some("Not a git repository; skipped co-change analysis.".to_string()),
+            ..crate::cochange::CoChangeReport::default()
+        };
+        let with_note = format_impact_output(
+            "target",
+            "src/core.rs",
+            1,
+            1,
+            &ImpactSource::LspVerified,
+            &entries[..1],
+            Some(&skipped_cc),
+            50,
+            12_288,
+        );
+        assert!(
+            with_note
+                .preview_text
+                .contains("Co-change partners (git heuristic): skipped — Not a git repository"),
+            "{}",
+            with_note.preview_text
+        );
     }
 }

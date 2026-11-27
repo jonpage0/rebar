@@ -49,17 +49,6 @@ pub struct TreeSitterImpactMatch {
     pub is_test: bool,
 }
 
-impl TreeSitterImpactMatch {
-    /// Short classification label for display and structured payloads.
-    pub fn kind_label(&self) -> &'static str {
-        if self.is_call {
-            "call"
-        } else {
-            "ref"
-        }
-    }
-}
-
 /// Complete report from a Tier 2 tree-sitter syntactic impact scan, including explicit disclosure
 /// counters for skipped files and enforced scan caps.
 #[derive(Debug, Clone, Default, Serialize)]

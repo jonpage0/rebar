@@ -270,7 +270,14 @@ async fn dispatch_bridge_tool(
             let parsed: ReadArgs = serde_json::from_value(args).map_err(|e| {
                 RebarError::InvalidInput(format!("Invalid snapshot_read arguments: {e}"))
             })?;
-            edit::run_read(&state.cwd, &state.edit_store, parsed, cancel).await
+            edit::run_read_for_caller(
+                &state.cwd,
+                &state.edit_store,
+                parsed,
+                edit::ReadCaller::EvalBridge,
+                cancel,
+            )
+            .await
         }
         "ast_grep" => {
             let parsed: AstGrepArgs = serde_json::from_value(args).map_err(|e| {
@@ -321,12 +328,13 @@ async fn dispatch_bridge_tool(
                 .stored
                 .filter(|(_, total, _, _, _, _)| *total > 0)
             {
-                let meta = state.results.save(
+                let meta = state.results.save_with_next_offset(
                     "lsp",
                     summary,
                     total,
                     shown,
                     truncated,
+                    detailed.next_offset,
                     &full_text,
                     items,
                 )?;
@@ -377,9 +385,20 @@ async fn dispatch_tool(
     cancel: CancellationToken,
 ) -> RebarResult<ToolResult> {
     match name {
-        "snapshot_read" | "ast_grep" | "lsp" => {
-            dispatch_bridge_tool(state, name, args, cancel).await
+        "snapshot_read" => {
+            let parsed: ReadArgs = serde_json::from_value(args).map_err(|e| {
+                RebarError::InvalidInput(format!("Invalid snapshot_read arguments: {e}"))
+            })?;
+            edit::run_read_for_caller(
+                &state.cwd,
+                &state.edit_store,
+                parsed,
+                edit::ReadCaller::Model,
+                cancel,
+            )
+            .await
         }
+        "ast_grep" | "lsp" => dispatch_bridge_tool(state, name, args, cancel).await,
         "block_edit" => {
             let parsed: EditArgs = serde_json::from_value(args).map_err(|e| {
                 RebarError::InvalidInput(format!("Invalid block_edit arguments: {e}"))
