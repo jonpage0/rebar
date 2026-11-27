@@ -29,14 +29,12 @@ const BINARY_FILENAME: &str = "rebar";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TargetFilter {
-    /// Auto-detect installed Antigravity, T3 Code, Claude Code, and Codex profiles.
+    /// Auto-detect installed Antigravity, Claude Code, and Codex profiles.
     Auto,
-    /// Target Antigravity, T3 Code, Claude Code, and Codex (initializing missing defaults).
+    /// Target Antigravity, Claude Code, and Codex (initializing missing defaults).
     All,
-    /// Target only stock Antigravity (~/.gemini/config).
+    /// Target only Antigravity profiles (~/.gemini/config and any detected embedded Antigravity profiles).
     Antigravity,
-    /// Target only T3 Code Antigravity provider profiles (~/.t3/userdata/providers/antigravity/*/config).
-    T3,
     /// Target only Claude Code (~/.claude.json and detected ~/.claude-*/.claude.json profiles).
     Claude,
     /// Target only OpenAI Codex CLI (~/.codex/config.toml).
@@ -47,7 +45,6 @@ pub enum TargetFilter {
 #[serde(rename_all = "lowercase")]
 pub enum TargetKind {
     Antigravity,
-    T3,
     Claude,
     Codex,
     Custom,
@@ -55,7 +52,7 @@ pub enum TargetKind {
 
 impl TargetKind {
     pub fn is_antigravity_plugin(self) -> bool {
-        matches!(self, Self::Antigravity | Self::T3 | Self::Custom)
+        matches!(self, Self::Antigravity | Self::Custom)
     }
 }
 
@@ -63,9 +60,9 @@ impl TargetKind {
 pub struct InstallTarget {
     pub kind: TargetKind,
     pub label: String,
-    /// For Antigravity/T3/Custom: the `config` directory. For Claude/Codex: the parent dir of the config file.
+    /// For Antigravity/Custom: the `config` directory. For Claude/Codex: the parent dir of the config file.
     pub config_dir: PathBuf,
-    /// For Antigravity/T3/Custom: `config/plugins/rebar`. For Claude/Codex: the config file (`~/.claude.json` or `config.toml`).
+    /// For Antigravity/Custom: `config/plugins/rebar`. For Claude/Codex: the config file (`~/.claude.json` or `config.toml`).
     pub plugin_dir: PathBuf,
 }
 
@@ -229,7 +226,7 @@ fn is_t3_antigravity_profile(dir: &Path) -> bool {
         || dir.join("antigravity-cli").is_dir()
 }
 
-/// Discover Antigravity, T3 Code, Claude Code, and Codex configuration targets.
+/// Discover Antigravity, Claude Code, and Codex configuration targets.
 pub fn discover_targets(
     roots: &DiscoveryRoots,
     filter: TargetFilter,
@@ -275,10 +272,6 @@ pub fn discover_targets(
         filter,
         TargetFilter::Auto | TargetFilter::All | TargetFilter::Antigravity
     );
-    let include_t3 = matches!(
-        filter,
-        TargetFilter::Auto | TargetFilter::All | TargetFilter::T3
-    );
     let include_claude = matches!(
         filter,
         TargetFilter::Auto | TargetFilter::All | TargetFilter::Claude
@@ -302,9 +295,8 @@ pub fn discover_targets(
                 );
             }
         }
-    }
 
-    if include_t3 {
+        // Also auto-discover sandboxed Antigravity provider profiles (e.g. ~/.t3/userdata/providers/antigravity/*).
         if let Some(ref t3_userdata) = roots.t3_userdata {
             let providers_dir = t3_userdata.join("providers").join("antigravity");
             if let Ok(entries) = fs::read_dir(&providers_dir) {
@@ -320,10 +312,10 @@ pub fn discover_targets(
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or("profile");
-                    let label = format!("t3-code ({})", short_profile_id(name));
+                    let label = format!("antigravity ({})", short_profile_id(name));
                     let config_dir = profile_dir.join("config");
                     let plugin_dir = config_dir.join("plugins").join(PLUGIN_NAME);
-                    push_unique(TargetKind::T3, label, config_dir, plugin_dir);
+                    push_unique(TargetKind::Antigravity, label, config_dir, plugin_dir);
                 }
             }
         }
@@ -483,12 +475,12 @@ fn has_claude_legacy_entries(claude_json: &Path) -> bool {
         .any(|legacy| has_claude_mcp_entry(claude_json, legacy))
 }
 
-/// Inspect all detected Antigravity, T3 Code, Claude Code, and Codex profiles (used by `rebar doctor`).
+/// Inspect all detected Antigravity, Claude Code, and Codex profiles (used by `rebar doctor`).
 pub fn inspect_profiles(roots: &DiscoveryRoots) -> Vec<ProfileStatus> {
     discover_targets(roots, TargetFilter::Auto, &[])
         .into_iter()
         .map(|target| match target.kind {
-            TargetKind::Antigravity | TargetKind::T3 | TargetKind::Custom => {
+            TargetKind::Antigravity | TargetKind::Custom => {
                 let plugin_installed = target.plugin_dir.join("plugin.json").is_file();
                 let plugin_disabled_in_config = is_plugin_disabled_in_config(&target.config_dir);
                 let legacy_plugins = find_legacy_plugin_dirs(&target.config_dir);
@@ -1441,7 +1433,7 @@ fn install_codex_target(
     })
 }
 
-/// Install `rebar` into all selected/detected harnesses (Antigravity, T3 Code, Claude Code, Codex).
+/// Install `rebar` into all selected/detected harnesses (Antigravity, Claude Code, Codex).
 pub fn run_install(
     roots: &DiscoveryRoots,
     source_binary: &Path,
@@ -1457,7 +1449,7 @@ pub fn run_install(
     let targets = discover_targets(roots, options.target, &options.profiles);
     if targets.is_empty() {
         return Err(RebarError::NotFound(
-            "No Antigravity, T3 Code, Claude Code, or Codex profiles were detected. Pass `--target <antigravity|t3|claude|codex|all>` or `--profile <config-dir>` to specify a target."
+            "No Antigravity, Claude Code, or Codex profiles were detected. Pass `--target <antigravity|claude|codex|all>` or `--profile <config-dir>` to specify a target."
                 .to_string(),
         ));
     }
@@ -1480,7 +1472,7 @@ pub fn run_install(
         None
     };
 
-    // Resolve legacy AGENTS.md symlinks across all Antigravity/T3 targets BEFORE mutating
+    // Resolve legacy AGENTS.md symlinks across all Antigravity targets BEFORE mutating
     // any profile so chained symlinks are still identified even after the first link is removed.
     let predetected_agents: Vec<Option<PathBuf>> = targets
         .iter()
@@ -1496,7 +1488,7 @@ pub fn run_install(
     let mut outcomes = Vec::with_capacity(targets.len());
     for (target, legacy_agents) in targets.iter().zip(predetected_agents) {
         let outcome = match target.kind {
-            TargetKind::Antigravity | TargetKind::T3 | TargetKind::Custom => {
+            TargetKind::Antigravity | TargetKind::Custom => {
                 install_antigravity_target(target, source_binary, options, legacy_agents)?
             }
             TargetKind::Claude => {
@@ -1530,7 +1522,7 @@ pub fn run_uninstall(
 
     for target in &targets {
         let action = match target.kind {
-            TargetKind::Antigravity | TargetKind::T3 | TargetKind::Custom => {
+            TargetKind::Antigravity | TargetKind::Custom => {
                 if !target.plugin_dir.exists() {
                     "not installed".to_string()
                 } else if options.dry_run {
@@ -1655,7 +1647,7 @@ pub fn format_install_report(report: &InstallReport) -> String {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "Start a fresh Antigravity, T3 Code, Claude Code, or Codex session to load `rebar` (`rebar_tools` in Antigravity plugins)."
+            "Start a fresh Antigravity, Claude Code, or Codex session to load `rebar` (`rebar_tools` in Antigravity plugins)."
         );
     }
 
@@ -1670,7 +1662,7 @@ pub fn format_uninstall_report(report: &UninstallReport) -> String {
     if report.targets.is_empty() {
         let _ = writeln!(
             out,
-            "  No Antigravity, T3 Code, Claude Code, or Codex profiles detected."
+            "  No Antigravity, Claude Code, or Codex profiles detected."
         );
     } else {
         for item in &report.targets {
@@ -1734,8 +1726,8 @@ mod tests {
         let all = discover_targets(&roots, TargetFilter::Auto, &[]);
         assert_eq!(all.len(), 6);
         assert_eq!(all[0].kind, TargetKind::Antigravity);
-        assert_eq!(all[1].kind, TargetKind::T3);
-        assert_eq!(all[2].kind, TargetKind::T3);
+        assert_eq!(all[1].kind, TargetKind::Antigravity);
+        assert_eq!(all[2].kind, TargetKind::Antigravity);
         assert_eq!(all[3].kind, TargetKind::Claude);
         assert_eq!(all[3].plugin_dir, home.join(".claude.json"));
         assert_eq!(all[4].kind, TargetKind::Claude);
@@ -1743,10 +1735,9 @@ mod tests {
         assert_eq!(all[5].kind, TargetKind::Codex);
         assert_eq!(all[5].plugin_dir, codex.join("config.toml"));
 
-        assert_eq!(discover_targets(&roots, TargetFilter::T3, &[]).len(), 2);
         assert_eq!(
             discover_targets(&roots, TargetFilter::Antigravity, &[]).len(),
-            1
+            3
         );
         assert_eq!(discover_targets(&roots, TargetFilter::Claude, &[]).len(), 2);
         assert_eq!(discover_targets(&roots, TargetFilter::Codex, &[]).len(), 1);

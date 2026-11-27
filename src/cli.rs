@@ -22,7 +22,7 @@ use crate::types::{RebarError, RebarResult};
 #[command(
     name = "rebar",
     version,
-    about = "Standalone Rust MCP server and multi-harness installer for Antigravity, T3 Code, Claude Code, and Codex"
+    about = "Standalone Rust MCP server and multi-harness installer for Antigravity, Claude Code, and Codex"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -39,7 +39,7 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Install rebar into detected Antigravity, T3 Code, Claude Code, and Codex profiles.
+    /// Install rebar into detected Antigravity, Claude Code, and Codex profiles.
     Install {
         /// Which harness targets to install into (default: auto-detect all installed harnesses).
         #[arg(long, value_enum, default_value_t = TargetFilter::Auto)]
@@ -63,7 +63,7 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Uninstall rebar from detected Antigravity, T3 Code, Claude Code, and Codex profiles.
+    /// Uninstall rebar from detected Antigravity, Claude Code, and Codex profiles.
     Uninstall {
         /// Which harness targets to uninstall from (default: auto-detect all installed harnesses).
         #[arg(long, value_enum, default_value_t = TargetFilter::Auto)]
@@ -291,12 +291,12 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
     let _ = writeln!(out);
     let _ = writeln!(
         out,
-        "Coding-agent profiles (Antigravity / T3 Code / Claude Code / Codex):"
+        "Coding-agent profiles (Antigravity / Claude Code / Codex):"
     );
     if report.profiles.is_empty() {
         let _ = writeln!(
             out,
-            "  [none]    No Antigravity, T3 Code, Claude Code, or Codex profiles detected."
+            "  [none]    No Antigravity, Claude Code, or Codex profiles detected."
         );
     } else {
         for profile in &report.profiles {
@@ -570,7 +570,7 @@ mod tests {
         assert_eq!(doctor_json.command, Some(Command::Doctor { json: true }));
 
         for (flag, expected) in [
-            ("t3", TargetFilter::T3),
+            ("antigravity", TargetFilter::Antigravity),
             ("claude", TargetFilter::Claude),
             ("codex", TargetFilter::Codex),
             ("all", TargetFilter::All),

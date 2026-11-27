@@ -12,7 +12,7 @@ Structural Rust reinforcement for AI coding agents — complementing native file
 
 - **Offline platform ZIPs** bundle `bin/rebar` alongside `bin/launch.sh`, which immediately executes the bundled binary with zero network access on first launch.
 - **Universal packages** run `bin/launch.sh`, which checks for a bundled binary first, reuses `${PLUGIN_DATA}/bin/rebar-<version>` when cached, or downloads the platform release binary verified against `checksums.sha256`.
-- Local `python3` (3.9+) and `bun` or `node` are only required if you use the `eval` tool. Run `rebar doctor` to check available language servers, eval runtimes, and detected harnesses (Antigravity, T3 Code, Claude Code, Codex).
+- Local `python3` (3.9+) and `bun` or `node` are only required if you use the `eval` tool. Run `rebar doctor` to check available language servers, eval runtimes, and detected harnesses (Antigravity, Claude Code, Codex).
 - Run `rebar stats` (`--since 7d`, `--by-client`, `--json`, `--reset`) to inspect local tool usage, latencies, error rates, and unused tools. Set `REBAR_STATS=0` to disable local logging, or set `OTEL_EXPORTER_OTLP_ENDPOINT` to optionally emit OTLP/HTTP JSON trace spans to a collector.
 
 ## Security
