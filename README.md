@@ -1,6 +1,6 @@
 # Rebar
 
-Structural Rust reinforcement for AI coding agents ([rebar.fm](https://rebar.fm)) — a standalone MCP server and multi-harness installer for **Antigravity**, **Claude Code**, and **Codex**. It complements each harness's native file tools with cross-file LSP navigation, blast-radius impact analysis, and shadow-safe symbol renames; structural AST search and rewrites; persistent Python and JavaScript/Bun kernels; snapshot-verified large/block/multi-file edits with instant post-edit diagnostics and transactional undo; and local personal usage telemetry.
+Structural Rust reinforcement for AI coding agents ([rebar.fm](https://rebar.fm)) — a standalone MCP server and multi-harness installer for **Antigravity**, **Claude Code**, **Codex**, and **OpenCode**. It complements each harness's native file tools with cross-file LSP navigation, blast-radius impact analysis, and shadow-safe symbol renames; structural AST search and rewrites; persistent Python and JavaScript/Bun kernels; snapshot-verified large/block/multi-file edits with instant post-edit diagnostics and transactional undo; and local personal usage telemetry.
 
 Your agent harness keeps its own loop and permissions. The server runs as your OS user; an `eval` cell can execute local code. Only enable it for agents and work you trust.
 
@@ -23,11 +23,11 @@ Your agent harness keeps its own loop and permissions. The server runs as your O
 - **AST/Markdown `:outline` folding, session dedup & `sym:` block edits:** Read large files as folded signatures with `snapshot_read(path: "file.rs:outline")` or `:outline:budget=N` (ranking public/top-level declarations and disclosing `omitted=K`), auto-deduplicate unchanged already-read ranges (`:full` to bypass), and edit declarations by symbol name (`PUT sym:Type::method:`, `CUT sym:Name @reg`, `PUT >sym:Name:`).
 - **Three-tier honest `lsp impact`:** Defaults to 1-hop callers (`depth: 1`, opt-in `2..=4`) labelled `lsp (verified)`, degrades cleanly to a tree-sitter syntactic scan (`tree-sitter (syntactic heuristic)`) when no LSP server is installed, and surfaces HEAD-anchored git co-change partners absent from static callers (`cochange: false` to omit) with tail-first heuristic shedding under byte budgets.
 - **Durable `undo` across restarts & offline CLI recovery:** Workspace edit transactions (`block_edit`, `ast_edit`, `lsp_rename`) persist atomically under `<data_local_dir>/rebar/journals/` with content-addressed blobs and SHA-256 conflict checks — reversible both in MCP (`undo`) and offline via `rebar undo --list|--dry-run|--tx-id <tx_N>`.
-- **Multi-harness auto-install, schema footprint & W3C trace propagation:** `rebar install` auto-detects and installs into **Antigravity**, **Claude Code**, and **Codex**; `rebar doctor` reports `tools/list` + instructions byte/token footprint; `tools/call` propagates W3C `_meta.traceparent` into optional OTLP/HTTP JSON trace spans; `rebar stats --by-client` tracks local personal usage telemetry.
+- **Multi-harness auto-install, schema footprint & W3C trace propagation:** `rebar install` auto-detects and installs into **Antigravity**, **Claude Code**, **Codex**, and **OpenCode**; `rebar doctor` reports `tools/list` + instructions byte/token footprint; `tools/call` propagates W3C `_meta.traceparent` into optional OTLP/HTTP JSON trace spans; `rebar stats --by-client` tracks local personal usage telemetry.
 
 ## Install
 
-### Option 1: One-Command Auto-Install for Antigravity, Claude Code, & Codex (recommended)
+### Option 1: One-Command Auto-Install for Antigravity, Claude Code, Codex, & OpenCode (recommended)
 
 The `rebar` binary embeds the entire Antigravity plugin bundle (`plugin.json`, `mcp_config.json`, `assets/logo.svg`, `rules/AGENTS.md`, `bin/launch.sh`) and registers itself cleanly in every detected agent harness:
 
@@ -35,7 +35,7 @@ The `rebar` binary embeds the entire Antigravity plugin bundle (`plugin.json`, `
 # Build from source (or download a prebuilt binary from GitHub Releases):
 cargo build --release
 
-# Preview all detected Antigravity, Claude Code, & Codex profiles first:
+# Preview all detected Antigravity, Claude Code, Codex, & OpenCode profiles first:
 ./target/release/rebar install --dry-run
 
 # Install into all detected harnesses:
@@ -43,10 +43,11 @@ cargo build --release
 
 # Useful flags:
 #   --clean-legacy         Remove legacy `agy-devkit` / `agy-rebar` plugins, standalone entries, & old rule symlinks
-#   --no-rules             Skip adding/updating the marked rebar rules block in Claude Code's CLAUDE.md and Codex's AGENTS.md (installed by default; removed by `rebar uninstall`)
+#   --no-rules             Skip adding/updating the marked rebar rules block in Claude Code's CLAUDE.md and Codex/OpenCode's AGENTS.md (installed by default; removed by `rebar uninstall`)
 #   --target antigravity   Install only into detected Antigravity profiles
 #   --target claude        Install ~/.local/bin/rebar and register in Claude Code (~/.claude.json & profiles)
 #   --target codex         Install ~/.local/bin/rebar and register in Codex (~/.codex/config.toml)
+#   --target opencode      Install ~/.local/bin/rebar and register in OpenCode (~/.config/opencode/opencode.json)
 #   --profile <DIR>        Install into a custom Antigravity config root (e.g. a workspace `.agents` folder)
 #   --symlink              Symlink the binary instead of copying (handy during local dev)
 #
@@ -108,6 +109,7 @@ Register manually in any MCP host if you prefer not to use `rebar install`:
 
 - **Claude Code:** `claude mcp add --scope user rebar -- ~/.local/bin/rebar`
 - **Codex:** `codex mcp add rebar -- ~/.local/bin/rebar`
+- **OpenCode:** `opencode mcp add --global rebar -- ~/.local/bin/rebar serve`
 - **Antigravity (direct, non-plugin):** add `"rebar": { "command": "/Users/<you>/.local/bin/rebar" }` under `mcpServers` in `~/.gemini/config/mcp_config.json`
 
 Optionally include [rules/rebar.md](rules/rebar.md) in your agent rules (`AGENTS.md` / `CLAUDE.md`).
@@ -120,7 +122,7 @@ Optionally include [rules/rebar.md](rules/rebar.md) in your agent rules (`AGENTS
    rebar doctor
    ```
 
-   `rebar doctor` actively probes installed language servers (running a real LSP `initialize` handshake for `tsrs`, `tsgo`, `tsc`, `typescript-language-server`, `basedpyright-langserver`, `pyright-langserver`, `rust-analyzer`, `gopls`, `clangd`, `zls`), optional `eval` runtimes (`python3`, `bun`, `node`), TypeScript server selection for the target workspace (`--workspace <DIR>`), all detected Antigravity, Claude Code, and Codex profiles, and Rebar's `tools/list` + server instructions byte/estimated-token footprint.
+   `rebar doctor` actively probes installed language servers (running a real LSP `initialize` handshake for `tsrs`, `tsgo`, `tsc`, `typescript-language-server`, `basedpyright-langserver`, `pyright-langserver`, `rust-analyzer`, `gopls`, `clangd`, `zls`), optional `eval` runtimes (`python3`, `bun`, `node`), TypeScript server selection for the target workspace (`--workspace <DIR>`), all detected Antigravity, Claude Code, Codex, and OpenCode profiles, and Rebar's `tools/list` + server instructions byte/estimated-token footprint.
 
    **TypeScript language server priority & override (`REBAR_TS_SERVER`):** By default, Rebar prefers project-local `effect-tsgo` (`effect-tsgo tsrs --lsp --stdio`), then project-local `tsrs`, then `tsrs` on `PATH`, then `tsgo` / TypeScript 7+ `tsc` / `typescript-language-server` (and falls back automatically to the next candidate if a server crashes). Set `REBAR_TS_SERVER` to `auto`, `effect-tsgo`, `tsrs`, `tsgo`, `tsc`, `typescript-language-server`, or a path to an executable to override server selection, and run `rebar doctor --workspace <DIR>` to see which server will be used and why.
 
@@ -139,7 +141,7 @@ Optionally include [rules/rebar.md](rules/rebar.md) in your agent rules (`AGENTS
 
 2. **Verify inside your agent:**
 
-   Start a fresh thread in Antigravity, Claude Code, or Codex. Look for `rebar_tools` (Antigravity plugin) or `rebar` (Claude Code / Codex / direct install). Ask the agent to open your project, set a Python or JavaScript variable in `eval`, then print it in the next turn. A live second result proves the kernel persisted.
+   Start a fresh thread in Antigravity, Claude Code, Codex, or OpenCode. Look for `rebar_tools` (Antigravity plugin) or `rebar` (Claude Code / Codex / OpenCode / direct install; in OpenCode Code Mode, Rebar is exposed under `tools["rebar"]`). Ask the agent to open your project, set a Python or JavaScript variable in `eval`, then print it in the next turn. A live second result proves the kernel persisted.
 
 ## Personal Usage Stats & Optional OpenTelemetry
 

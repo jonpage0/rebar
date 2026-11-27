@@ -1,6 +1,6 @@
 ## Coding with rebar
 
-Use the `rebar` MCP server (`rebar` in Claude Code, Codex, and direct installs; `rebar_tools` in Antigravity plugin installs) whenever accuracy depends on language semantics, syntax structure, or safe rollback. Open a workspace once with `open_workspace` (or `snapshot_read` passing `root` when starting with a read) and reuse the returned `workspace` handle across turns; after a server restart, open a fresh handle and redo any setup the task relies on.
+Use the `rebar` MCP server (`rebar` in Claude Code, Codex, OpenCode, and direct installs; `rebar_tools` in Antigravity plugin installs) whenever accuracy depends on language semantics, syntax structure, or safe rollback. Open a workspace once with `open_workspace` (or `snapshot_read` passing `root` when starting with a read) and reuse the returned `workspace` handle across turns; after a server restart, open a fresh handle and redo any setup the task relies on.
 
 ### Situation -> required tool
 

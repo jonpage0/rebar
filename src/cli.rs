@@ -27,7 +27,7 @@ use crate::types::{RebarError, RebarResult};
 #[command(
     name = "rebar",
     version,
-    about = "Standalone Rust MCP server and multi-harness installer for Antigravity, Claude Code, and Codex"
+    about = "Standalone Rust MCP server and multi-harness installer for Antigravity, Claude Code, Codex, and OpenCode"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -47,7 +47,7 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Install rebar into detected Antigravity, Claude Code, and Codex profiles.
+    /// Install rebar into detected Antigravity, Claude Code, Codex, and OpenCode profiles.
     Install {
         /// Which harness targets to install into (default: auto-detect all installed harnesses).
         #[arg(long, value_enum, default_value_t = TargetFilter::Auto)]
@@ -61,7 +61,7 @@ pub enum Command {
         /// Remove legacy `agy-devkit`/`agy-rebar` plugins, standalone MCP entries, and old rule symlinks.
         #[arg(long)]
         clean_legacy: bool,
-        /// Skip adding or updating the marked rebar rules block in Claude Code's CLAUDE.md and Codex's AGENTS.md.
+        /// Skip adding or updating the marked rebar rules block in Claude Code's CLAUDE.md and Codex/OpenCode's AGENTS.md.
         #[arg(long, conflicts_with = "with_rules")]
         no_rules: bool,
         /// Compatibility alias (the marked rebar rules block is now installed by default; pass --no-rules to skip).
@@ -77,7 +77,7 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Uninstall rebar from detected Antigravity, Claude Code, and Codex profiles.
+    /// Uninstall rebar from detected Antigravity, Claude Code, Codex, and OpenCode profiles.
     Uninstall {
         /// Which harness targets to uninstall from (default: auto-detect all installed harnesses).
         #[arg(long, value_enum, default_value_t = TargetFilter::Auto)]
@@ -479,12 +479,12 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
     let _ = writeln!(out);
     let _ = writeln!(
         out,
-        "Coding-agent profiles (Antigravity / Claude Code / Codex):"
+        "Coding-agent profiles (Antigravity / Claude Code / Codex / OpenCode):"
     );
     if report.profiles.is_empty() {
         let _ = writeln!(
             out,
-            "  [none]    No Antigravity, Claude Code, or Codex profiles detected."
+            "  [none]    No Antigravity, Claude Code, Codex, or OpenCode profiles detected."
         );
     } else {
         for profile in &report.profiles {
@@ -780,6 +780,7 @@ mod tests {
             ("antigravity", TargetFilter::Antigravity),
             ("claude", TargetFilter::Claude),
             ("codex", TargetFilter::Codex),
+            ("opencode", TargetFilter::Opencode),
             ("all", TargetFilter::All),
         ] {
             let install_cli = Cli::parse_from([

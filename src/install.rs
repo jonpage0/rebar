@@ -32,9 +32,9 @@ const BINARY_FILENAME: &str = "rebar";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TargetFilter {
-    /// Auto-detect installed Antigravity, Claude Code, and Codex profiles.
+    /// Auto-detect installed Antigravity, Claude Code, Codex, and OpenCode profiles.
     Auto,
-    /// Target Antigravity, Claude Code, and Codex (initializing missing defaults).
+    /// Target Antigravity, Claude Code, Codex, and OpenCode (initializing missing defaults).
     All,
     /// Target only Antigravity profiles (~/.gemini/config and any detected embedded Antigravity profiles).
     Antigravity,
@@ -42,6 +42,8 @@ pub enum TargetFilter {
     Claude,
     /// Target only OpenAI Codex CLI (~/.codex/config.toml).
     Codex,
+    /// Target only OpenCode (~/.config/opencode/opencode.json).
+    Opencode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -50,6 +52,7 @@ pub enum TargetKind {
     Antigravity,
     Claude,
     Codex,
+    Opencode,
     Custom,
 }
 
@@ -63,11 +66,11 @@ impl TargetKind {
 pub struct InstallTarget {
     pub kind: TargetKind,
     pub label: String,
-    /// For Antigravity/Custom: the `config` directory. For Claude/Codex: the parent dir of the config file.
+    /// For Antigravity/Custom: the `config` directory. For Claude/Codex/OpenCode: the parent dir of the config file.
     pub config_dir: PathBuf,
-    /// For Antigravity/Custom: `config/plugins/rebar`. For Claude/Codex: the config file (`~/.claude.json` or `config.toml`).
+    /// For Antigravity/Custom: `config/plugins/rebar`. For Claude/Codex/OpenCode: the config file (`~/.claude.json`, `config.toml`, or `opencode.json`).
     pub plugin_dir: PathBuf,
-    /// User-level instruction file (`CLAUDE.md` for Claude Code, `AGENTS.md` for Codex)
+    /// User-level instruction file (`CLAUDE.md` for Claude Code, `AGENTS.md` for Codex and OpenCode)
     /// managed by default during `rebar install` (unless `--no-rules` is passed) and always
     /// cleaned up on `rebar uninstall`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -81,6 +84,7 @@ pub struct DiscoveryRoots {
     pub t3_userdata: Option<PathBuf>,
     pub claude_config_dir: Option<PathBuf>,
     pub codex_home: Option<PathBuf>,
+    pub opencode_config_dir: Option<PathBuf>,
     pub user_bin_dir: Option<PathBuf>,
 }
 
@@ -102,6 +106,10 @@ impl DiscoveryRoots {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .or_else(|| home_dir.as_ref().map(|h| h.join(".codex")));
+        let opencode_config_dir = std::env::var_os("OPENCODE_CONFIG_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| default_opencode_config_dir(home_dir.as_deref()));
         let user_bin_dir = std::env::var_os("REBAR_BIN_DIR")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
@@ -112,8 +120,25 @@ impl DiscoveryRoots {
             t3_userdata,
             claude_config_dir,
             codex_home,
+            opencode_config_dir,
             user_bin_dir,
         }
+    }
+}
+
+fn default_opencode_config_dir(home: Option<&Path>) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        dirs::config_dir()
+            .map(|d| d.join("opencode"))
+            .or_else(|| home.map(|h| h.join(".config").join("opencode")))
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(|d| PathBuf::from(d).join("opencode"))
+            .or_else(|| home.map(|h| h.join(".config").join("opencode")))
     }
 }
 
@@ -246,7 +271,7 @@ fn is_t3_antigravity_profile(dir: &Path) -> bool {
         || dir.join("antigravity-cli").is_dir()
 }
 
-/// Discover Antigravity, Claude Code, and Codex configuration targets.
+/// Discover Antigravity, Claude Code, Codex, and OpenCode configuration targets.
 pub fn discover_targets(
     roots: &DiscoveryRoots,
     filter: TargetFilter,
@@ -304,7 +329,10 @@ pub fn discover_targets(
         filter,
         TargetFilter::Auto | TargetFilter::All | TargetFilter::Codex
     );
-
+    let include_opencode = matches!(
+        filter,
+        TargetFilter::Auto | TargetFilter::All | TargetFilter::Opencode
+    );
     if include_antigravity {
         if let Some(ref gemini_home) = roots.gemini_home {
             let config_dir = gemini_home.join("config");
@@ -426,6 +454,23 @@ pub fn discover_targets(
         }
     }
 
+    if include_opencode {
+        if let Some(ref opencode_dir) = roots.opencode_config_dir {
+            let opencode_json = opencode_dir.join("opencode.json");
+            let detected = opencode_dir.is_dir() || opencode_json.is_file();
+            if detected || filter != TargetFilter::Auto {
+                let rules_path = opencode_dir.join("AGENTS.md");
+                push_unique(
+                    TargetKind::Opencode,
+                    "opencode (~/.config/opencode/opencode.json)".to_string(),
+                    opencode_dir.clone(),
+                    opencode_json,
+                    Some(rules_path),
+                );
+            }
+        }
+    }
+
     targets
 }
 
@@ -508,7 +553,40 @@ fn has_claude_legacy_entries(claude_json: &Path) -> bool {
         .any(|legacy| has_claude_mcp_entry(claude_json, legacy))
 }
 
-/// Inspect all detected Antigravity, Claude Code, and Codex profiles (used by `rebar doctor`).
+fn opencode_mcp_server_entry<'a>(doc: &'a Value, server_name: &str) -> Option<&'a Value> {
+    doc.get("mcp")
+        .and_then(Value::as_object)
+        .and_then(|mcp| mcp.get("servers"))
+        .and_then(Value::as_object)
+        .and_then(|servers| servers.get(server_name))
+}
+
+fn has_opencode_mcp_entry(opencode_json: &Path, server_name: &str) -> bool {
+    let Some(doc) = read_json_file(opencode_json) else {
+        return false;
+    };
+    opencode_mcp_server_entry(&doc, server_name).is_some()
+}
+
+fn has_opencode_legacy_entries(opencode_json: &Path) -> bool {
+    LEGACY_PLUGIN_NAMES
+        .iter()
+        .any(|legacy| has_opencode_mcp_entry(opencode_json, legacy))
+}
+
+fn is_opencode_mcp_disabled(opencode_json: &Path, server_name: &str) -> bool {
+    let Some(doc) = read_json_file(opencode_json) else {
+        return false;
+    };
+    let Some(entry) = opencode_mcp_server_entry(&doc, server_name).and_then(Value::as_object)
+    else {
+        return false;
+    };
+    entry.get("disabled").and_then(Value::as_bool) == Some(true)
+        || entry.get("enabled").and_then(Value::as_bool) == Some(false)
+}
+
+/// Inspect all detected Antigravity, Claude Code, Codex, and OpenCode profiles (used by `rebar doctor`).
 pub fn inspect_profiles(roots: &DiscoveryRoots) -> Vec<ProfileStatus> {
     discover_targets(roots, TargetFilter::Auto, &[])
         .into_iter()
@@ -563,6 +641,30 @@ pub fn inspect_profiles(roots: &DiscoveryRoots) -> Vec<ProfileStatus> {
                 let legacy_mcp_entry = LEGACY_PLUGIN_NAMES
                     .iter()
                     .any(|legacy| has_codex_mcp_server(&content, legacy));
+                let rules_installed = target
+                    .rules_path
+                    .as_deref()
+                    .and_then(|p| fs::read_to_string(p).ok())
+                    .is_some_and(|c| has_managed_rules_block(&c));
+                ProfileStatus {
+                    kind: target.kind,
+                    label: target.label,
+                    config_dir: target.config_dir.display().to_string(),
+                    plugin_dir: target.plugin_dir.display().to_string(),
+                    plugin_installed,
+                    plugin_disabled_in_config,
+                    legacy_plugins: Vec::new(),
+                    legacy_mcp_entry,
+                    legacy_agents_symlink: None,
+                    rules_path: target.rules_path.map(|p| p.display().to_string()),
+                    rules_installed,
+                }
+            }
+            TargetKind::Opencode => {
+                let plugin_installed = has_opencode_mcp_entry(&target.plugin_dir, PLUGIN_NAME);
+                let plugin_disabled_in_config =
+                    is_opencode_mcp_disabled(&target.plugin_dir, PLUGIN_NAME);
+                let legacy_mcp_entry = has_opencode_legacy_entries(&target.plugin_dir);
                 let rules_installed = target
                     .rules_path
                     .as_deref()
@@ -791,6 +893,18 @@ fn create_binary_symlink(source: &Path, dest: &Path) -> RebarResult<()> {
 }
 
 fn write_atomic_text(path: &Path, contents: &str) -> RebarResult<()> {
+    write_atomic_text_with_default_mode(path, contents, None)
+}
+
+fn write_atomic_private_text(path: &Path, contents: &str) -> RebarResult<()> {
+    write_atomic_text_with_default_mode(path, contents, Some(0o600))
+}
+
+fn write_atomic_text_with_default_mode(
+    path: &Path,
+    contents: &str,
+    #[cfg_attr(not(unix), allow(unused_variables))] default_unix_mode: Option<u32>,
+) -> RebarResult<()> {
     let parent = path.parent().ok_or_else(|| {
         RebarError::InvalidInput(format!("Invalid file path: {}", path.display()))
     })?;
@@ -802,6 +916,14 @@ fn write_atomic_text(path: &Path, contents: &str) -> RebarResult<()> {
         fs::write(&tmp, contents)?;
         if let Some(perms) = existing_perms {
             let _ = fs::set_permissions(&tmp, perms);
+        } else {
+            #[cfg(unix)]
+            if let Some(mode) = default_unix_mode {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = fs::metadata(&tmp)?.permissions();
+                perms.set_mode(mode);
+                let _ = fs::set_permissions(&tmp, perms);
+            }
         }
         fs::rename(&tmp, path)?;
         Ok(())
@@ -974,6 +1096,119 @@ fn remove_claude_mcp_entry(claude_json: &Path) -> RebarResult<bool> {
     let mut rendered = serde_json::to_string_pretty(&doc)?;
     rendered.push('\n');
     write_atomic_text(claude_json, &rendered)?;
+    Ok(true)
+}
+
+// Generous execution timeout (ms) for OpenCode local MCP calls so cold rust-analyzer
+// flycheck or multi-package TypeScript priming never hits a short default timeout.
+const OPENCODE_DEFAULT_EXECUTION_TIMEOUT_MS: u64 = 120_000;
+
+fn upsert_opencode_mcp_entry(
+    opencode_json: &Path,
+    command_path: &Path,
+    clean_legacy: bool,
+) -> RebarResult<(bool, bool)> {
+    let mut doc: Value = match fs::read_to_string(opencode_json) {
+        Ok(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw).map_err(|err| {
+            RebarError::InvalidInput(format!(
+                "Failed to parse OpenCode config {}: {err}",
+                opencode_json.display()
+            ))
+        })?,
+        Ok(_) => Value::Object(Map::new()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Value::Object(Map::new()),
+        Err(err) => return Err(err.into()),
+    };
+
+    let root = doc.as_object_mut().ok_or_else(|| {
+        RebarError::InvalidInput(format!(
+            "OpenCode config {} is not a JSON object.",
+            opencode_json.display()
+        ))
+    })?;
+
+    let mcp = root
+        .entry("mcp".to_string())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| {
+            RebarError::InvalidInput(format!(
+                "OpenCode config {} has a non-object `mcp` field.",
+                opencode_json.display()
+            ))
+        })?;
+
+    let servers = mcp
+        .entry("servers".to_string())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| {
+            RebarError::InvalidInput(format!(
+                "OpenCode config {} has a non-object `mcp.servers` field.",
+                opencode_json.display()
+            ))
+        })?;
+
+    let existed = servers.contains_key(PLUGIN_NAME);
+    let mut entry = servers
+        .get(PLUGIN_NAME)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    entry.insert("type".to_string(), Value::String("local".to_string()));
+    entry.insert(
+        "command".to_string(),
+        json!([command_path.display().to_string(), "serve"]),
+    );
+    if !entry.contains_key("timeout") {
+        entry.insert(
+            "timeout".to_string(),
+            json!({ "execution": OPENCODE_DEFAULT_EXECUTION_TIMEOUT_MS }),
+        );
+    }
+    servers.insert(PLUGIN_NAME.to_string(), Value::Object(entry));
+
+    let mut cleaned_legacy = false;
+    if clean_legacy {
+        for legacy in LEGACY_PLUGIN_NAMES {
+            if servers.remove(*legacy).is_some() {
+                cleaned_legacy = true;
+            }
+        }
+    }
+
+    let mut rendered = serde_json::to_string_pretty(&doc)?;
+    rendered.push('\n');
+    write_atomic_private_text(opencode_json, &rendered)?;
+    Ok((existed, cleaned_legacy))
+}
+
+fn remove_opencode_mcp_entry(opencode_json: &Path) -> RebarResult<bool> {
+    let raw = match fs::read_to_string(opencode_json) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    if raw.trim().is_empty() {
+        return Ok(false);
+    }
+
+    let mut doc: Value = serde_json::from_str(&raw)?;
+    let removed = doc
+        .get_mut("mcp")
+        .and_then(Value::as_object_mut)
+        .and_then(|mcp| mcp.get_mut("servers"))
+        .and_then(Value::as_object_mut)
+        .and_then(|servers| servers.remove(PLUGIN_NAME))
+        .is_some();
+
+    if !removed {
+        return Ok(false);
+    }
+
+    let mut rendered = serde_json::to_string_pretty(&doc)?;
+    rendered.push('\n');
+    write_atomic_private_text(opencode_json, &rendered)?;
     Ok(true)
 }
 
@@ -1694,7 +1929,94 @@ fn install_codex_target(
     })
 }
 
-/// Install `rebar` into all selected/detected harnesses (Antigravity, Claude Code, Codex).
+fn install_opencode_target(
+    target: &InstallTarget,
+    shared_binary: &Path,
+    options: &InstallOptions,
+) -> RebarResult<TargetInstallOutcome> {
+    let existed = has_opencode_mcp_entry(&target.plugin_dir, PLUGIN_NAME);
+    let disabled = is_opencode_mcp_disabled(&target.plugin_dir, PLUGIN_NAME);
+    let legacy_mcp = has_opencode_legacy_entries(&target.plugin_dir);
+    let mut warnings = Vec::new();
+
+    if disabled {
+        warnings.push(format!(
+            "`mcp.servers.{PLUGIN_NAME}` is currently disabled in {} (remove `disabled: true` / `enabled: false` to enable it).",
+            target.plugin_dir.display()
+        ));
+    }
+
+    let (rules_path, rules_action) = if options.with_rules {
+        if let Some(ref rp) = target.rules_path {
+            let (p, act) = apply_opt_in_rules_install(rp, options.dry_run)?;
+            (Some(p), Some(act))
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+
+    if options.dry_run {
+        if legacy_mcp && !options.clean_legacy {
+            warnings.push(format!(
+                "Legacy `agy-devkit`/`agy-rebar` MCP entry detected in {} (pass --clean-legacy to remove it).",
+                target.plugin_dir.display()
+            ));
+        }
+        return Ok(TargetInstallOutcome {
+            kind: target.kind,
+            label: target.label.clone(),
+            config_dir: target.config_dir.display().to_string(),
+            plugin_dir: target.plugin_dir.display().to_string(),
+            action: if existed {
+                "would update".to_string()
+            } else {
+                "would install".to_string()
+            },
+            binary_mode: "mcp".to_string(),
+            validated: None,
+            cleaned_legacy_plugins: Vec::new(),
+            cleaned_legacy_mcp: legacy_mcp && options.clean_legacy,
+            cleaned_legacy_agents_symlink: false,
+            rules_path,
+            rules_action,
+            warnings,
+        });
+    }
+
+    let (was_present, cleaned_legacy_mcp) =
+        upsert_opencode_mcp_entry(&target.plugin_dir, shared_binary, options.clean_legacy)?;
+
+    if legacy_mcp && !options.clean_legacy {
+        warnings.push(format!(
+            "Legacy `agy-devkit`/`agy-rebar` MCP entry still exists in {} (re-run with --clean-legacy to remove it).",
+            target.plugin_dir.display()
+        ));
+    }
+
+    Ok(TargetInstallOutcome {
+        kind: target.kind,
+        label: target.label.clone(),
+        config_dir: target.config_dir.display().to_string(),
+        plugin_dir: target.plugin_dir.display().to_string(),
+        action: if was_present {
+            "updated".to_string()
+        } else {
+            "installed".to_string()
+        },
+        binary_mode: "mcp".to_string(),
+        validated: None,
+        cleaned_legacy_plugins: Vec::new(),
+        cleaned_legacy_mcp,
+        cleaned_legacy_agents_symlink: false,
+        rules_path,
+        rules_action,
+        warnings,
+    })
+}
+
+/// Install `rebar` into all selected/detected harnesses (Antigravity, Claude Code, Codex, OpenCode).
 pub fn run_install(
     roots: &DiscoveryRoots,
     source_binary: &Path,
@@ -1710,15 +2032,18 @@ pub fn run_install(
     let targets = discover_targets(roots, options.target, &options.profiles);
     if targets.is_empty() {
         return Err(RebarError::NotFound(
-            "No Antigravity, Claude Code, or Codex profiles were detected. Pass `--target <antigravity|claude|codex|all>` or `--profile <config-dir>` to specify a target."
+            "No Antigravity, Claude Code, Codex, or OpenCode profiles were detected. Pass `--target <antigravity|claude|codex|opencode|all>` or `--profile <config-dir>` to specify a target."
                 .to_string(),
         ));
     }
 
-    // Install shared `~/.local/bin/rebar` binary when any Claude Code or Codex target is selected.
-    let needs_shared_bin = targets
-        .iter()
-        .any(|t| matches!(t.kind, TargetKind::Claude | TargetKind::Codex));
+    // Install shared `~/.local/bin/rebar` binary when any Claude Code, Codex, or OpenCode target is selected.
+    let needs_shared_bin = targets.iter().any(|t| {
+        matches!(
+            t.kind,
+            TargetKind::Claude | TargetKind::Codex | TargetKind::Opencode
+        )
+    });
     let installed_binary = if needs_shared_bin {
         let bin_dir = roots.user_bin_dir.as_ref().ok_or_else(|| {
             RebarError::Internal(
@@ -1759,6 +2084,10 @@ pub fn run_install(
             TargetKind::Codex => {
                 let bin = installed_binary.as_deref().unwrap_or(source_binary);
                 install_codex_target(target, bin, options)?
+            }
+            TargetKind::Opencode => {
+                let bin = installed_binary.as_deref().unwrap_or(source_binary);
+                install_opencode_target(target, bin, options)?
             }
         };
         outcomes.push(outcome);
@@ -1817,6 +2146,20 @@ pub fn run_uninstall(
                     let (next, removed) = remove_codex_mcp_server(&content, PLUGIN_NAME);
                     if removed {
                         write_atomic_text(&target.plugin_dir, &next)?;
+                        "removed".to_string()
+                    } else {
+                        "not installed".to_string()
+                    }
+                }
+            }
+            TargetKind::Opencode => {
+                if !has_opencode_mcp_entry(&target.plugin_dir, PLUGIN_NAME) {
+                    "not installed".to_string()
+                } else if options.dry_run {
+                    "would remove".to_string()
+                } else {
+                    let removed = remove_opencode_mcp_entry(&target.plugin_dir)?;
+                    if removed {
                         "removed".to_string()
                     } else {
                         "not installed".to_string()
@@ -1921,7 +2264,7 @@ pub fn format_install_report(report: &InstallReport) -> String {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "Start a fresh Antigravity, Claude Code, or Codex session to load `rebar` (`rebar_tools` in Antigravity plugins)."
+            "Start a fresh Antigravity, Claude Code, Codex, or OpenCode session (or run `opencode reload`) to load `rebar` (`rebar_tools` in Antigravity plugins)."
         );
     }
 
@@ -1936,7 +2279,7 @@ pub fn format_uninstall_report(report: &UninstallReport) -> String {
     if report.targets.is_empty() {
         let _ = writeln!(
             out,
-            "  No Antigravity, Claude Code, or Codex profiles detected."
+            "  No Antigravity, Claude Code, Codex, or OpenCode profiles detected."
         );
     } else {
         for item in &report.targets {
@@ -1991,17 +2334,23 @@ mod tests {
         fs::create_dir_all(&codex).unwrap();
         fs::write(codex.join("config.toml"), "model = \"gpt-6\"\n").unwrap();
 
+        // OpenCode config.
+        let opencode = home.join(".config/opencode");
+        fs::create_dir_all(&opencode).unwrap();
+        fs::write(opencode.join("opencode.json"), "{}\n").unwrap();
+
         let roots = DiscoveryRoots {
             home_dir: Some(home.clone()),
             gemini_home: Some(gemini.clone()),
             t3_userdata: Some(t3),
             claude_config_dir: None,
             codex_home: Some(codex.clone()),
+            opencode_config_dir: Some(opencode.clone()),
             user_bin_dir: Some(home.join(".local/bin")),
         };
 
         let all = discover_targets(&roots, TargetFilter::Auto, &[]);
-        assert_eq!(all.len(), 6);
+        assert_eq!(all.len(), 7);
         assert_eq!(all[0].kind, TargetKind::Antigravity);
         assert_eq!(all[1].kind, TargetKind::Antigravity);
         assert_eq!(all[2].kind, TargetKind::Antigravity);
@@ -2011,6 +2360,8 @@ mod tests {
         assert_eq!(all[4].plugin_dir, home.join(".claude-kaena/.claude.json"));
         assert_eq!(all[5].kind, TargetKind::Codex);
         assert_eq!(all[5].plugin_dir, codex.join("config.toml"));
+        assert_eq!(all[6].kind, TargetKind::Opencode);
+        assert_eq!(all[6].plugin_dir, opencode.join("opencode.json"));
 
         assert_eq!(
             discover_targets(&roots, TargetFilter::Antigravity, &[]).len(),
@@ -2018,6 +2369,10 @@ mod tests {
         );
         assert_eq!(discover_targets(&roots, TargetFilter::Claude, &[]).len(), 2);
         assert_eq!(discover_targets(&roots, TargetFilter::Codex, &[]).len(), 1);
+        assert_eq!(
+            discover_targets(&roots, TargetFilter::Opencode, &[]).len(),
+            1
+        );
     }
 
     #[test]
@@ -2102,6 +2457,7 @@ url = "https://mcp.posthog.com/mcp"
             t3_userdata: Some(t3),
             claude_config_dir: None,
             codex_home: Some(codex.clone()),
+            opencode_config_dir: None,
             user_bin_dir: Some(user_bin.clone()),
         };
 
@@ -2270,6 +2626,7 @@ command = "other"
             t3_userdata: None,
             claude_config_dir: None,
             codex_home: None,
+            opencode_config_dir: None,
             user_bin_dir: None,
         };
         let err = run_install(
@@ -2318,6 +2675,7 @@ command = "other"
             t3_userdata: None,
             claude_config_dir: None,
             codex_home: Some(codex.clone()),
+            opencode_config_dir: None,
             user_bin_dir: Some(user_bin),
         };
 
@@ -2471,6 +2829,7 @@ command = "other"
             t3_userdata: Some(t3),
             claude_config_dir: None,
             codex_home: None,
+            opencode_config_dir: None,
             user_bin_dir: None,
         };
         let report = run_install(
@@ -2493,5 +2852,191 @@ command = "other"
         assert!(report.targets[1].cleaned_legacy_agents_symlink);
         assert!(fs::symlink_metadata(gemini.join("AGENTS.md")).is_err());
         assert!(fs::symlink_metadata(t3_profile.join("AGENTS.md")).is_err());
+    }
+
+    #[test]
+    fn opencode_install_preserves_settings_permissions_rules_and_uninstalls_cleanly() {
+        let tmp = TempDir::new().unwrap();
+        let fake_bin = make_fake_binary(tmp.path());
+        let home = tmp.path().join("home");
+        let opencode = home.join(".config/opencode");
+        let user_bin = home.join(".local/bin");
+        fs::create_dir_all(&opencode).unwrap();
+
+        let opencode_json = opencode.join("opencode.json");
+        let agents_md = opencode.join("AGENTS.md");
+        fs::write(
+            &opencode_json,
+            r#"{
+  "plugins": ["opencode-claude-auth@3.0.0"],
+  "mcp": {
+    "servers": {
+      "dig": {
+        "type": "local",
+        "command": ["node", "/tmp/dig.mjs", "mcp"]
+      },
+      "agy-rebar": {
+        "type": "local",
+        "command": ["/old/agy-rebar"]
+      }
+    }
+  }
+}
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&opencode_json).unwrap().permissions();
+            perms.set_mode(0o600);
+            fs::set_permissions(&opencode_json, perms).unwrap();
+        }
+        let personal_agents = "<!-- dig:routing:start -->\n## Dig\n<!-- dig:routing:end -->\n";
+        fs::write(&agents_md, personal_agents).unwrap();
+
+        let roots = DiscoveryRoots {
+            home_dir: Some(home.clone()),
+            gemini_home: None,
+            t3_userdata: None,
+            claude_config_dir: None,
+            codex_home: None,
+            opencode_config_dir: Some(opencode.clone()),
+            user_bin_dir: Some(user_bin.clone()),
+        };
+
+        // 1. Dry run leaves opencode.json and AGENTS.md untouched.
+        let dry = run_install(
+            &roots,
+            &fake_bin,
+            &InstallOptions {
+                target: TargetFilter::Opencode,
+                profiles: vec![],
+                symlink: false,
+                clean_legacy: true,
+                with_rules: true,
+                dry_run: true,
+                validate: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(dry.targets.len(), 1);
+        assert_eq!(dry.targets[0].kind, TargetKind::Opencode);
+        assert_eq!(dry.targets[0].action, "would install");
+        assert_eq!(dry.targets[0].rules_action.as_deref(), Some("would add"));
+        assert!(dry.targets[0].cleaned_legacy_mcp);
+        assert!(!has_opencode_mcp_entry(&opencode_json, PLUGIN_NAME));
+        assert_eq!(fs::read_to_string(&agents_md).unwrap(), personal_agents);
+
+        // 2. Real install registers rebar, cleans legacy, adds rules, preserves plugins/dig/0600.
+        let installed = run_install(
+            &roots,
+            &fake_bin,
+            &InstallOptions {
+                target: TargetFilter::Opencode,
+                profiles: vec![],
+                symlink: false,
+                clean_legacy: true,
+                with_rules: true,
+                dry_run: false,
+                validate: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(installed.targets[0].action, "installed");
+        assert!(installed.targets[0].cleaned_legacy_mcp);
+        assert_eq!(installed.targets[0].rules_action.as_deref(), Some("added"));
+
+        let doc: Value =
+            serde_json::from_str(&fs::read_to_string(&opencode_json).unwrap()).unwrap();
+        assert_eq!(doc["plugins"][0], "opencode-claude-auth@3.0.0");
+        assert_eq!(doc["mcp"]["servers"]["dig"]["type"], "local");
+        assert!(doc["mcp"]["servers"].get("agy-rebar").is_none());
+        let expected_bin = user_bin.join(BINARY_FILENAME).display().to_string();
+        assert_eq!(doc["mcp"]["servers"]["rebar"]["type"], "local");
+        assert_eq!(
+            doc["mcp"]["servers"]["rebar"]["command"],
+            json!([expected_bin, "serve"])
+        );
+        assert_eq!(
+            doc["mcp"]["servers"]["rebar"]["timeout"]["execution"],
+            OPENCODE_DEFAULT_EXECUTION_TIMEOUT_MS
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&opencode_json).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let profiles = inspect_profiles(&roots);
+        assert_eq!(profiles.len(), 1);
+        assert!(profiles[0].plugin_installed);
+        assert!(!profiles[0].plugin_disabled_in_config);
+        assert!(profiles[0].rules_installed);
+
+        // 3. Re-install preserves user-customized keys (e.g. codemode: false, disabled: true) and warns if disabled.
+        let mut customized = doc;
+        customized["mcp"]["servers"]["rebar"]["codemode"] = Value::Bool(false);
+        customized["mcp"]["servers"]["rebar"]["disabled"] = Value::Bool(true);
+        customized["mcp"]["servers"]["rebar"]["timeout"] = json!({ "execution": 60000 });
+        fs::write(
+            &opencode_json,
+            serde_json::to_string_pretty(&customized).unwrap(),
+        )
+        .unwrap();
+
+        let disabled_profiles = inspect_profiles(&roots);
+        assert!(disabled_profiles[0].plugin_disabled_in_config);
+
+        let rerun = run_install(
+            &roots,
+            &fake_bin,
+            &InstallOptions {
+                target: TargetFilter::Opencode,
+                profiles: vec![],
+                symlink: false,
+                clean_legacy: false,
+                with_rules: true,
+                dry_run: false,
+                validate: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(rerun.targets[0].action, "updated");
+        assert_eq!(rerun.targets[0].rules_action.as_deref(), Some("unchanged"));
+        assert!(rerun.targets[0]
+            .warnings
+            .iter()
+            .any(|w| w.contains("disabled")));
+        let doc_after: Value =
+            serde_json::from_str(&fs::read_to_string(&opencode_json).unwrap()).unwrap();
+        assert_eq!(doc_after["mcp"]["servers"]["rebar"]["codemode"], false);
+        assert_eq!(doc_after["mcp"]["servers"]["rebar"]["disabled"], true);
+        assert_eq!(
+            doc_after["mcp"]["servers"]["rebar"]["timeout"]["execution"],
+            60000
+        );
+
+        // 4. Uninstall removes only mcp.servers.rebar and the managed rules block, preserving dig & personal AGENTS.md.
+        let uninstalled = run_uninstall(
+            &roots,
+            &UninstallOptions {
+                target: TargetFilter::Opencode,
+                profiles: vec![],
+                dry_run: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(uninstalled.targets[0].action, "removed");
+        assert_eq!(
+            uninstalled.targets[0].rules_action.as_deref(),
+            Some("removed")
+        );
+        let doc_final: Value =
+            serde_json::from_str(&fs::read_to_string(&opencode_json).unwrap()).unwrap();
+        assert!(doc_final["mcp"]["servers"].get("rebar").is_none());
+        assert_eq!(doc_final["mcp"]["servers"]["dig"]["type"], "local");
+        assert_eq!(fs::read_to_string(&agents_md).unwrap(), personal_agents);
     }
 }
