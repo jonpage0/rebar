@@ -43,6 +43,7 @@ cargo build --release
 
 # Useful flags:
 #   --clean-legacy         Remove legacy `agy-devkit` / `agy-rebar` plugins, standalone entries, & old rule symlinks
+#   --with-rules           Opt-in: append a marked, removable rebar rules block to Claude Code's CLAUDE.md and Codex's AGENTS.md (removed by `rebar uninstall`)
 #   --target antigravity   Install only into detected Antigravity profiles
 #   --target claude        Install ~/.local/bin/rebar and register in Claude Code (~/.claude.json & profiles)
 #   --target codex         Install ~/.local/bin/rebar and register in Codex (~/.codex/config.toml)
@@ -119,7 +120,9 @@ Optionally include [rules/rebar.md](rules/rebar.md) in your agent rules (`AGENTS
    rebar doctor
    ```
 
-   `rebar doctor` checks for installed language servers (`tsgo`, `tsc`, `typescript-language-server`, `basedpyright-langserver`, `pyright-langserver`, `rust-analyzer`, `gopls`, `clangd`, `zls`), optional `eval` runtimes (`python3`, `bun`, `node`), all detected Antigravity, Claude Code, and Codex profiles, and Rebar's `tools/list` + server instructions byte/estimated-token footprint.
+   `rebar doctor` actively probes installed language servers (running a real LSP `initialize` handshake for `tsrs`, `tsgo`, `tsc`, `typescript-language-server`, `basedpyright-langserver`, `pyright-langserver`, `rust-analyzer`, `gopls`, `clangd`, `zls`), optional `eval` runtimes (`python3`, `bun`, `node`), TypeScript server selection for the target workspace (`--workspace <DIR>`), all detected Antigravity, Claude Code, and Codex profiles, and Rebar's `tools/list` + server instructions byte/estimated-token footprint.
+
+   **TypeScript language server priority & override (`REBAR_TS_SERVER`):** By default, Rebar prefers project-local `effect-tsgo` (`effect-tsgo tsrs --lsp --stdio`), then project-local `tsrs`, then `tsrs` on `PATH`, then `tsgo` / TypeScript 7+ `tsc` / `typescript-language-server` (and falls back automatically to the next candidate if a server crashes). Set `REBAR_TS_SERVER` to `auto`, `effect-tsgo`, `tsrs`, `tsgo`, `tsc`, `typescript-language-server`, or a path to an executable to override server selection, and run `rebar doctor --workspace <DIR>` to see which server will be used and why.
 
    To inspect or reverse persisted edit transactions offline after a crash or server restart:
 

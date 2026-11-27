@@ -9,6 +9,11 @@ use crate::install::{
     DiscoveryRoots, InstallOptions, ProfileStatus, TargetFilter, UninstallOptions,
 };
 use crate::journal::{default_journal_dir, EditJournal, UndoArgs};
+use crate::lsp::{
+    lsp_probe_args_for_binary, lsp_probe_init_options_for_binary, probe_lsp_binary_sync,
+    resolve_typescript_server_for_project, run_command_with_timeout_sync, ProbeOutcome,
+    TypeScriptServerSelection, TS_SERVER_ENV_VAR,
+};
 use crate::mcp::{schema_footprint, McpServer, SchemaFootprint};
 use crate::stats::{
     clear_stats, default_stats_file_path, format_stats_report, parse_since_duration,
@@ -35,6 +40,9 @@ pub enum Command {
     Serve,
     /// Check available language servers, eval runtimes, and detected coding-agent harnesses.
     Doctor {
+        /// Optional project directory to inspect TypeScript server resolution for (defaults to cwd).
+        #[arg(long, value_name = "DIR")]
+        workspace: Option<PathBuf>,
         /// Output machine-readable JSON instead of human-readable text.
         #[arg(long)]
         json: bool,
@@ -53,6 +61,9 @@ pub enum Command {
         /// Remove legacy `agy-devkit`/`agy-rebar` plugins, standalone MCP entries, and old rule symlinks.
         #[arg(long)]
         clean_legacy: bool,
+        /// Opt-in: append a marked, removable rebar rules block to Claude Code's CLAUDE.md and Codex's AGENTS.md.
+        #[arg(long)]
+        with_rules: bool,
         /// Show detected targets and planned actions without modifying any files.
         #[arg(long)]
         dry_run: bool,
@@ -119,13 +130,27 @@ pub enum Command {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BinaryStatus {
+    Ok,
+    Broken,
+    Missing,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct BinaryCheck {
     pub name: String,
     pub category: String,
     pub language: String,
+    pub status: BinaryStatus,
     pub found: bool,
+    pub healthy: bool,
     pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     pub hint: String,
 }
 
@@ -134,6 +159,7 @@ pub struct DoctorReport {
     pub version: String,
     pub eval_runtimes: Vec<BinaryCheck>,
     pub language_servers: Vec<BinaryCheck>,
+    pub project_typescript_server: TypeScriptServerSelection,
     pub profiles: Vec<ProfileStatus>,
     pub schema_footprint: SchemaFootprint,
 }
@@ -167,6 +193,12 @@ const EVAL_CHECKS: &[CheckSpec] = &[
 ];
 
 const LSP_CHECKS: &[CheckSpec] = &[
+    CheckSpec {
+        name: "tsrs",
+        category: "lsp",
+        language: "TypeScript/JavaScript",
+        hint: "Install tsrs (https://github.com/oxc-project/tsrs) or project-local effect-tsgo",
+    },
     CheckSpec {
         name: "tsgo",
         category: "lsp",
@@ -223,27 +255,185 @@ const LSP_CHECKS: &[CheckSpec] = &[
     },
 ];
 
-fn probe_spec(spec: &CheckSpec) -> BinaryCheck {
-    let found_path: Option<PathBuf> = which::which(spec.name).ok();
-    BinaryCheck {
-        name: spec.name.to_string(),
-        category: spec.category.to_string(),
-        language: spec.language.to_string(),
-        found: found_path.is_some(),
-        path: found_path.map(|p| p.display().to_string()),
-        hint: spec.hint.to_string(),
+fn probe_eval_binary(path: &std::path::Path) -> ProbeOutcome {
+    match run_command_with_timeout_sync(path, &["--version"], std::time::Duration::from_secs(3)) {
+        Ok((status, stdout, stderr)) => {
+            let text = if !stdout.trim().is_empty() {
+                stdout
+            } else {
+                stderr
+            };
+            let first_line = text
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(str::to_string);
+            if status.success() {
+                if let Some(ver) = first_line {
+                    ProbeOutcome::Healthy { version: Some(ver) }
+                } else {
+                    ProbeOutcome::Broken {
+                        reason: "exited 0 with empty --version output".to_string(),
+                    }
+                }
+            } else {
+                let code = status
+                    .code()
+                    .map_or_else(|| "signal".to_string(), |c| c.to_string());
+                let detail = first_line.unwrap_or_default();
+                ProbeOutcome::Broken {
+                    reason: if detail.is_empty() {
+                        format!("exited with status {code}")
+                    } else {
+                        format!("exited with status {code}: {detail}")
+                    },
+                }
+            }
+        }
+        Err(err) => ProbeOutcome::Broken { reason: err },
     }
 }
 
-/// Inspect the host PATH and detected coding-agent profiles and return a structured [`DoctorReport`].
-pub fn run_doctor() -> DoctorReport {
+fn probe_spec_at_path(spec: &CheckSpec, found_path: Option<PathBuf>) -> BinaryCheck {
+    let Some(path) = found_path else {
+        return BinaryCheck {
+            name: spec.name.to_string(),
+            category: spec.category.to_string(),
+            language: spec.language.to_string(),
+            status: BinaryStatus::Missing,
+            found: false,
+            healthy: false,
+            path: None,
+            version: None,
+            error: None,
+            hint: spec.hint.to_string(),
+        };
+    };
+
+    let outcome = if spec.category == "lsp" {
+        let args = lsp_probe_args_for_binary(spec.name);
+        let init_options = lsp_probe_init_options_for_binary(spec.name);
+        probe_lsp_binary_sync(spec.name, &path, args, &init_options)
+    } else {
+        probe_eval_binary(&path)
+    };
+
+    match outcome {
+        ProbeOutcome::Healthy { version } => BinaryCheck {
+            name: spec.name.to_string(),
+            category: spec.category.to_string(),
+            language: spec.language.to_string(),
+            status: BinaryStatus::Ok,
+            found: true,
+            healthy: true,
+            path: Some(path.display().to_string()),
+            version,
+            error: None,
+            hint: spec.hint.to_string(),
+        },
+        ProbeOutcome::Broken { reason } => BinaryCheck {
+            name: spec.name.to_string(),
+            category: spec.category.to_string(),
+            language: spec.language.to_string(),
+            status: BinaryStatus::Broken,
+            found: true,
+            healthy: false,
+            path: Some(path.display().to_string()),
+            version: None,
+            error: Some(reason),
+            hint: spec.hint.to_string(),
+        },
+    }
+}
+
+fn probe_spec(spec: &CheckSpec) -> BinaryCheck {
+    probe_spec_at_path(spec, which::which(spec.name).ok())
+}
+
+fn probe_specs_parallel(specs: &[CheckSpec]) -> Vec<BinaryCheck> {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = specs
+            .iter()
+            .map(|spec| scope.spawn(move || probe_spec(spec)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("doctor probe thread panicked"))
+            .collect()
+    })
+}
+
+/// Inspect the host PATH (actively probing detected binaries), TypeScript server selection for
+/// `project_dir`, and detected coding-agent profiles, returning a structured [`DoctorReport`].
+pub fn run_doctor_for_workspace(project_dir: Option<&std::path::Path>) -> DoctorReport {
     let roots = DiscoveryRoots::from_env();
+    let cwd = project_dir
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let ts_override = std::env::var(TS_SERVER_ENV_VAR).ok();
+    let (eval_runtimes, language_servers, project_typescript_server) =
+        std::thread::scope(|scope| {
+            let eval_handle = scope.spawn(|| probe_specs_parallel(EVAL_CHECKS));
+            let lsp_handle = scope.spawn(|| probe_specs_parallel(LSP_CHECKS));
+            let ts_handle =
+                scope.spawn(|| resolve_typescript_server_for_project(&cwd, ts_override.as_deref()));
+            (
+                eval_handle.join().expect("eval probe group panicked"),
+                lsp_handle.join().expect("lsp probe group panicked"),
+                ts_handle.join().expect("ts project resolution panicked"),
+            )
+        });
     DoctorReport {
         version: env!("CARGO_PKG_VERSION").to_string(),
-        eval_runtimes: EVAL_CHECKS.iter().map(probe_spec).collect(),
-        language_servers: LSP_CHECKS.iter().map(probe_spec).collect(),
+        eval_runtimes,
+        language_servers,
+        project_typescript_server,
         profiles: inspect_profiles(&roots),
         schema_footprint: schema_footprint(),
+    }
+}
+
+/// Inspect the host PATH (actively probing detected binaries) and detected coding-agent profiles
+/// for the current working directory, returning a structured [`DoctorReport`].
+pub fn run_doctor() -> DoctorReport {
+    run_doctor_for_workspace(None)
+}
+
+fn format_binary_check(out: &mut String, check: &BinaryCheck) {
+    match check.status {
+        BinaryStatus::Ok => {
+            let path = check.path.as_deref().unwrap_or("");
+            if let Some(ref ver) = check.version {
+                let _ = writeln!(
+                    out,
+                    "  [ok]      {:<28} ({}) -> {} ({})",
+                    check.name, check.language, path, ver
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  [ok]      {:<28} ({}) -> {}",
+                    check.name, check.language, path
+                );
+            }
+        }
+        BinaryStatus::Broken => {
+            let path = check.path.as_deref().unwrap_or("");
+            let err = check.error.as_deref().unwrap_or("probe failed");
+            let _ = writeln!(
+                out,
+                "  [broken]  {:<28} ({}) -> {} — {} | Fix: {}",
+                check.name, check.language, path, err, check.hint
+            );
+        }
+        BinaryStatus::Missing => {
+            let _ = writeln!(
+                out,
+                "  [missing] {:<28} ({}) — {}",
+                check.name, check.language, check.hint
+            );
+        }
     }
 }
 
@@ -255,38 +445,33 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
 
     let _ = writeln!(out, "Eval runtimes:");
     for check in &report.eval_runtimes {
-        if let Some(ref path) = check.path {
-            let _ = writeln!(
-                out,
-                "  [ok]      {:<28} ({}) -> {}",
-                check.name, check.language, path
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "  [missing] {:<28} ({}) — {}",
-                check.name, check.language, check.hint
-            );
-        }
+        format_binary_check(&mut out, check);
     }
 
     let _ = writeln!(out);
     let _ = writeln!(out, "Language servers:");
     for check in &report.language_servers {
-        if let Some(ref path) = check.path {
-            let _ = writeln!(
-                out,
-                "  [ok]      {:<28} ({}) -> {}",
-                check.name, check.language, path
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "  [missing] {:<28} ({}) — {}",
-                check.name, check.language, check.hint
-            );
-        }
+        format_binary_check(&mut out, check);
     }
+
+    let ts = &report.project_typescript_server;
+    let _ = writeln!(out);
+    let _ = writeln!(out, "TypeScript server selection ({}):", ts.project_dir);
+    if let (Some(ref server), Some(ref path)) = (&ts.selected_server, &ts.selected_path) {
+        if let Some(ref ver) = ts.selected_version {
+            let _ = writeln!(out, "  [selected] {server} -> {path} ({ver})");
+        } else {
+            let _ = writeln!(out, "  [selected] {server} -> {path}");
+        }
+    } else {
+        let _ = writeln!(out, "  [none]     No healthy TypeScript server available.");
+    }
+    let _ = writeln!(out, "  Reason:    {}", ts.reason);
+    let env_display = ts
+        .override_env
+        .as_deref()
+        .unwrap_or("(unset; default auto)");
+    let _ = writeln!(out, "  Override:  {TS_SERVER_ENV_VAR}={env_display}");
 
     let _ = writeln!(out);
     let _ = writeln!(
@@ -318,6 +503,9 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
             }
             if profile.legacy_agents_symlink.is_some() {
                 notes.push("legacy AGENTS.md symlink present".to_string());
+            }
+            if profile.rules_installed {
+                notes.push("rules block installed".to_string());
             }
             if notes.is_empty() {
                 let _ = writeln!(
@@ -399,8 +587,8 @@ pub async fn run() -> RebarResult<()> {
             let server = McpServer::new();
             server.run_stdio().await
         }
-        Command::Doctor { json } => {
-            let report = run_doctor();
+        Command::Doctor { workspace, json } => {
+            let report = run_doctor_for_workspace(workspace.as_deref());
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -413,6 +601,7 @@ pub async fn run() -> RebarResult<()> {
             profiles,
             symlink,
             clean_legacy,
+            with_rules,
             dry_run,
             no_validate,
             json,
@@ -427,6 +616,7 @@ pub async fn run() -> RebarResult<()> {
                     profiles,
                     symlink,
                     clean_legacy,
+                    with_rules,
                     dry_run,
                     validate: !no_validate,
                 },
@@ -564,10 +754,23 @@ mod tests {
         assert_eq!(serve_cli.command, Some(Command::Serve));
 
         let doctor_cli = Cli::parse_from(["rebar", "doctor"]);
-        assert_eq!(doctor_cli.command, Some(Command::Doctor { json: false }));
+        assert_eq!(
+            doctor_cli.command,
+            Some(Command::Doctor {
+                workspace: None,
+                json: false,
+            })
+        );
 
-        let doctor_json = Cli::parse_from(["rebar", "doctor", "--json"]);
-        assert_eq!(doctor_json.command, Some(Command::Doctor { json: true }));
+        let doctor_json =
+            Cli::parse_from(["rebar", "doctor", "--workspace", "/tmp/proj", "--json"]);
+        assert_eq!(
+            doctor_json.command,
+            Some(Command::Doctor {
+                workspace: Some(PathBuf::from("/tmp/proj")),
+                json: true,
+            })
+        );
 
         for (flag, expected) in [
             ("antigravity", TargetFilter::Antigravity),
@@ -590,12 +793,28 @@ mod tests {
                     profiles: vec![],
                     symlink: false,
                     clean_legacy: true,
+                    with_rules: false,
                     dry_run: true,
                     no_validate: false,
                     json: false,
                 })
             );
         }
+
+        let with_rules_cli = Cli::parse_from(["rebar", "install", "--with-rules"]);
+        assert_eq!(
+            with_rules_cli.command,
+            Some(Command::Install {
+                target: TargetFilter::Auto,
+                profiles: vec![],
+                symlink: false,
+                clean_legacy: false,
+                with_rules: true,
+                dry_run: false,
+                no_validate: false,
+                json: false,
+            })
+        );
 
         let uninstall_cli = Cli::parse_from(["rebar", "uninstall", "--dry-run"]);
         assert_eq!(
@@ -684,6 +903,7 @@ mod tests {
         assert_eq!(
             lsp_names,
             vec![
+                "tsrs",
                 "tsgo",
                 "tsc",
                 "typescript-language-server",
@@ -699,6 +919,8 @@ mod tests {
         let rendered = format_doctor_report(&report);
         assert!(rendered.contains("Eval runtimes:"));
         assert!(rendered.contains("Language servers:"));
+        assert!(rendered.contains("TypeScript server selection"));
+        assert!(rendered.contains("REBAR_TS_SERVER="));
         assert!(rendered.contains("MCP schema footprint"));
         assert!(rendered.contains("est. tokens"));
         assert!(rendered.contains("rust-analyzer"));
@@ -711,7 +933,63 @@ mod tests {
         assert!(report.schema_footprint.total_est_tokens > 250);
 
         let json_val = serde_json::to_value(&report).unwrap();
-        assert_eq!(json_val["language_servers"].as_array().unwrap().len(), 9);
+        assert_eq!(json_val["language_servers"].as_array().unwrap().len(), 10);
         assert_eq!(json_val["schema_footprint"]["tool_count"], 10);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_reports_broken_rust_analyzer_shim_with_fix_hint() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_ra = dir.path().join("rust-analyzer");
+        std::fs::write(
+            &fake_ra,
+            "#!/bin/sh\necho \"error: Unknown binary 'rust-analyzer' in official toolchain 'stable-aarch64-apple-darwin'\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_ra).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_ra, perms).unwrap();
+
+        let ra_spec = LSP_CHECKS
+            .iter()
+            .find(|s| s.name == "rust-analyzer")
+            .expect("rust-analyzer spec exists");
+        let check = probe_spec_at_path(ra_spec, Some(fake_ra));
+        assert_eq!(check.status, BinaryStatus::Broken);
+        assert!(check.found);
+        assert!(!check.healthy);
+        let err = check.error.as_deref().unwrap_or("");
+        assert!(err.contains("Unknown binary 'rust-analyzer'"), "err: {err}");
+        assert_eq!(check.hint, "rustup component add rust-analyzer");
+
+        let report = DoctorReport {
+            version: "0.4.0".to_string(),
+            eval_runtimes: vec![],
+            language_servers: vec![check],
+            project_typescript_server: TypeScriptServerSelection {
+                project_dir: dir.path().display().to_string(),
+                override_env: None,
+                selected_server: None,
+                selected_path: None,
+                selected_version: None,
+                reason: "none".to_string(),
+                candidates_checked: vec![],
+            },
+            profiles: vec![],
+            schema_footprint: schema_footprint(),
+        };
+        let rendered = format_doctor_report(&report);
+        assert!(rendered.contains("[broken]"), "rendered:\n{rendered}");
+        assert!(
+            rendered.contains("Unknown binary 'rust-analyzer'"),
+            "rendered:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Fix: rustup component add rust-analyzer"),
+            "rendered:\n{rendered}"
+        );
     }
 }

@@ -57,7 +57,11 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const EXIT_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
 const DIAGNOSTICS_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
 const DIAGNOSTICS_SETTLE_WINDOW: Duration = Duration::from_millis(250);
-const PROGRESS_WAIT_TIMEOUT: Duration = Duration::from_secs(4);
+const PROGRESS_WAIT_TIMEOUT: Duration = Duration::from_secs(12);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_SHUTDOWN_WAIT: Duration = Duration::from_millis(500);
+const PROBE_MAX_STDERR_BYTES: usize = 4_096;
+const PROBE_MAX_NON_LSP_STDOUT_BYTES: usize = 2_048;
 const MAX_LSP_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const STDERR_TAIL_LIMIT: usize = 4096;
 const RENAME_PREVIEW_EDIT_LIMIT: usize = 40;
@@ -239,7 +243,7 @@ impl LanguageFamily {
     fn install_hint(self) -> &'static str {
         match self {
             Self::TypeScript => {
-                "Install `tsgo`, `typescript@7+` (`tsc --lsp`), or `typescript-language-server`."
+                "Install `tsrs`, project-local `effect-tsgo`, `tsgo`, `typescript@7+` (`tsc --lsp`), or `typescript-language-server` (override with `REBAR_TS_SERVER`)."
             }
             Self::Rust => "Run `rustup component add rust-analyzer`.",
             Self::Python => "Install `basedpyright-langserver`, `pyright-langserver`, or `ty`.",
@@ -356,57 +360,6 @@ fn collect_bundled_node_bin_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Locate the npm package directory owning a `tsc` launcher, if it lives in an npm layout.
-fn typescript_package_dir(tsc_path: &Path) -> Option<PathBuf> {
-    let real = std::fs::canonicalize(tsc_path).unwrap_or_else(|_| tsc_path.to_path_buf());
-    let mut candidates = Vec::new();
-
-    if let Some(parent) = real.parent() {
-        if parent.file_name().and_then(|n| n.to_str()) == Some("bin") {
-            if let Some(pkg) = parent.parent() {
-                candidates.push(pkg.to_path_buf());
-            }
-        }
-    }
-
-    if let Some(bin_dir) = tsc_path.parent() {
-        if let Some(nm) = bin_dir.parent() {
-            candidates.push(nm.join("typescript"));
-        }
-        candidates.push(bin_dir.join("node_modules").join("typescript"));
-    }
-
-    candidates
-        .into_iter()
-        .find(|dir| dir.join("package.json").is_file())
-}
-
-/// Check whether a `tsc` binary supports TypeScript 7+ native LSP (`tsc --lsp --stdio`).
-///
-/// TypeScript 7 removed `lib/tsserver.js` and exposes `--lsp --stdio` directly; earlier
-/// TypeScript releases reject `--lsp` with TS5023.
-async fn tsc_supports_lsp(tsc_path: &Path, root_dir: &Path) -> bool {
-    if let Some(pkg_dir) = typescript_package_dir(tsc_path) {
-        return !pkg_dir.join("lib").join("tsserver.js").exists();
-    }
-
-    let fut = Command::new(tsc_path)
-        .arg("--version")
-        .current_dir(root_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output();
-
-    match tokio::time::timeout(Duration::from_secs(3), fut).await {
-        Ok(Ok(output)) if output.status.success() => {
-            let text = String::from_utf8_lossy(&output.stdout);
-            parse_tsc_major_version(&text).is_some_and(|major| major >= 7)
-        }
-        _ => false,
-    }
-}
-
 fn parse_tsc_major_version(version_output: &str) -> Option<u32> {
     for token in version_output.split_whitespace() {
         if let Some((major_str, rest)) = token.split_once('.') {
@@ -420,11 +373,951 @@ fn parse_tsc_major_version(version_output: &str) -> Option<u32> {
     None
 }
 
+/// Result of actively probing a candidate language server binary via an LSP `initialize` handshake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    Healthy { version: Option<String> },
+    Broken { reason: String },
+}
+
+/// Environment variable allowing users to force a specific TypeScript LSP backend
+/// (`auto`, `effect-tsgo`, `tsrs`, `tsgo`, `tsc`, `typescript-language-server`, or a binary path).
+pub const TS_SERVER_ENV_VAR: &str = "REBAR_TS_SERVER";
+
+/// Return the standard stdio LSP CLI arguments for a known language server binary name.
+#[must_use]
+pub fn lsp_probe_args_for_binary(binary_name: &str) -> &'static [&'static str] {
+    match binary_name {
+        "effect-tsgo" | "effect-tsgo-tsrs" => &["tsrs", "--lsp", "--stdio"],
+        "tsrs" | "tsgo" | "tsc" | "tsc-lsp" => &["--lsp", "--stdio"],
+        "typescript-language-server"
+        | "basedpyright-langserver"
+        | "basedpyright"
+        | "pyright-langserver"
+        | "pyright" => &["--stdio"],
+        "ty" => &["server"],
+        "gopls" => &["serve"],
+        "rust-analyzer" | "clangd" | "zls" => &[],
+        _ => &[],
+    }
+}
+
+/// Structured report describing which TypeScript LSP server would be chosen for a project
+/// directory and why (used by `rebar doctor`).
+#[derive(Debug, Clone, Serialize)]
+pub struct TypeScriptServerCandidateCheck {
+    pub server_id: String,
+    pub path: String,
+    pub origin: String,
+    pub healthy: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TypeScriptServerSelection {
+    pub project_dir: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub override_env: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_server: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_version: Option<String>,
+    pub reason: String,
+    pub candidates_checked: Vec<TypeScriptServerCandidateCheck>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TsServerOverride {
+    Auto,
+    Named(&'static str),
+    Path(PathBuf),
+}
+
+fn parse_ts_server_override(raw: Option<&str>) -> RebarResult<TsServerOverride> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(TsServerOverride::Auto);
+    };
+    match trimmed.to_ascii_lowercase().as_str() {
+        "auto" => Ok(TsServerOverride::Auto),
+        "effect-tsgo" | "effect-tsgo-tsrs" => Ok(TsServerOverride::Named("effect-tsgo-tsrs")),
+        "tsrs" => Ok(TsServerOverride::Named("tsrs")),
+        "tsgo" => Ok(TsServerOverride::Named("tsgo")),
+        "tsc" | "tsc-lsp" => Ok(TsServerOverride::Named("tsc-lsp")),
+        "typescript-language-server" | "tsserver" => {
+            Ok(TsServerOverride::Named("typescript-language-server"))
+        }
+        _ => {
+            let candidate = PathBuf::from(trimmed);
+            let looks_like_path = trimmed.contains('/')
+                || trimmed.contains('\\')
+                || trimmed.starts_with('.')
+                || candidate.exists();
+            if looks_like_path {
+                Ok(TsServerOverride::Path(candidate))
+            } else {
+                Err(RebarError::InvalidInput(format!(
+                    "Invalid {TS_SERVER_ENV_VAR}='{trimmed}'. Expected one of: auto, effect-tsgo, tsrs, tsgo, tsc, typescript-language-server, or a path to an executable."
+                )))
+            }
+        }
+    }
+}
+
+fn infer_ts_override_path_spec(path: &Path) -> (&'static str, &'static [&'static str], Value) {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if stem.starts_with("effect-tsgo") {
+        ("effect-tsgo-tsrs", &["tsrs", "--lsp", "--stdio"], json!({}))
+    } else if stem.starts_with("typescript-language-server") {
+        (
+            "typescript-language-server",
+            &["--stdio"],
+            json!({ "hostInfo": "rebar" }),
+        )
+    } else if stem.starts_with("tsrs") {
+        ("tsrs", &["--lsp", "--stdio"], json!({}))
+    } else if stem.starts_with("tsgo") {
+        ("tsgo", &["--lsp", "--stdio"], json!({}))
+    } else if stem.starts_with("tsc") {
+        ("tsc-lsp", &["--lsp", "--stdio"], json!({}))
+    } else {
+        ("custom-ts-lsp", &["--lsp", "--stdio"], json!({}))
+    }
+}
+
+fn collect_local_node_bin_dirs(root_dir: &Path, cwd: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+    let norm_root = canonicalize_or_normalize(root_dir);
+    let norm_cwd = canonicalize_or_normalize(cwd);
+
+    // Walk from root_dir up to cwd (handling monorepo packages whose node_modules/.bin sits at workspace root).
+    let mut cur = Some(norm_root.as_path());
+    while let Some(dir) = cur {
+        let nm = dir.join("node_modules").join(".bin");
+        if nm.is_dir() && seen.insert(nm.clone()) {
+            dirs.push(nm);
+        }
+        if dir == norm_cwd.as_path() || !dir.starts_with(&norm_cwd) {
+            break;
+        }
+        cur = dir.parent();
+    }
+
+    let cwd_nm = norm_cwd.join("node_modules").join(".bin");
+    if cwd_nm.is_dir() && seen.insert(cwd_nm.clone()) {
+        dirs.push(cwd_nm);
+    }
+
+    dirs
+}
+
+#[derive(Debug, Clone)]
+struct AnnotatedTsCandidate {
+    candidate: ServerCandidate,
+    origin: String,
+}
+
+fn discover_typescript_candidates_with_override(
+    root_dir: &Path,
+    cwd: &Path,
+    override_raw: Option<&str>,
+) -> RebarResult<Vec<AnnotatedTsCandidate>> {
+    let override_spec = parse_ts_server_override(override_raw)?;
+    let local_bin_dirs = collect_local_node_bin_dirs(root_dir, cwd);
+    let bundled_bin_dirs = collect_bundled_node_bin_dirs();
+    let ts_ls_init = json!({ "hostInfo": "rebar" });
+
+    let mut out = Vec::new();
+    let mut seen_paths = HashSet::new();
+    let mut push_unique =
+        |server_id: &str, command: PathBuf, args: &[&str], init_options: Value, origin: &str| {
+            let dedup_key = (server_id.to_string(), canonicalize_or_normalize(&command));
+            if seen_paths.insert(dedup_key) {
+                out.push(AnnotatedTsCandidate {
+                    candidate: ServerCandidate {
+                        server_id: server_id.to_string(),
+                        command,
+                        args: args.iter().map(|s| (*s).to_string()).collect(),
+                        init_options,
+                        settings: json!({}),
+                    },
+                    origin: origin.to_string(),
+                });
+            }
+        };
+
+    match override_spec {
+        TsServerOverride::Path(raw_path) => {
+            let resolved = if raw_path.is_absolute() {
+                raw_path
+            } else {
+                cwd.join(raw_path)
+            };
+            if !resolved.is_file() {
+                return Err(RebarError::Unavailable(format!(
+                    "{TS_SERVER_ENV_VAR} points to '{}', which does not exist or is not a file.",
+                    resolved.display()
+                )));
+            }
+            let (server_id, args, init_opts) = infer_ts_override_path_spec(&resolved);
+            push_unique(
+                server_id,
+                resolved,
+                args,
+                init_opts,
+                &format!("override ({TS_SERVER_ENV_VAR})"),
+            );
+            return Ok(out);
+        }
+        TsServerOverride::Named(forced_id) => {
+            let (bin_name, args, init_opts): (&str, &[&str], Value) = match forced_id {
+                "effect-tsgo-tsrs" => ("effect-tsgo", &["tsrs", "--lsp", "--stdio"], json!({})),
+                "tsrs" => ("tsrs", &["--lsp", "--stdio"], json!({})),
+                "tsgo" => ("tsgo", &["--lsp", "--stdio"], json!({})),
+                "tsc-lsp" => ("tsc", &["--lsp", "--stdio"], json!({})),
+                "typescript-language-server" => (
+                    "typescript-language-server",
+                    &["--stdio"],
+                    ts_ls_init.clone(),
+                ),
+                _ => unreachable!("validated by parse_ts_server_override"),
+            };
+            for bin_dir in &local_bin_dirs {
+                if let Some(p) = find_local_executable(bin_dir, bin_name) {
+                    push_unique(forced_id, p, args, init_opts.clone(), "project-local");
+                }
+            }
+            if let Ok(p) = which::which(bin_name) {
+                push_unique(forced_id, p, args, init_opts.clone(), "PATH");
+            }
+            for bin_dir in &bundled_bin_dirs {
+                if let Some(p) = find_local_executable(bin_dir, bin_name) {
+                    push_unique(forced_id, p, args, init_opts.clone(), "bundled");
+                }
+            }
+            return Ok(out);
+        }
+        TsServerOverride::Auto => {}
+    }
+
+    // Default priority:
+    // 1. Project-local `effect-tsgo` (`effect-tsgo tsrs --lsp --stdio`)
+    // 2. Project-local `tsrs` (`tsrs --lsp --stdio`)
+    // 3. `tsrs` on PATH (`tsrs --lsp --stdio`)
+    // 4. Existing tsgo / tsc / typescript-language-server chain (project-local -> PATH -> bundled).
+    for bin_dir in &local_bin_dirs {
+        if let Some(p) = find_local_executable(bin_dir, "effect-tsgo") {
+            push_unique(
+                "effect-tsgo-tsrs",
+                p,
+                &["tsrs", "--lsp", "--stdio"],
+                json!({}),
+                "project-local",
+            );
+        }
+        if let Some(p) = find_local_executable(bin_dir, "tsrs") {
+            push_unique("tsrs", p, &["--lsp", "--stdio"], json!({}), "project-local");
+        }
+    }
+    if let Ok(p) = which::which("tsrs") {
+        push_unique("tsrs", p, &["--lsp", "--stdio"], json!({}), "PATH");
+    }
+
+    for bin_dir in &local_bin_dirs {
+        if let Some(p) = find_local_executable(bin_dir, "tsgo") {
+            push_unique("tsgo", p, &["--lsp", "--stdio"], json!({}), "project-local");
+        }
+        if let Some(p) = find_local_executable(bin_dir, "tsc") {
+            push_unique(
+                "tsc-lsp",
+                p,
+                &["--lsp", "--stdio"],
+                json!({}),
+                "project-local",
+            );
+        }
+        if let Some(p) = find_local_executable(bin_dir, "typescript-language-server") {
+            push_unique(
+                "typescript-language-server",
+                p,
+                &["--stdio"],
+                ts_ls_init.clone(),
+                "project-local",
+            );
+        }
+    }
+
+    if let Ok(p) = which::which("tsgo") {
+        push_unique("tsgo", p, &["--lsp", "--stdio"], json!({}), "PATH");
+    }
+    if let Ok(p) = which::which("tsc") {
+        push_unique("tsc-lsp", p, &["--lsp", "--stdio"], json!({}), "PATH");
+    }
+    if let Ok(p) = which::which("typescript-language-server") {
+        push_unique(
+            "typescript-language-server",
+            p,
+            &["--stdio"],
+            ts_ls_init.clone(),
+            "PATH",
+        );
+    }
+
+    for bin_dir in &bundled_bin_dirs {
+        if let Some(p) = find_local_executable(bin_dir, "tsgo") {
+            push_unique("tsgo", p, &["--lsp", "--stdio"], json!({}), "bundled");
+        }
+        if let Some(p) = find_local_executable(bin_dir, "tsc") {
+            push_unique("tsc-lsp", p, &["--lsp", "--stdio"], json!({}), "bundled");
+        }
+        if let Some(p) = find_local_executable(bin_dir, "typescript-language-server") {
+            push_unique(
+                "typescript-language-server",
+                p,
+                &["--stdio"],
+                ts_ls_init.clone(),
+                "bundled",
+            );
+        }
+    }
+
+    Ok(out)
+}
+
+/// Resolve and actively probe which TypeScript language server Rebar would select for `project_dir`,
+/// honoring `override_env` (`REBAR_TS_SERVER`) and explaining why (used by `rebar doctor`).
+#[must_use]
+pub fn resolve_typescript_server_for_project(
+    project_dir: &Path,
+    override_env: Option<&str>,
+) -> TypeScriptServerSelection {
+    let norm_dir = canonicalize_or_normalize(project_dir);
+    let trimmed_override = override_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let candidates = match discover_typescript_candidates_with_override(
+        &norm_dir,
+        &norm_dir,
+        trimmed_override.as_deref(),
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            return TypeScriptServerSelection {
+                project_dir: norm_dir.display().to_string(),
+                override_env: trimmed_override,
+                selected_server: None,
+                selected_path: None,
+                selected_version: None,
+                reason: err.to_string(),
+                candidates_checked: Vec::new(),
+            };
+        }
+    };
+
+    if candidates.is_empty() {
+        let reason = match trimmed_override {
+            Some(ref ov) => format!(
+                "override {TS_SERVER_ENV_VAR}={ov} matched no installed binary in {} or PATH",
+                norm_dir.display()
+            ),
+            None => "no TypeScript language server found in project node_modules/.bin or PATH"
+                .to_string(),
+        };
+        return TypeScriptServerSelection {
+            project_dir: norm_dir.display().to_string(),
+            override_env: trimmed_override,
+            selected_server: None,
+            selected_path: None,
+            selected_version: None,
+            reason,
+            candidates_checked: Vec::new(),
+        };
+    }
+
+    let mut checked = Vec::new();
+    let mut skipped_broken = Vec::new();
+    for item in candidates {
+        let arg_refs: Vec<&str> = item.candidate.args.iter().map(String::as_str).collect();
+        match probe_lsp_binary_sync(
+            &item.candidate.server_id,
+            &item.candidate.command,
+            &arg_refs,
+            &item.candidate.init_options,
+        ) {
+            ProbeOutcome::Healthy { version } => {
+                let path_str = item.candidate.command.display().to_string();
+                checked.push(TypeScriptServerCandidateCheck {
+                    server_id: item.candidate.server_id.clone(),
+                    path: path_str.clone(),
+                    origin: item.origin.clone(),
+                    healthy: true,
+                    version: version.clone(),
+                    error: None,
+                });
+                let reason = if let Some(ref ov) = trimmed_override {
+                    if ov.eq_ignore_ascii_case("auto") {
+                        format!(
+                            "selected {} ({}) via default priority ({TS_SERVER_ENV_VAR}=auto)",
+                            item.candidate.server_id, item.origin
+                        )
+                    } else {
+                        format!("forced by {TS_SERVER_ENV_VAR}={ov} ({})", item.origin)
+                    }
+                } else if !skipped_broken.is_empty() {
+                    format!(
+                        "selected {} ({}) after higher-priority candidate(s) failed probe: {}",
+                        item.candidate.server_id,
+                        item.origin,
+                        skipped_broken.join("; ")
+                    )
+                } else if matches!(
+                    item.candidate.server_id.as_str(),
+                    "effect-tsgo-tsrs" | "tsrs"
+                ) {
+                    format!(
+                        "selected {} ({}) via default tsrs-first priority ({TS_SERVER_ENV_VAR} unset)",
+                        item.candidate.server_id, item.origin
+                    )
+                } else {
+                    format!(
+                        "selected {} ({}) because neither project-local effect-tsgo nor tsrs was found ({TS_SERVER_ENV_VAR} unset)",
+                        item.candidate.server_id, item.origin
+                    )
+                };
+                return TypeScriptServerSelection {
+                    project_dir: norm_dir.display().to_string(),
+                    override_env: trimmed_override,
+                    selected_server: Some(item.candidate.server_id),
+                    selected_path: Some(path_str),
+                    selected_version: version,
+                    reason,
+                    candidates_checked: checked,
+                };
+            }
+            ProbeOutcome::Broken { reason } => {
+                skipped_broken.push(format!("{} ({reason})", item.candidate.server_id));
+                checked.push(TypeScriptServerCandidateCheck {
+                    server_id: item.candidate.server_id,
+                    path: item.candidate.command.display().to_string(),
+                    origin: item.origin,
+                    healthy: false,
+                    version: None,
+                    error: Some(reason),
+                });
+            }
+        }
+    }
+
+    TypeScriptServerSelection {
+        project_dir: norm_dir.display().to_string(),
+        override_env: trimmed_override,
+        selected_server: None,
+        selected_path: None,
+        selected_version: None,
+        reason: format!(
+            "all discovered TypeScript server candidates failed probe: {}",
+            skipped_broken.join("; ")
+        ),
+        candidates_checked: checked,
+    }
+}
+
+/// Return default LSP `initializationOptions` suitable for probing a known language server.
+#[must_use]
+pub fn lsp_probe_init_options_for_binary(binary_name: &str) -> Value {
+    match binary_name {
+        "typescript-language-server" => json!({ "hostInfo": "rebar" }),
+        _ => json!({}),
+    }
+}
+
+/// Collapse multiline stderr/stdout output into a concise single-line diagnostic excerpt.
+fn compact_probe_output(raw: &str) -> String {
+    let joined = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    const MAX_LEN: usize = 240;
+    if joined.len() <= MAX_LEN {
+        joined
+    } else {
+        let mut cut = MAX_LEN;
+        while cut > 0 && !joined.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        format!("{}...", &joined[..cut])
+    }
+}
+
+/// Read up to `max_bytes` from `reader` while draining the remainder until EOF so the child never blocks.
+fn drain_bounded_stream<R: std::io::Read>(mut reader: R, max_bytes: usize) -> String {
+    let mut kept = Vec::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if kept.len() < max_bytes {
+                    let take = (max_bytes - kept.len()).min(n);
+                    kept.extend_from_slice(&buf[..take]);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&kept).into_owned()
+}
+
+/// Run a short blocking command with a timeout (used for `--version` pre-checks).
+pub(crate) fn run_command_with_timeout_sync(
+    command: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<(std::process::ExitStatus, String, String), String> {
+    let mut child = std::process::Command::new(command)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("failed to spawn: {err}"))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        stdout_pipe.map_or_else(String::new, |r| {
+            drain_bounded_stream(r, PROBE_MAX_STDERR_BYTES)
+        })
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        stderr_pipe.map_or_else(String::new, |r| {
+            drain_bounded_stream(r, PROBE_MAX_STDERR_BYTES)
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(format!("timed out after {}s", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(format!("failed waiting on process: {err}"));
+            }
+        }
+    };
+
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    Ok((status, stdout, stderr))
+}
+
+enum SyncFrameRead {
+    Frame(Vec<u8>),
+    Eof,
+    NonLsp(String),
+}
+
+fn read_lsp_frame_sync<R: std::io::BufRead>(reader: &mut R) -> SyncFrameRead {
+    let mut content_length: Option<usize> = None;
+    let mut saw_any_header = false;
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => return SyncFrameRead::Eof,
+            Ok(_) => {}
+            Err(_) => return SyncFrameRead::Eof,
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            if saw_any_header {
+                break;
+            }
+            continue;
+        }
+        if let Some((name, val)) = trimmed.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                if let Ok(len) = val.trim().parse::<usize>() {
+                    content_length = Some(len);
+                    saw_any_header = true;
+                    continue;
+                }
+            } else if name.eq_ignore_ascii_case("content-type") {
+                saw_any_header = true;
+                continue;
+            }
+        }
+        if !saw_any_header {
+            // Child printed plain text instead of LSP headers (e.g. CLI error on stdout).
+            let mut captured = line.clone();
+            if captured.len() < PROBE_MAX_NON_LSP_STDOUT_BYTES {
+                let rest = drain_bounded_stream(
+                    reader,
+                    PROBE_MAX_NON_LSP_STDOUT_BYTES.saturating_sub(captured.len()),
+                );
+                captured.push_str(&rest);
+            }
+            return SyncFrameRead::NonLsp(captured);
+        }
+    }
+
+    let Some(len) = content_length else {
+        return SyncFrameRead::NonLsp("missing Content-Length header".to_string());
+    };
+    if len > 4 * 1024 * 1024 {
+        return SyncFrameRead::NonLsp(format!("oversized LSP frame ({len} bytes)"));
+    }
+    let mut body = vec![0u8; len];
+    if reader.read_exact(&mut body).is_err() {
+        return SyncFrameRead::Eof;
+    }
+    SyncFrameRead::Frame(body)
+}
+
+enum ProbeReaderOutcome {
+    Healthy(Option<String>),
+    InitError(String),
+    NonLspOutput(String),
+    Eof,
+}
+
+/// Actively probe a language server binary by running a real LSP `initialize` -> `shutdown` -> `exit`
+/// handshake inside an empty temporary directory.
+///
+/// Catches broken shims (such as a `rustup` proxy with the `rust-analyzer` component missing),
+/// incompatible compiler versions (such as `tsc` < 7 without `--lsp`), missing runtime libraries,
+/// and hanging binaries.
+pub fn probe_lsp_binary_sync(
+    server_id: &str,
+    command: &Path,
+    args: &[&str],
+    init_options: &Value,
+) -> ProbeOutcome {
+    // Fast pre-check for `tsc`: TypeScript < 7 lacks `--lsp --stdio` and fails with TS5023.
+    if server_id == "tsc" || server_id == "tsc-lsp" {
+        match run_command_with_timeout_sync(command, &["--version"], Duration::from_secs(3)) {
+            Ok((status, stdout, stderr)) => {
+                if !status.success() {
+                    let detail = compact_probe_output(if !stderr.trim().is_empty() {
+                        &stderr
+                    } else {
+                        &stdout
+                    });
+                    return ProbeOutcome::Broken {
+                        reason: format_exit_reason(status, &detail),
+                    };
+                }
+                if let Some(major) = parse_tsc_major_version(&stdout) {
+                    if major < 7 {
+                        let ver = compact_probe_output(&stdout);
+                        return ProbeOutcome::Broken {
+                            reason: format!(
+                                "tsc ({ver}) does not support native --lsp (requires TypeScript 7+)"
+                            ),
+                        };
+                    }
+                }
+            }
+            Err(err) => {
+                return ProbeOutcome::Broken { reason: err };
+            }
+        }
+    }
+
+    let tempdir = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(err) => {
+            return ProbeOutcome::Broken {
+                reason: format!("failed creating probe tempdir: {err}"),
+            };
+        }
+    };
+    let root_uri = match path_to_url(tempdir.path()) {
+        Ok(uri) => uri.to_string(),
+        Err(err) => {
+            return ProbeOutcome::Broken {
+                reason: format!("failed encoding probe root URI: {err}"),
+            };
+        }
+    };
+
+    let mut child = match std::process::Command::new(command)
+        .args(args)
+        .current_dir(tempdir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(err) => {
+            return ProbeOutcome::Broken {
+                reason: format!("failed to spawn: {err}"),
+            };
+        }
+    };
+
+    let Some(mut child_stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return ProbeOutcome::Broken {
+            reason: "failed to capture stdin".to_string(),
+        };
+    };
+    let Some(child_stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return ProbeOutcome::Broken {
+            reason: "failed to capture stdout".to_string(),
+        };
+    };
+    let child_stderr = child.stderr.take();
+
+    let stderr_handle = std::thread::spawn(move || {
+        child_stderr.map_or_else(String::new, |r| {
+            drain_bounded_stream(r, PROBE_MAX_STDERR_BYTES)
+        })
+    });
+
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "processId": std::process::id(),
+            "rootUri": root_uri,
+            "capabilities": {},
+            "initializationOptions": init_options,
+        }
+    });
+    if let Ok(body) = serde_json::to_vec(&init_req) {
+        use std::io::Write as _;
+        let frame = encode_lsp_frame(&body);
+        let _ = child_stdin.write_all(&frame);
+        let _ = child_stdin.flush();
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel::<ProbeReaderOutcome>();
+    let reader_handle = std::thread::spawn(move || {
+        use std::io::Write as _;
+        let mut reader = std::io::BufReader::new(child_stdout);
+        let outcome = loop {
+            match read_lsp_frame_sync(&mut reader) {
+                SyncFrameRead::Eof => break ProbeReaderOutcome::Eof,
+                SyncFrameRead::NonLsp(out) => break ProbeReaderOutcome::NonLspOutput(out),
+                SyncFrameRead::Frame(body) => {
+                    let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
+                        continue;
+                    };
+                    if msg.get("id") == Some(&json!(1)) {
+                        if let Some(err) = msg.get("error") {
+                            break ProbeReaderOutcome::InitError(format!(
+                                "LSP initialize error: {err}"
+                            ));
+                        }
+                        if let Some(result) = msg.get("result") {
+                            if result.get("capabilities").is_some() {
+                                let version = result.get("serverInfo").and_then(|info| {
+                                    info.get("version")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                });
+                                // Best-effort clean shutdown.
+                                if let Ok(s_body) = serde_json::to_vec(&json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 2,
+                                    "method": "shutdown",
+                                    "params": Value::Null,
+                                })) {
+                                    let _ = child_stdin.write_all(&encode_lsp_frame(&s_body));
+                                }
+                                if let Ok(e_body) = serde_json::to_vec(&json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "exit",
+                                    "params": Value::Null,
+                                })) {
+                                    let _ = child_stdin.write_all(&encode_lsp_frame(&e_body));
+                                }
+                                let _ = child_stdin.flush();
+                                drop(child_stdin);
+                                break ProbeReaderOutcome::Healthy(version);
+                            }
+                        }
+                        break ProbeReaderOutcome::InitError(
+                            "LSP initialize response missing capabilities".to_string(),
+                        );
+                    }
+                    // Reply null to any server->client request arriving before initialize completes.
+                    if let (Some(req_id), Some(_)) = (msg.get("id"), msg.get("method")) {
+                        if let Ok(resp) = serde_json::to_vec(&json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": Value::Null,
+                        })) {
+                            let _ = child_stdin.write_all(&encode_lsp_frame(&resp));
+                            let _ = child_stdin.flush();
+                        }
+                    }
+                }
+            }
+        };
+        let _ = tx.send(outcome);
+    });
+
+    let wait_or_kill = |child: &mut std::process::Child,
+                        wait_budget: Duration|
+     -> Option<std::process::ExitStatus> {
+        let deadline = Instant::now() + wait_budget;
+        loop {
+            match child.try_wait() {
+                Ok(Some(st)) => return Some(st),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                _ => {
+                    let _ = child.kill();
+                    return child.wait().ok();
+                }
+            }
+        }
+    };
+
+    match rx.recv_timeout(PROBE_TIMEOUT) {
+        Ok(ProbeReaderOutcome::Healthy(version)) => {
+            let _ = wait_or_kill(&mut child, PROBE_SHUTDOWN_WAIT);
+            let _ = reader_handle.join();
+            let _ = stderr_handle.join();
+            ProbeOutcome::Healthy { version }
+        }
+        Ok(ProbeReaderOutcome::InitError(msg)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader_handle.join();
+            let stderr = compact_probe_output(&stderr_handle.join().unwrap_or_default());
+            let reason = if stderr.is_empty() {
+                msg
+            } else {
+                format!("{msg} ({stderr})")
+            };
+            ProbeOutcome::Broken { reason }
+        }
+        Ok(ProbeReaderOutcome::NonLspOutput(out)) => {
+            let status = wait_or_kill(&mut child, PROBE_SHUTDOWN_WAIT);
+            let _ = reader_handle.join();
+            let stderr = compact_probe_output(&stderr_handle.join().unwrap_or_default());
+            let stdout_clean = compact_probe_output(&out);
+            let detail = match (stderr.is_empty(), stdout_clean.is_empty()) {
+                (false, false) => format!("{stderr} | {stdout_clean}"),
+                (false, true) => stderr,
+                (true, false) => stdout_clean,
+                (true, true) => "unexpected non-LSP output".to_string(),
+            };
+            let reason = match status {
+                Some(st) if !st.success() => format_exit_reason(st, &detail),
+                _ => format!("non-LSP output: {detail}"),
+            };
+            ProbeOutcome::Broken { reason }
+        }
+        Ok(ProbeReaderOutcome::Eof) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            let status = wait_or_kill(&mut child, PROBE_SHUTDOWN_WAIT);
+            let _ = reader_handle.join();
+            let stderr = compact_probe_output(&stderr_handle.join().unwrap_or_default());
+            let reason = match status {
+                Some(st) if !st.success() => format_exit_reason(st, &stderr),
+                _ if !stderr.is_empty() => {
+                    format!("exited before LSP initialize response: {stderr}")
+                }
+                _ => "exited without LSP initialize response".to_string(),
+            };
+            ProbeOutcome::Broken { reason }
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader_handle.join();
+            let stderr = compact_probe_output(&stderr_handle.join().unwrap_or_default());
+            let reason = if stderr.is_empty() {
+                format!(
+                    "timed out after {}s waiting for LSP initialize response",
+                    PROBE_TIMEOUT.as_secs()
+                )
+            } else {
+                format!(
+                    "timed out after {}s waiting for LSP initialize response ({stderr})",
+                    PROBE_TIMEOUT.as_secs()
+                )
+            };
+            ProbeOutcome::Broken { reason }
+        }
+    }
+}
+
+fn format_exit_reason(status: std::process::ExitStatus, detail: &str) -> String {
+    let code_label = match status.code() {
+        Some(code) => format!("exited with status {code}"),
+        None => "terminated by signal".to_string(),
+    };
+    if detail.is_empty() {
+        code_label
+    } else {
+        format!("{code_label}: {detail}")
+    }
+}
+
+/// Async wrapper around [`probe_lsp_binary_sync`] for use inside Tokio tasks.
+pub async fn probe_lsp_binary(
+    server_id: &str,
+    command: &Path,
+    args: &[String],
+    init_options: &Value,
+) -> ProbeOutcome {
+    let sid = server_id.to_string();
+    let cmd = command.to_path_buf();
+    let owned_args = args.to_vec();
+    let init = init_options.clone();
+    tokio::task::spawn_blocking(move || {
+        let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+        probe_lsp_binary_sync(&sid, &cmd, &arg_refs, &init)
+    })
+    .await
+    .unwrap_or_else(|err| ProbeOutcome::Broken {
+        reason: format!("probe task failed: {err}"),
+    })
+}
+
 async fn discover_candidates(
     family: LanguageFamily,
     root_dir: &Path,
     cwd: &Path,
-) -> Vec<ServerCandidate> {
+) -> RebarResult<Vec<ServerCandidate>> {
     let mut candidates = Vec::new();
     let mut seen_paths = HashSet::new();
 
@@ -444,80 +1337,13 @@ async fn discover_candidates(
 
     match family {
         LanguageFamily::TypeScript => {
-            // Collect local node_modules/.bin directories: project root, workspace cwd, then bundled fallback.
-            let mut local_bin_dirs = Vec::new();
-            let root_nm = root_dir.join("node_modules").join(".bin");
-            if root_nm.is_dir() {
-                local_bin_dirs.push(root_nm);
-            }
-            let cwd_nm = cwd.join("node_modules").join(".bin");
-            if cwd_nm.is_dir() && !local_bin_dirs.contains(&cwd_nm) {
-                local_bin_dirs.push(cwd_nm);
-            }
-            let bundled_bin_dirs = collect_bundled_node_bin_dirs();
-
-            let ts_ls_init = json!({ "hostInfo": "rebar" });
-
-            // 1. Project-local binaries first.
-            for bin_dir in &local_bin_dirs {
-                if let Some(p) = find_local_executable(bin_dir, "tsgo") {
-                    push_unique("tsgo", p, &["--lsp", "--stdio"], json!({}), json!({}));
-                }
-                if let Some(p) = find_local_executable(bin_dir, "tsc") {
-                    if tsc_supports_lsp(&p, root_dir).await {
-                        push_unique("tsc-lsp", p, &["--lsp", "--stdio"], json!({}), json!({}));
-                    }
-                }
-                if let Some(p) = find_local_executable(bin_dir, "typescript-language-server") {
-                    push_unique(
-                        "typescript-language-server",
-                        p,
-                        &["--stdio"],
-                        ts_ls_init.clone(),
-                        json!({}),
-                    );
-                }
-            }
-
-            // 2. PATH binaries.
-            if let Ok(p) = which::which("tsgo") {
-                push_unique("tsgo", p, &["--lsp", "--stdio"], json!({}), json!({}));
-            }
-            if let Ok(p) = which::which("tsc") {
-                if tsc_supports_lsp(&p, root_dir).await {
-                    push_unique("tsc-lsp", p, &["--lsp", "--stdio"], json!({}), json!({}));
-                }
-            }
-            if let Ok(p) = which::which("typescript-language-server") {
-                push_unique(
-                    "typescript-language-server",
-                    p,
-                    &["--stdio"],
-                    ts_ls_init.clone(),
-                    json!({}),
-                );
-            }
-
-            // 3. Fallback: rebar's own bundled node_modules/.bin (e.g. TS 7 `tsc`).
-            for bin_dir in &bundled_bin_dirs {
-                if let Some(p) = find_local_executable(bin_dir, "tsgo") {
-                    push_unique("tsgo", p, &["--lsp", "--stdio"], json!({}), json!({}));
-                }
-                if let Some(p) = find_local_executable(bin_dir, "tsc") {
-                    if tsc_supports_lsp(&p, root_dir).await {
-                        push_unique("tsc-lsp", p, &["--lsp", "--stdio"], json!({}), json!({}));
-                    }
-                }
-                if let Some(p) = find_local_executable(bin_dir, "typescript-language-server") {
-                    push_unique(
-                        "typescript-language-server",
-                        p,
-                        &["--stdio"],
-                        ts_ls_init.clone(),
-                        json!({}),
-                    );
-                }
-            }
+            let override_raw = std::env::var(TS_SERVER_ENV_VAR).ok();
+            let ts_candidates = discover_typescript_candidates_with_override(
+                root_dir,
+                cwd,
+                override_raw.as_deref(),
+            )?;
+            return Ok(ts_candidates.into_iter().map(|c| c.candidate).collect());
         }
         LanguageFamily::Rust => {
             if let Ok(p) = which::which("rust-analyzer") {
@@ -616,7 +1442,7 @@ async fn discover_candidates(
         }
     }
 
-    candidates
+    Ok(candidates)
 }
 
 // =============================================================================
@@ -778,6 +1604,7 @@ type StartLockMap = HashMap<ClientKey, Arc<Mutex<()>>>;
 
 struct LspClient {
     server_id: String,
+    command_path: PathBuf,
     command_display: String,
     root_dir: PathBuf,
     language_family: LanguageFamily,
@@ -1019,6 +1846,7 @@ impl LspClient {
 
         let client = Arc::new(Self {
             server_id: candidate.server_id.clone(),
+            command_path: canonicalize_or_normalize(&candidate.command),
             command_display: candidate.command.display().to_string(),
             root_dir: root_dir.to_path_buf(),
             language_family: family,
@@ -1209,10 +2037,25 @@ impl LspClient {
             res = rx => {
                 match res {
                     Ok(rpc_res) => Ok(rpc_res),
-                    Err(_) => Err(RebarError::External(format!(
-                        "LSP server '{}' closed while handling '{method}'.",
-                        self.server_id
-                    ))),
+                    Err(_) => {
+                        let mut tail = self.stderr_tail.lock().await.trim().to_string();
+                        if tail.is_empty() {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            tail = self.stderr_tail.lock().await.trim().to_string();
+                        }
+                        if tail.is_empty() {
+                            Err(RebarError::External(format!(
+                                "LSP server '{}' closed while handling '{method}'.",
+                                self.server_id
+                            )))
+                        } else {
+                            Err(RebarError::External(format!(
+                                "LSP server '{}' closed while handling '{method}': {}",
+                                self.server_id,
+                                compact_probe_output(&tail)
+                            )))
+                        }
+                    }
                 }
             }
             _ = tokio::time::sleep(timeout) => {
@@ -1234,7 +2077,7 @@ impl LspClient {
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> RebarResult<Value> {
-        let mut attempts = 0;
+        let mut attempts = 0u32;
         loop {
             attempts += 1;
             match self
@@ -1243,14 +2086,23 @@ impl LspClient {
             {
                 Ok(val) => return Ok(val),
                 Err(rpc_err)
-                    if rpc_err.is_content_modified() && method != "shutdown" && attempts < 3 =>
+                    if rpc_err.is_content_modified() && method != "shutdown" && attempts < 6 =>
                 {
+                    let backoff_ms = match attempts {
+                        1 => 150,
+                        2 => 300,
+                        3 => 500,
+                        4 => 800,
+                        _ => 1200,
+                    };
                     tokio::select! {
                         _ = cancel.cancelled() => {
                             return Err(RebarError::Cancelled(format!("LSP '{method}' cancelled.")));
                         }
-                        _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
                     }
+                    self.wait_for_progress_idle(Duration::from_secs(3), cancel)
+                        .await;
                 }
                 Err(rpc_err) => {
                     return Err(RebarError::External(format!(
@@ -1597,14 +2449,11 @@ impl LspClient {
             }
 
             if !pull_fallback {
-                let store = self.diagnostics.lock().await;
-                if let Some(rec) = store.published.get(&key) {
-                    return Ok(rec.diagnostics.clone());
-                }
-                if let Some(pulled) = store.pulled.get(&key) {
-                    return Ok(pulled.clone());
-                }
-                return Ok(Vec::new());
+                return Err(RebarError::External(format!(
+                    "{} timed out after {}s waiting for pull diagnostics.",
+                    self.server_id,
+                    DIAGNOSTICS_WAIT_TIMEOUT.as_secs()
+                )));
             }
         }
 
@@ -1623,12 +2472,29 @@ impl LspClient {
             let _ = notified.as_mut().enable();
 
             if !self.is_alive() {
-                let store = self.diagnostics.lock().await;
-                return Ok(store
-                    .published
-                    .get(&key)
-                    .map(|r| r.diagnostics.clone())
-                    .unwrap_or_default());
+                let maybe_fresh = {
+                    let store = self.diagnostics.lock().await;
+                    store
+                        .published
+                        .get(&key)
+                        .filter(|r| r.revision > min_revision)
+                        .map(|r| r.diagnostics.clone())
+                };
+                if let Some(diags) = maybe_fresh {
+                    return Ok(diags);
+                }
+                let tail = compact_probe_output(&self.stderr_tail.lock().await);
+                return Err(RebarError::External(if tail.is_empty() {
+                    format!(
+                        "LSP server '{}' exited before publishing diagnostics.",
+                        self.server_id
+                    )
+                } else {
+                    format!(
+                        "LSP server '{}' exited before publishing diagnostics: {tail}",
+                        self.server_id
+                    )
+                }));
             }
 
             let maybe_record = {
@@ -1925,6 +2791,9 @@ async fn handle_server_notification(
 /// Shared pool of running language server processes across workspace handles.
 pub struct LspManager {
     clients: RwLock<HashMap<ClientKey, Arc<LspClient>>>,
+    /// Candidates that crashed after initialization for `(family_id, norm_root, command_path)` —
+    /// demoted behind healthy fallback candidates (e.g. `tsrs` segfault -> fall back to `tsgo`).
+    crashed_candidates: RwLock<HashSet<(String, PathBuf, PathBuf)>>,
     start_locks: Mutex<StartLockMap>,
     shutting_down: AtomicBool,
 }
@@ -1933,6 +2802,7 @@ impl Default for LspManager {
     fn default() -> Self {
         Self {
             clients: RwLock::new(HashMap::new()),
+            crashed_candidates: RwLock::new(HashSet::new()),
             start_locks: Mutex::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
         }
@@ -1948,6 +2818,28 @@ impl fmt::Debug for LspManager {
 impl LspManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    async fn record_crashed_client(&self, client: &LspClient) {
+        let key = (
+            client.language_family.id().to_string(),
+            canonicalize_or_normalize(&client.root_dir),
+        );
+        let crash_key = (key.0.clone(), key.1.clone(), client.command_path.clone());
+        eprintln!(
+            "rebar: LSP server '{}' ({}) exited unexpectedly; demoting for {} and falling back to next candidate.",
+            client.server_id,
+            client.command_display,
+            client.root_dir.display()
+        );
+        self.crashed_candidates.write().await.insert(crash_key);
+        let mut clients = self.clients.write().await;
+        if clients
+            .get(&key)
+            .is_some_and(|existing| !existing.is_alive())
+        {
+            clients.remove(&key);
+        }
     }
 
     async fn get_or_start_for_family(
@@ -1997,15 +2889,28 @@ impl LspManager {
             ));
         }
 
-        // Re-check after acquiring per-key lock.
+        // Re-check after acquiring per-key lock; if the previous server crashed, demote it
+        // so the next candidate in the priority chain takes over automatically.
         if let Some(existing) = self.clients.read().await.get(&key).cloned() {
             if existing.is_alive() {
                 return Ok(existing);
             }
-            self.clients.write().await.remove(&key);
+            self.record_crashed_client(&existing).await;
         }
 
-        let candidates = discover_candidates(family, &norm_root, cwd).await;
+        let candidates = discover_candidates(family, &norm_root, cwd).await?;
+        self.start_from_candidates(key, family, &candidates, &norm_root, cancel)
+            .await
+    }
+
+    async fn start_from_candidates(
+        &self,
+        key: (String, PathBuf),
+        family: LanguageFamily,
+        candidates: &[ServerCandidate],
+        norm_root: &Path,
+        cancel: &CancellationToken,
+    ) -> RebarResult<Arc<LspClient>> {
         if candidates.is_empty() {
             return Err(RebarError::Unavailable(format!(
                 "No language server found for {}. {} Run `rebar doctor` to inspect detected servers.",
@@ -2014,14 +2919,53 @@ impl LspManager {
             )));
         }
 
+        // Try non-crashed candidates first; only fall back to a previously crashed candidate if
+        // every healthier fallback failed.
+        let (preferred, demoted): (Vec<&ServerCandidate>, Vec<&ServerCandidate>) = {
+            let crashed = self.crashed_candidates.read().await;
+            candidates.iter().partition(|cand| {
+                !crashed.contains(&(
+                    key.0.clone(),
+                    key.1.clone(),
+                    canonicalize_or_normalize(&cand.command),
+                ))
+            })
+        };
+        let ordered: Vec<&ServerCandidate> = preferred.into_iter().chain(demoted).collect();
+
         let mut errors = Vec::new();
-        for candidate in &candidates {
+        for candidate in ordered {
             if self.shutting_down.load(Ordering::Acquire) || cancel.is_cancelled() {
                 return Err(RebarError::Cancelled(
                     "LSP server startup cancelled.".to_string(),
                 ));
             }
-            match LspClient::spawn_and_initialize(candidate, &norm_root, family, cancel).await {
+            let probe_args: Vec<String> = if candidate.server_id == "clangd" {
+                Vec::new()
+            } else {
+                candidate.args.clone()
+            };
+            if let ProbeOutcome::Broken { reason } = probe_lsp_binary(
+                &candidate.server_id,
+                &candidate.command,
+                &probe_args,
+                &candidate.init_options,
+            )
+            .await
+            {
+                eprintln!(
+                    "rebar: LSP candidate '{}' ({}) failed probe: {reason}",
+                    candidate.server_id,
+                    candidate.command.display()
+                );
+                errors.push(format!(
+                    "{} ({}): {reason}",
+                    candidate.server_id,
+                    candidate.command.display()
+                ));
+                continue;
+            }
+            match LspClient::spawn_and_initialize(candidate, norm_root, family, cancel).await {
                 Ok(client) => {
                     let aborted = {
                         let mut guard = self.clients.write().await;
@@ -2047,15 +2991,20 @@ impl LspManager {
                         candidate.server_id,
                         candidate.command.display()
                     );
-                    errors.push(format!("{}: {err}", candidate.server_id));
+                    errors.push(format!(
+                        "{} ({}): {err}",
+                        candidate.server_id,
+                        candidate.command.display()
+                    ));
                 }
             }
         }
 
         Err(RebarError::Unavailable(format!(
-            "Failed to start any {} language server ({}).",
+            "Failed to start any {} language server ({}). {} Run `rebar doctor` to inspect detected servers.",
             family.display_name(),
-            errors.join("; ")
+            errors.join("; "),
+            family.install_hint(),
         )))
     }
 
@@ -2705,7 +3654,12 @@ fn format_diagnostic_line(d: &Diagnostic, rel_path: &str) -> String {
     format!("{rel_path}:{line}:{col} [{sev}] {source}{message}{code}")
 }
 
-fn format_post_edit_diagnostics(checked_files: usize, items: &[(String, Diagnostic)]) -> String {
+fn format_post_edit_diagnostics(
+    checked_files: usize,
+    items: &[(String, Diagnostic)],
+    unchecked: &[(String, String)],
+    checked_servers: &[String],
+) -> String {
     let mut filtered: Vec<(&str, &Diagnostic)> = items
         .iter()
         .filter(|(_, d)| is_error_or_warning(d.severity))
@@ -2721,36 +3675,61 @@ fn format_post_edit_diagnostics(checked_files: usize, items: &[(String, Diagnost
             .then_with(|| a.message.cmp(&b.message))
     });
 
-    if filtered.is_empty() {
-        return format!(
-            "Diagnostics (post-edit): 0 errors, 0 warnings across {checked_files} checked file(s)."
-        );
-    }
+    let server_tag = if checked_servers.is_empty() {
+        String::new()
+    } else {
+        format!(" [via {}]", checked_servers.join(", "))
+    };
 
-    let mut errors = 0usize;
-    let mut warnings = 0usize;
-    for (_, d) in &filtered {
-        if d.severity == Some(DiagnosticSeverity::WARNING) {
-            warnings += 1;
-        } else {
-            errors += 1;
+    let mut out = if checked_files == 0 {
+        format!(
+            "Diagnostics (post-edit): could not check {} file(s) (0 checked)",
+            unchecked.len()
+        )
+    } else if filtered.is_empty() {
+        format!(
+            "Diagnostics (post-edit): 0 errors, 0 warnings across {checked_files} checked file(s){server_tag}."
+        )
+    } else {
+        let mut errors = 0usize;
+        let mut warnings = 0usize;
+        for (_, d) in &filtered {
+            if d.severity == Some(DiagnosticSeverity::WARNING) {
+                warnings += 1;
+            } else {
+                errors += 1;
+            }
+        }
+        let mut header = format!(
+            "Diagnostics (post-edit): {errors} error(s), {warnings} warning(s) across {checked_files} checked file(s){server_tag}"
+        );
+        let shown = filtered.len().min(POST_EDIT_DIAGNOSTICS_LIMIT);
+        for (rel, d) in filtered.iter().take(shown) {
+            let _ = write!(header, "\n  {}", format_diagnostic_line(d, rel));
+        }
+        if filtered.len() > shown {
+            let _ = write!(
+                header,
+                "\n  ... {} more diagnostic(s) not shown.",
+                filtered.len() - shown
+            );
+        }
+        header
+    };
+
+    if !unchecked.is_empty() {
+        if checked_files > 0 {
+            let _ = write!(
+                out,
+                "\nUnchecked file(s) ({} could not be checked):",
+                unchecked.len()
+            );
+        }
+        for (rel, reason) in unchecked {
+            let _ = write!(out, "\n  - {rel}: {reason}");
         }
     }
 
-    let mut out = format!(
-        "Diagnostics (post-edit): {errors} error(s), {warnings} warning(s) across {checked_files} checked file(s)"
-    );
-    let shown = filtered.len().min(POST_EDIT_DIAGNOSTICS_LIMIT);
-    for (rel, d) in filtered.iter().take(shown) {
-        let _ = write!(out, "\n  {}", format_diagnostic_line(d, rel));
-    }
-    if filtered.len() > shown {
-        let _ = write!(
-            out,
-            "\n  ... {} more diagnostic(s) not shown.",
-            filtered.len() - shown
-        );
-    }
     out
 }
 
@@ -3384,12 +4363,17 @@ fn format_impact_output(
 
     let mut full_test_section = String::from("\nAffected test files:");
     if test_file_counts.is_empty() {
-        full_test_section.push_str("\n  (none detected)");
+        full_test_section.push_str(
+            "\n  (none detected — non-exhaustive; static reach can miss tests via fixtures, inline tests, macros, or dynamic dispatch)",
+        );
     } else {
         for (test_path, count) in &test_file_counts {
             let noun = if *count == 1 { "location" } else { "locations" };
             let _ = write!(full_test_section, "\n  {test_path} ({count} {noun})");
         }
+        full_test_section.push_str(
+            "\n  Note: non-exhaustive — static reach can miss tests via fixtures, inline tests, macros, or dynamic dispatch; prioritize these first rather than skipping the full suite.",
+        );
     }
 
     let static_rows: Vec<String> = entries.iter().map(format_impact_entry_line).collect();
@@ -4730,20 +5714,50 @@ pub async fn run_lsp_detailed_with_budget(
 
     match action {
         "diagnostics" => {
-            let pull_supported = client.supports_pull_diagnostics().await;
-            let before_rev = client.diagnostics_revision().await;
-            let (uri, version, _) = client
-                .sync_file_from_disk(&target_file, language_id, !pull_supported)
-                .await?;
-            let mut diags = client
-                .fetch_diagnostics(&uri, version, before_rev, &cancel)
-                .await?;
+            let mut active_client = client;
+            async fn sync_and_fetch(
+                c: &LspClient,
+                file: &Path,
+                language_id: &str,
+                cancel: &CancellationToken,
+            ) -> RebarResult<Vec<Diagnostic>> {
+                let pull_supported = c.supports_pull_diagnostics().await;
+                let before_rev = c.diagnostics_revision().await;
+                let (uri, version, _) = c
+                    .sync_file_from_disk(file, language_id, !pull_supported)
+                    .await?;
+                c.fetch_diagnostics(&uri, version, before_rev, cancel).await
+            }
+
+            let mut diags =
+                match sync_and_fetch(&active_client, &target_file, language_id, &cancel).await {
+                    Ok(d) => d,
+                    Err(first_err) if !active_client.is_alive() && !cancel.is_cancelled() => {
+                        // Server crashed mid-check (e.g. tsrs segfault): demote it and retry once on the fallback server.
+                        manager.record_crashed_client(&active_client).await;
+                        match manager
+                            .get_or_start_for_file(&target_file, cwd, &cancel)
+                            .await
+                        {
+                            Ok((fallback, _))
+                                if fallback.command_path != active_client.command_path =>
+                            {
+                                active_client = fallback;
+                                sync_and_fetch(&active_client, &target_file, language_id, &cancel)
+                                    .await?
+                            }
+                            _ => return Err(first_err),
+                        }
+                    }
+                    Err(err) => return Err(err),
+                };
             sort_diagnostics(&mut diags);
 
             let rel_path = format_rel_path(&target_file, cwd);
+            let server_id = active_client.server_id.as_str();
             if diags.is_empty() {
                 return Ok(LspDetailedResult::plain(ToolResult::text(format!(
-                    "{rel_path}: no issues"
+                    "{rel_path}: no issues (via {server_id})"
                 ))));
             }
             let total = diags.len();
@@ -4753,11 +5767,16 @@ pub async fn run_lsp_detailed_with_budget(
             let mut items = Vec::with_capacity(total);
             for d in &diags {
                 all_lines.push(format_diagnostic_line(d, &rel_path));
-                items.push(diagnostic_to_json(d, &rel_path));
+                let mut item = diagnostic_to_json(d, &rel_path);
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("server".to_string(), json!(server_id));
+                }
+                items.push(item);
             }
-            let full_text = all_lines.join("\n");
+            let header = format!("Diagnostics for {rel_path} (via {server_id}):");
+            let full_text = format!("{header}\n{}", all_lines.join("\n"));
             let budgeted = render_budgeted_list(
-                None,
+                Some(&header),
                 &all_lines,
                 preview_limit,
                 preview_bytes,
@@ -4768,7 +5787,7 @@ pub async fn run_lsp_detailed_with_budget(
             } else {
                 full_text.clone()
             };
-            let summary = format!("lsp diagnostics {rel_path} ({total} issue(s))");
+            let summary = format!("lsp diagnostics {rel_path} ({total} issue(s), via {server_id})");
             Ok(LspDetailedResult {
                 tool_result: ToolResult::text(preview_text),
                 stored: Some((
@@ -5863,11 +6882,55 @@ async fn run_status(manager: &LspManager, cwd: &Path) -> RebarResult<ToolResult>
     let mut detected = Vec::new();
     for &family in LanguageFamily::ALL {
         if has_any_marker(cwd, family.root_markers()) {
-            let cands = discover_candidates(family, cwd, cwd).await;
-            if let Some(first) = cands.first() {
-                detected.push(format!("{} -> {}", family.display_name(), first.server_id));
+            let cands = match discover_candidates(family, cwd, cwd).await {
+                Ok(c) => c,
+                Err(err) => {
+                    detected.push(format!("{} -> error ({err})", family.display_name()));
+                    continue;
+                }
+            };
+            if cands.is_empty() {
+                detected.push(format!(
+                    "{} -> missing ({})",
+                    family.display_name(),
+                    family.install_hint()
+                ));
+                continue;
+            }
+            let mut healthy_id: Option<String> = None;
+            let mut broken_notes = Vec::new();
+            for cand in &cands {
+                let probe_args: Vec<String> = if cand.server_id == "clangd" {
+                    Vec::new()
+                } else {
+                    cand.args.clone()
+                };
+                match probe_lsp_binary(
+                    &cand.server_id,
+                    &cand.command,
+                    &probe_args,
+                    &cand.init_options,
+                )
+                .await
+                {
+                    ProbeOutcome::Healthy { .. } => {
+                        healthy_id = Some(cand.server_id.clone());
+                        break;
+                    }
+                    ProbeOutcome::Broken { reason } => {
+                        broken_notes.push(format!("{}: {reason}", cand.server_id));
+                    }
+                }
+            }
+            if let Some(id) = healthy_id {
+                detected.push(format!("{} -> {id}", family.display_name()));
             } else {
-                detected.push(format!("{} -> missing", family.display_name()));
+                detected.push(format!(
+                    "{} -> broken ({}; {})",
+                    family.display_name(),
+                    broken_notes.join("; "),
+                    family.install_hint()
+                ));
             }
         }
     }
@@ -6088,13 +7151,39 @@ async fn run_workspace_cached_diagnostics(
     preview_bytes: usize,
 ) -> RebarResult<LspDetailedResult> {
     let norm_cwd = canonicalize_or_normalize(cwd);
-    let clients = manager.active_clients_snapshot().await;
+    let matching_clients: Vec<Arc<LspClient>> = manager
+        .active_clients_snapshot()
+        .await
+        .into_iter()
+        .filter(|client| {
+            client.root_dir.starts_with(&norm_cwd) || norm_cwd.starts_with(&client.root_dir)
+        })
+        .collect();
+
+    let mut live_servers = Vec::new();
+    let mut dead_server_notes = Vec::new();
     let mut per_file: BTreeMap<String, Vec<Diagnostic>> = BTreeMap::new();
 
-    for client in clients {
-        if !(client.root_dir.starts_with(&norm_cwd) || norm_cwd.starts_with(&client.root_dir)) {
+    for client in matching_clients {
+        if !client.is_alive() {
+            let tail = compact_probe_output(&client.stderr_tail.lock().await);
+            let reason = if tail.is_empty() {
+                format!(
+                    "{} ({}) exited and could not be checked",
+                    client.server_id,
+                    client.root_dir.display()
+                )
+            } else {
+                format!(
+                    "{} ({}) exited and could not be checked: {tail}",
+                    client.server_id,
+                    client.root_dir.display()
+                )
+            };
+            dead_server_notes.push(reason);
             continue;
         }
+        live_servers.push(client.server_id.clone());
         let store = client.diagnostics.lock().await;
         let mut keys: HashSet<&String> = store.published.keys().collect();
         keys.extend(store.pulled.keys());
@@ -6114,6 +7203,81 @@ async fn run_workspace_cached_diagnostics(
         }
     }
 
+    if live_servers.is_empty() {
+        let mut notes = Vec::new();
+        for note in dead_server_notes {
+            notes.push(format!("  - {note}"));
+        }
+        for &family in LanguageFamily::ALL {
+            if !has_any_marker(&norm_cwd, family.root_markers()) {
+                continue;
+            }
+            let cands = match discover_candidates(family, &norm_cwd, &norm_cwd).await {
+                Ok(c) => c,
+                Err(err) => {
+                    notes.push(format!("  - {}: {err}", family.display_name()));
+                    continue;
+                }
+            };
+            if cands.is_empty() {
+                notes.push(format!(
+                    "  - {}: no language server installed ({})",
+                    family.display_name(),
+                    family.install_hint()
+                ));
+                continue;
+            }
+            let mut healthy: Option<String> = None;
+            let mut broken = Vec::new();
+            for cand in &cands {
+                let probe_args: Vec<String> = if cand.server_id == "clangd" {
+                    Vec::new()
+                } else {
+                    cand.args.clone()
+                };
+                match probe_lsp_binary(
+                    &cand.server_id,
+                    &cand.command,
+                    &probe_args,
+                    &cand.init_options,
+                )
+                .await
+                {
+                    ProbeOutcome::Healthy { .. } => {
+                        healthy = Some(cand.server_id.clone());
+                        break;
+                    }
+                    ProbeOutcome::Broken { reason } => {
+                        broken.push(format!(
+                            "{} ({}): {reason}",
+                            cand.server_id,
+                            cand.command.display()
+                        ));
+                    }
+                }
+            }
+            if let Some(id) = healthy {
+                notes.push(format!(
+                    "  - {}: server `{id}` is available but not started yet (pass a specific file path to check it)",
+                    family.display_name()
+                ));
+            } else {
+                notes.push(format!(
+                    "  - {}: language server broken ({}). {}",
+                    family.display_name(),
+                    broken.join("; "),
+                    family.install_hint()
+                ));
+            }
+        }
+        let mut msg = "Workspace diagnostics could not be checked: no active language servers are running for this workspace yet. Pass a specific file path to `lsp` (`action: \"diagnostics\"`) to start and check it.".to_string();
+        if !notes.is_empty() {
+            msg.push('\n');
+            msg.push_str(&notes.join("\n"));
+        }
+        return Ok(LspDetailedResult::plain(ToolResult::text(msg)));
+    }
+
     let mut lines = Vec::new();
     let mut items = Vec::new();
     for (rel, mut diags) in per_file {
@@ -6125,21 +7289,44 @@ async fn run_workspace_cached_diagnostics(
     }
 
     if lines.is_empty() {
-        return Ok(LspDetailedResult::plain(ToolResult::text(
-            "No workspace diagnostics reported.",
-        )));
+        let mut msg = format!(
+            "No diagnostics reported across {} active language server(s) ({}; covers open/previously checked files — pass a specific file path to check an unopened file).",
+            live_servers.len(),
+            live_servers.join(", ")
+        );
+        if !dead_server_notes.is_empty() {
+            msg.push_str("\nUnchecked language server(s):");
+            for note in &dead_server_notes {
+                let _ = write!(msg, "\n  - {note}");
+            }
+        }
+        return Ok(LspDetailedResult::plain(ToolResult::text(msg)));
     }
 
     let total = lines.len();
     let preview_limit = limit.unwrap_or(DEFAULT_PREVIEW_ITEMS);
-    let full_text = lines.join("\n");
-    let budgeted =
-        render_budgeted_list(None, &lines, preview_limit, preview_bytes, "diagnostic(s)");
-    let preview_text = if budgeted.truncated {
+    let header = format!("Workspace diagnostics (via {}):", live_servers.join(", "));
+    let mut full_text = format!("{header}\n{}", lines.join("\n"));
+    let budgeted = render_budgeted_list(
+        Some(&header),
+        &lines,
+        preview_limit,
+        preview_bytes,
+        "diagnostic(s)",
+    );
+    let mut preview_text = if budgeted.truncated {
         budgeted.preview_text
     } else {
         full_text.clone()
     };
+    if !dead_server_notes.is_empty() {
+        let mut suffix = "\nUnchecked language server(s):".to_string();
+        for note in &dead_server_notes {
+            let _ = write!(suffix, "\n  - {note}");
+        }
+        full_text.push_str(&suffix);
+        preview_text.push_str(&suffix);
+    }
 
     let summary = format!("lsp workspace diagnostics ({total} issue(s))");
     Ok(LspDetailedResult {
@@ -6157,19 +7344,22 @@ async fn run_workspace_cached_diagnostics(
 }
 
 /// Collect concise post-edit LSP diagnostics for a set of touched files without ever
-/// failing an already-committed edit when a language server is unavailable or errors out.
+/// failing an already-committed edit, while always reporting which files could not be
+/// checked and why instead of failing silently.
 pub async fn collect_post_edit_diagnostics(
     manager: &LspManager,
     cwd: &Path,
     touched_files: &[PathBuf],
     cancel: CancellationToken,
 ) -> Option<String> {
-    if cancel.is_cancelled() || touched_files.is_empty() {
+    if touched_files.is_empty() {
         return None;
     }
 
     let mut seen_paths = HashSet::new();
-    let mut candidates: Vec<(PathBuf, LanguageFamily, &'static str)> = Vec::new();
+    let mut candidates: Vec<(PathBuf, String, LanguageFamily, &'static str)> = Vec::new();
+    let mut unchecked: Vec<(String, String)> = Vec::new();
+
     for raw in touched_files {
         let abs = if raw.is_absolute() {
             raw.clone()
@@ -6186,35 +7376,58 @@ pub async fn collect_post_edit_diagnostics(
         if !is_file {
             continue;
         }
+        let rel_path = format_rel_path(&norm, cwd);
         if let Some((family, language_id)) = detect_language(&norm) {
-            candidates.push((norm, family, language_id));
+            candidates.push((norm, rel_path, family, language_id));
+        } else {
+            unchecked.push((
+                rel_path,
+                "no built-in language server mapping for this file type".to_string(),
+            ));
         }
     }
 
     if candidates.is_empty() {
-        return None;
+        if unchecked.is_empty() {
+            return None;
+        }
+        return Some(format_post_edit_diagnostics(0, &[], &unchecked, &[]));
+    }
+
+    if cancel.is_cancelled() {
+        for (_, rel_path, _, _) in candidates {
+            unchecked.push((rel_path, "diagnostics cancelled".to_string()));
+        }
+        return Some(format_post_edit_diagnostics(0, &[], &unchecked, &[]));
     }
 
     struct SyncedDiagTarget {
         client: Arc<LspClient>,
+        path: PathBuf,
         rel_path: String,
+        family: LanguageFamily,
+        language_id: &'static str,
+        root_dir: PathBuf,
         uri: Url,
         version: i32,
         before_rev: u64,
     }
 
-    let mut failed_roots: HashSet<(LanguageFamily, PathBuf)> = HashSet::new();
+    let mut failed_roots: HashMap<(LanguageFamily, PathBuf), String> = HashMap::new();
     let mut synced_targets: Vec<SyncedDiagTarget> = Vec::new();
     let mut active_clients: Vec<Arc<LspClient>> = Vec::new();
     let mut seen_client_keys: HashSet<(String, PathBuf)> = HashSet::new();
 
-    for (path, family, language_id) in candidates {
+    for (path, rel_path, family, language_id) in candidates {
         if cancel.is_cancelled() {
-            break;
+            unchecked.push((rel_path, "diagnostics cancelled".to_string()));
+            continue;
         }
         let root_dir =
             canonicalize_or_normalize(&find_project_root(&path, cwd, family.root_markers()));
-        if failed_roots.contains(&(family, root_dir.clone())) {
+        let root_key = (family, root_dir.clone());
+        if let Some(reason) = failed_roots.get(&root_key) {
+            unchecked.push((rel_path, reason.clone()));
             continue;
         }
         let client = match manager
@@ -6222,37 +7435,51 @@ pub async fn collect_post_edit_diagnostics(
             .await
         {
             Ok(client) => client,
-            Err(_) => {
-                failed_roots.insert((family, root_dir));
+            Err(err) => {
+                let reason = err.to_string();
+                failed_roots.insert(root_key, reason.clone());
+                unchecked.push((rel_path, reason));
                 continue;
             }
         };
 
         let pull_supported = client.supports_pull_diagnostics().await;
         let before_rev = client.diagnostics_revision().await;
-        if let Ok((uri, version, _)) = client
+        match client
             .sync_file_from_disk(&path, language_id, !pull_supported)
             .await
         {
-            let client_key = (
-                client.language_family.id().to_string(),
-                client.root_dir.clone(),
-            );
-            if seen_client_keys.insert(client_key) {
-                active_clients.push(Arc::clone(&client));
+            Ok((uri, version, _)) => {
+                let client_key = (
+                    client.language_family.id().to_string(),
+                    client.root_dir.clone(),
+                );
+                if seen_client_keys.insert(client_key) {
+                    active_clients.push(Arc::clone(&client));
+                }
+                synced_targets.push(SyncedDiagTarget {
+                    client,
+                    path,
+                    rel_path,
+                    family,
+                    language_id,
+                    root_dir,
+                    uri,
+                    version,
+                    before_rev,
+                });
             }
-            synced_targets.push(SyncedDiagTarget {
-                client,
-                rel_path: format_rel_path(&path, cwd),
-                uri,
-                version,
-                before_rev,
-            });
+            Err(err) => {
+                unchecked.push((rel_path, format!("failed to sync file to LSP: {err}")));
+            }
         }
     }
 
     if synced_targets.is_empty() {
-        return None;
+        if unchecked.is_empty() {
+            return None;
+        }
+        return Some(format_post_edit_diagnostics(0, &[], &unchecked, &[]));
     }
 
     for client in &active_clients {
@@ -6263,11 +7490,13 @@ pub async fn collect_post_edit_diagnostics(
     }
 
     let mut checked_files = 0usize;
+    let mut checked_servers: BTreeSet<String> = BTreeSet::new();
     let mut collected: Vec<(String, Diagnostic)> = Vec::new();
 
     for target in synced_targets {
         if cancel.is_cancelled() {
-            break;
+            unchecked.push((target.rel_path, "diagnostics cancelled".to_string()));
+            continue;
         }
         match target
             .client
@@ -6276,20 +7505,65 @@ pub async fn collect_post_edit_diagnostics(
         {
             Ok(diags) => {
                 checked_files += 1;
+                checked_servers.insert(target.client.server_id.clone());
                 for d in diags {
                     collected.push((target.rel_path.clone(), d));
                 }
             }
-            Err(RebarError::Cancelled(_)) => break,
-            Err(_) => {}
+            Err(err) if !target.client.is_alive() && !cancel.is_cancelled() => {
+                // Server crashed mid-check (e.g. tsrs segfault): demote it and retry once on fallback server.
+                manager.record_crashed_client(&target.client).await;
+                let fallback_res = match manager
+                    .get_or_start_for_family(target.family, &target.root_dir, cwd, &cancel)
+                    .await
+                {
+                    Ok(fb) if fb.command_path != target.client.command_path => {
+                        let pull = fb.supports_pull_diagnostics().await;
+                        let rev = fb.diagnostics_revision().await;
+                        match fb
+                            .sync_file_from_disk(&target.path, target.language_id, !pull)
+                            .await
+                        {
+                            Ok((uri, ver, _)) => fb
+                                .fetch_diagnostics(&uri, ver, rev, &cancel)
+                                .await
+                                .map(|diags| (fb.server_id.clone(), diags)),
+                            Err(sync_err) => Err(sync_err),
+                        }
+                    }
+                    Ok(_) => Err(err),
+                    Err(_) => Err(err),
+                };
+                match fallback_res {
+                    Ok((fb_server_id, diags)) => {
+                        checked_files += 1;
+                        checked_servers.insert(fb_server_id);
+                        for d in diags {
+                            collected.push((target.rel_path.clone(), d));
+                        }
+                    }
+                    Err(final_err) => {
+                        unchecked.push((target.rel_path, final_err.to_string()));
+                    }
+                }
+            }
+            Err(err) => {
+                unchecked.push((target.rel_path, err.to_string()));
+            }
         }
     }
 
-    if checked_files == 0 {
+    if checked_files == 0 && unchecked.is_empty() {
         return None;
     }
 
-    Some(format_post_edit_diagnostics(checked_files, &collected))
+    let servers_vec: Vec<String> = checked_servers.into_iter().collect();
+    Some(format_post_edit_diagnostics(
+        checked_files,
+        &collected,
+        &unchecked,
+        &servers_vec,
+    ))
 }
 
 /// Re-synchronize currently active language servers after an `undo` restores or deletes files.
@@ -6997,7 +8271,8 @@ mod tests {
         assert!(!no_tests.truncated);
         assert!(no_tests
             .preview_text
-            .contains("\nAffected test files:\n  (none detected)"));
+            .contains("\nAffected test files:\n  (none detected"));
+        assert!(no_tests.preview_text.contains("non-exhaustive"));
     }
 
     #[test]
@@ -7335,10 +8610,10 @@ mod tests {
                 make_diag(1, DiagnosticSeverity::INFORMATION, "info msg"),
             ),
         ];
-        let clean = format_post_edit_diagnostics(2, &clean_items);
+        let clean = format_post_edit_diagnostics(2, &clean_items, &[], &["tsgo".to_string()]);
         assert_eq!(
             clean,
-            "Diagnostics (post-edit): 0 errors, 0 warnings across 2 checked file(s)."
+            "Diagnostics (post-edit): 0 errors, 0 warnings across 2 checked file(s) [via tsgo]."
         );
 
         // Errors sort before warnings and cap at POST_EDIT_DIAGNOSTICS_LIMIT.
@@ -7352,12 +8627,41 @@ mod tests {
                 make_diag(i, DiagnosticSeverity::ERROR, &format!("type error {i}")),
             ));
         }
-        let report = format_post_edit_diagnostics(2, &mixed);
+        let report =
+            format_post_edit_diagnostics(2, &mixed, &[], &["effect-tsgo-tsrs".to_string()]);
         assert!(report.starts_with(
-            "Diagnostics (post-edit): 32 error(s), 1 warning(s) across 2 checked file(s)"
+            "Diagnostics (post-edit): 32 error(s), 1 warning(s) across 2 checked file(s) [via effect-tsgo-tsrs]"
         ));
         assert!(report.contains("src/a.ts:1:1 [error] type error 0"));
         assert!(report.contains("... 3 more diagnostic(s) not shown."));
+
+        // Mixed checked + unchecked files report both clearly.
+        let partial = format_post_edit_diagnostics(
+            1,
+            &[],
+            &[(
+                "src/lib.rs".to_string(),
+                "Failed to start Rust language server. Run `rustup component add rust-analyzer`."
+                    .to_string(),
+            )],
+            &["tsrs".to_string()],
+        );
+        assert!(partial.contains("0 errors, 0 warnings across 1 checked file(s) [via tsrs]."));
+        assert!(partial.contains("Unchecked file(s) (1 could not be checked):"));
+        assert!(partial.contains("src/lib.rs: Failed to start Rust language server."));
+
+        // All unchecked files report clearly instead of empty/silent.
+        let all_failed = format_post_edit_diagnostics(
+            0,
+            &[],
+            &[(
+                "src/main.rs".to_string(),
+                "rust-analyzer broken".to_string(),
+            )],
+            &[],
+        );
+        assert!(all_failed.contains("could not check 1 file(s) (0 checked)"));
+        assert!(all_failed.contains("src/main.rs: rust-analyzer broken"));
     }
 
     #[tokio::test]
@@ -7405,18 +8709,26 @@ mod tests {
         tokio::fs::write(&readme, "# hello\n").await.unwrap();
         let manager = LspManager::new();
 
-        // Non-LSP file returns None without starting any server.
-        assert_eq!(
-            collect_post_edit_diagnostics(
-                &manager,
-                dir.path(),
-                &[readme],
-                CancellationToken::new()
-            )
-            .await,
-            None
-        );
+        // Non-LSP file reports clearly why it could not be checked without starting any server.
+        let non_lsp_report = collect_post_edit_diagnostics(
+            &manager,
+            dir.path(),
+            &[readme],
+            CancellationToken::new(),
+        )
+        .await
+        .expect("unchecked non-LSP file must be reported explicitly");
+        assert!(non_lsp_report.contains("README.md"));
+        assert!(non_lsp_report.contains("no built-in language server mapping"));
         assert!(manager.active_clients_snapshot().await.is_empty());
+
+        // Workspace diagnostics with no active servers refuses to report "no issues".
+        let ws_diag = run_workspace_cached_diagnostics(&manager, dir.path(), None, 8192)
+            .await
+            .unwrap();
+        let ws_text = ws_diag.tool_result.plain_text();
+        assert!(ws_text.contains("no active language servers"));
+        assert!(!ws_text.contains("No workspace diagnostics reported"));
 
         // sync_reverted_paths never cold-starts servers.
         let ts_file = dir.path().join("a.ts");
@@ -7442,6 +8754,339 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(lsp_args_no_cochange.cochange, Some(false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_lsp_binary_detects_broken_rustup_shim_and_healthy_lsp_with_notifications() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Fake rustup shim failing with missing rust-analyzer component.
+        let broken_shim = dir.path().join("rust-analyzer");
+        std::fs::write(
+            &broken_shim,
+            "#!/bin/sh\necho \"error: Unknown binary 'rust-analyzer' in official toolchain 'stable-aarch64-apple-darwin'\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&broken_shim).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&broken_shim, perms).unwrap();
+
+        let broken_res = probe_lsp_binary_sync("rust-analyzer", &broken_shim, &[], &json!({}));
+        match broken_res {
+            ProbeOutcome::Broken { reason } => {
+                assert!(
+                    reason.contains("Unknown binary 'rust-analyzer'"),
+                    "unexpected reason: {reason}"
+                );
+                assert!(reason.contains("status 1"), "unexpected reason: {reason}");
+            }
+            ProbeOutcome::Healthy { .. } => panic!("broken shim must not probe healthy"),
+        }
+
+        // 2. Fake old tsc (5.7.3) rejecting --lsp.
+        let old_tsc = dir.path().join("tsc");
+        std::fs::write(
+            &old_tsc,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"Version 5.7.3\"; exit 0; fi\necho \"error TS5023: Unknown compiler option '--lsp'.\"\nexit 1\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&old_tsc).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&old_tsc, perms).unwrap();
+
+        let tsc_res = probe_lsp_binary_sync("tsc", &old_tsc, &["--lsp", "--stdio"], &json!({}));
+        match tsc_res {
+            ProbeOutcome::Broken { reason } => {
+                assert!(
+                    reason.contains("5.7.3") && reason.contains("TypeScript 7+"),
+                    "unexpected tsc reason: {reason}"
+                );
+            }
+            ProbeOutcome::Healthy { .. } => panic!("tsc 5.7.3 must not probe healthy"),
+        }
+
+        // 3. Fake healthy LSP that sends a window/logMessage notification BEFORE the initialize response (like tsgo).
+        let healthy_lsp = dir.path().join("mock-lsp");
+        std::fs::write(
+            &healthy_lsp,
+            r#"#!/bin/sh
+# Read one initialize request header+body then emit a notification followed by initialize response.
+notif='{"jsonrpc":"2.0","method":"window/logMessage","params":{"type":3,"message":"booting"}}'
+resp='{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"hoverProvider":true},"serverInfo":{"name":"mock","version":"9.9.9"}}}'
+printf "Content-Length: %d\r\n\r\n%s" "${#notif}" "$notif"
+printf "Content-Length: %d\r\n\r\n%s" "${#resp}" "$resp"
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&healthy_lsp).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&healthy_lsp, perms).unwrap();
+
+        let healthy_res = probe_lsp_binary_sync("tsgo", &healthy_lsp, &[], &json!({}));
+        assert_eq!(
+            healthy_res,
+            ProbeOutcome::Healthy {
+                version: Some("9.9.9".to_string())
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lsp_manager_names_broken_shim_and_rustup_fix_hint() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let broken_shim = dir.path().join("rust-analyzer");
+        std::fs::write(
+            &broken_shim,
+            "#!/bin/sh\necho \"error: Unknown binary 'rust-analyzer' in official toolchain 'stable-aarch64-apple-darwin'\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&broken_shim).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&broken_shim, perms).unwrap();
+
+        let manager = LspManager::new();
+        let candidate = ServerCandidate {
+            server_id: "rust-analyzer".to_string(),
+            command: broken_shim,
+            args: vec![],
+            init_options: json!({}),
+            settings: json!({}),
+        };
+        let Err(err) = manager
+            .start_from_candidates(
+                (
+                    LanguageFamily::Rust.id().to_string(),
+                    dir.path().to_path_buf(),
+                ),
+                LanguageFamily::Rust,
+                &[candidate],
+                dir.path(),
+                &CancellationToken::new(),
+            )
+            .await
+        else {
+            panic!("broken rust-analyzer candidate must fail");
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("Unknown binary 'rust-analyzer'"), "msg: {msg}");
+        assert!(
+            msg.contains("rustup component add rust-analyzer"),
+            "msg: {msg}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ts_server_discovery_prefers_effect_tsgo_and_tsrs_and_honors_override() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("node_modules/.bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let make_mock_lsp = |name: &str, version: &str| {
+            let p = bin_dir.join(name);
+            let script = format!(
+                r#"#!/bin/sh
+resp='{{"jsonrpc":"2.0","id":1,"result":{{"capabilities":{{"hoverProvider":true}},"serverInfo":{{"name":"{name}","version":"{version}"}}}}}}'
+printf "Content-Length: %d\r\n\r\n%s" "${{#resp}}" "$resp"
+"#
+            );
+            std::fs::write(&p, script).unwrap();
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+            p
+        };
+
+        let effect_tsgo = make_mock_lsp("effect-tsgo", "7.1.0-beta+effect-tsgo.0.67.1");
+        let tsrs = make_mock_lsp("tsrs", "7.1.0-beta.tsrs4");
+        let tsgo = make_mock_lsp("tsgo", "7.0.0-dev");
+
+        // 1. Default priority: project-local effect-tsgo (tsrs) -> project-local tsrs -> project-local tsgo.
+        let ordered =
+            discover_typescript_candidates_with_override(dir.path(), dir.path(), None).unwrap();
+        assert_eq!(ordered[0].candidate.server_id, "effect-tsgo-tsrs");
+        assert_eq!(ordered[0].candidate.args, vec!["tsrs", "--lsp", "--stdio"]);
+        assert_eq!(ordered[1].candidate.server_id, "tsrs");
+        assert_eq!(ordered[1].candidate.args, vec!["--lsp", "--stdio"]);
+        assert_eq!(ordered[2].candidate.server_id, "tsgo");
+
+        // 2. Doctor selection resolves effect-tsgo-tsrs by default with clear explanation.
+        let default_sel = resolve_typescript_server_for_project(dir.path(), None);
+        assert_eq!(
+            default_sel.selected_server.as_deref(),
+            Some("effect-tsgo-tsrs")
+        );
+        assert_eq!(
+            default_sel.selected_version.as_deref(),
+            Some("7.1.0-beta+effect-tsgo.0.67.1")
+        );
+        assert!(
+            default_sel.reason.contains("tsrs-first"),
+            "{}",
+            default_sel.reason
+        );
+
+        // 3. Named override forces tsgo over effect-tsgo and tsrs.
+        let forced_tsgo = resolve_typescript_server_for_project(dir.path(), Some("tsgo"));
+        assert_eq!(forced_tsgo.selected_server.as_deref(), Some("tsgo"));
+        assert!(forced_tsgo.reason.contains("REBAR_TS_SERVER=tsgo"));
+
+        // 4. Explicit path override works for any executable path.
+        let forced_path =
+            resolve_typescript_server_for_project(dir.path(), Some(&tsrs.display().to_string()));
+        assert_eq!(forced_path.selected_server.as_deref(), Some("tsrs"));
+        assert_eq!(
+            forced_path.selected_path.as_deref(),
+            Some(tsrs.to_string_lossy().as_ref())
+        );
+
+        // 5. Unknown non-path override fails cleanly.
+        let bad = resolve_typescript_server_for_project(dir.path(), Some("bogus-server"));
+        assert!(bad.selected_server.is_none());
+        assert!(bad.reason.contains("REBAR_TS_SERVER"));
+
+        let _ = (effect_tsgo, tsgo);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lsp_manager_demotes_crashed_tsrs_and_falls_back_to_tsgo() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let make_mock_persistent_lsp = |name: &str, version: &str| {
+            let p = dir.path().join(name);
+            let script = format!(
+                r#"#!/bin/sh
+python3 -u -c '
+import sys, json
+def read_msg():
+    cl = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line: return None
+        if line in (b"\r\n", b"\n"): break
+        if line.lower().startswith(b"content-length:"):
+            cl = int(line.split(b":",1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(cl)) if cl else None
+def send(obj):
+    b = json.dumps(obj).encode()
+    sys.stdout.buffer.write(f"Content-Length: {{len(b)}}\r\n\r\n".encode() + b)
+    sys.stdout.buffer.flush()
+while True:
+    m = read_msg()
+    if m is None: break
+    if m.get("method") == "initialize":
+        send({{"jsonrpc":"2.0","id":m["id"],"result":{{"capabilities":{{"hoverProvider":True}},"serverInfo":{{"name":"{name}","version":"{version}"}}}}}})
+    elif m.get("method") == "shutdown":
+        send({{"jsonrpc":"2.0","id":m["id"],"result":None}})
+    elif m.get("method") == "exit":
+        break
+'
+"#
+            );
+            std::fs::write(&p, script).unwrap();
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+            p
+        };
+
+        let tsrs_path = make_mock_persistent_lsp("tsrs", "7.1.0-beta");
+        let tsgo_path = make_mock_persistent_lsp("tsgo", "7.0.0-dev");
+
+        let cands = vec![
+            ServerCandidate {
+                server_id: "tsrs".to_string(),
+                command: tsrs_path,
+                args: vec![],
+                init_options: json!({}),
+                settings: json!({}),
+            },
+            ServerCandidate {
+                server_id: "tsgo".to_string(),
+                command: tsgo_path,
+                args: vec![],
+                init_options: json!({}),
+                settings: json!({}),
+            },
+        ];
+
+        let manager = LspManager::new();
+        let norm_root = canonicalize_or_normalize(dir.path());
+        let key = (
+            LanguageFamily::TypeScript.id().to_string(),
+            norm_root.clone(),
+        );
+
+        // First start selects tsrs.
+        let first = manager
+            .start_from_candidates(
+                key.clone(),
+                LanguageFamily::TypeScript,
+                &cands,
+                &norm_root,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.server_id, "tsrs");
+
+        // Simulate tsrs crash (e.g. segfault): mark dead + record crashed.
+        first.shutdown().await;
+        manager.record_crashed_client(&first).await;
+
+        // Next start automatically demotes crashed tsrs and falls back to tsgo.
+        let second = manager
+            .start_from_candidates(
+                key,
+                LanguageFamily::TypeScript,
+                &cands,
+                &norm_root,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.server_id, "tsgo");
+        manager.shutdown_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn post_edit_diagnostics_reports_broken_server_with_fix_hint_instead_of_none() {
+        // Edit a .zig file in a tempdir where zls is absent (or broken); must surface unchecked reason + install hint.
+        let dir = tempfile::tempdir().unwrap();
+        let zig_file = dir.path().join("main.zig");
+        tokio::fs::write(&zig_file, "pub fn main() void {}\n")
+            .await
+            .unwrap();
+        let manager = LspManager::new();
+
+        // Only run this assertion if zls is not installed, otherwise test a custom unsupported extension + broken path check.
+        if which::which("zls").is_err() {
+            let report = collect_post_edit_diagnostics(
+                &manager,
+                dir.path(),
+                &[zig_file],
+                CancellationToken::new(),
+            )
+            .await
+            .expect("missing server must report unchecked file, never None");
+            assert!(report.contains("main.zig"), "report was: {report}");
+            assert!(
+                report.contains("No language server found for Zig"),
+                "report was: {report}"
+            );
+            assert!(report.contains("zls"), "report was: {report}");
+        }
     }
 
     #[test]

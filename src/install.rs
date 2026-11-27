@@ -13,11 +13,14 @@ use crate::types::{RebarError, RebarResult};
 
 pub const PLUGIN_NAME: &str = "rebar";
 pub const LEGACY_PLUGIN_NAMES: &[&str] = &["agy-rebar", "agy-devkit"];
+pub const RULES_BLOCK_START: &str = "<!-- rebar:rules:start -->";
+pub const RULES_BLOCK_END: &str = "<!-- rebar:rules:end -->";
 
 const EMBEDDED_PLUGIN_JSON: &str = include_str!("../packaging/plugin.json");
 const EMBEDDED_MCP_CONFIG_JSON: &str = include_str!("../packaging/mcp_config.json");
 const EMBEDDED_LAUNCH_SH: &str = include_str!("../packaging/bin/launch.sh");
 const EMBEDDED_RULES_AGENTS_MD: &str = include_str!("../packaging/rules/AGENTS.md");
+const EMBEDDED_RULES_MD: &str = include_str!("../rules/rebar.md");
 const EMBEDDED_README_MD: &str = include_str!("../packaging/README.md");
 const EMBEDDED_LOGO_SVG: &str = include_str!("../packaging/assets/logo.svg");
 
@@ -64,6 +67,10 @@ pub struct InstallTarget {
     pub config_dir: PathBuf,
     /// For Antigravity/Custom: `config/plugins/rebar`. For Claude/Codex: the config file (`~/.claude.json` or `config.toml`).
     pub plugin_dir: PathBuf,
+    /// Optional user-level instruction file (`CLAUDE.md` for Claude Code, `AGENTS.md` for Codex)
+    /// managed only when `--with-rules` is passed (and always cleaned up on `rebar uninstall`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rules_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -128,6 +135,7 @@ pub struct InstallOptions {
     pub profiles: Vec<PathBuf>,
     pub symlink: bool,
     pub clean_legacy: bool,
+    pub with_rules: bool,
     pub dry_run: bool,
     pub validate: bool,
 }
@@ -150,6 +158,9 @@ pub struct ProfileStatus {
     pub legacy_plugins: Vec<String>,
     pub legacy_mcp_entry: bool,
     pub legacy_agents_symlink: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rules_path: Option<String>,
+    pub rules_installed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -164,6 +175,10 @@ pub struct TargetInstallOutcome {
     pub cleaned_legacy_plugins: Vec<String>,
     pub cleaned_legacy_mcp: bool,
     pub cleaned_legacy_agents_symlink: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rules_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rules_action: Option<String>,
     pub warnings: Vec<String>,
 }
 
@@ -183,6 +198,10 @@ pub struct TargetUninstallOutcome {
     pub label: String,
     pub plugin_dir: String,
     pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rules_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rules_action: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -235,18 +254,22 @@ pub fn discover_targets(
     let mut targets = Vec::new();
     let mut seen = BTreeSet::new();
 
-    let mut push_unique =
-        |kind: TargetKind, label: String, config_dir: PathBuf, plugin_dir: PathBuf| {
-            let key = (kind.is_antigravity_plugin(), dedup_key(&plugin_dir));
-            if seen.insert(key) {
-                targets.push(InstallTarget {
-                    kind,
-                    label,
-                    config_dir,
-                    plugin_dir,
-                });
-            }
-        };
+    let mut push_unique = |kind: TargetKind,
+                           label: String,
+                           config_dir: PathBuf,
+                           plugin_dir: PathBuf,
+                           rules_path: Option<PathBuf>| {
+        let key = (kind.is_antigravity_plugin(), dedup_key(&plugin_dir));
+        if seen.insert(key) {
+            targets.push(InstallTarget {
+                kind,
+                label,
+                config_dir,
+                plugin_dir,
+                rules_path,
+            });
+        }
+    };
 
     // Custom Antigravity config profiles always apply first when explicitly requested.
     for profile in custom_profiles {
@@ -259,7 +282,7 @@ pub fn discover_targets(
         };
         let label = format!("custom ({})", resolved.display());
         let plugin_dir = resolved.join("plugins").join(PLUGIN_NAME);
-        push_unique(TargetKind::Custom, label, resolved, plugin_dir);
+        push_unique(TargetKind::Custom, label, resolved, plugin_dir, None);
     }
 
     // If the user explicitly passed `--profile` with default `--target auto`,
@@ -292,6 +315,7 @@ pub fn discover_targets(
                     "antigravity (~/.gemini/config)".to_string(),
                     config_dir,
                     plugin_dir,
+                    None,
                 );
             }
         }
@@ -315,7 +339,7 @@ pub fn discover_targets(
                     let label = format!("antigravity ({})", short_profile_id(name));
                     let config_dir = profile_dir.join("config");
                     let plugin_dir = config_dir.join("plugins").join(PLUGIN_NAME);
-                    push_unique(TargetKind::Antigravity, label, config_dir, plugin_dir);
+                    push_unique(TargetKind::Antigravity, label, config_dir, plugin_dir, None);
                 }
             }
         }
@@ -326,11 +350,13 @@ pub fn discover_targets(
             let claude_json = claude_dir.join(".claude.json");
             let detected = claude_dir.is_dir() || claude_json.is_file();
             if detected || filter != TargetFilter::Auto {
+                let rules_path = claude_dir.join("CLAUDE.md");
                 push_unique(
                     TargetKind::Claude,
                     format!("claude-code ({})", claude_dir.display()),
                     claude_dir.clone(),
                     claude_json,
+                    Some(rules_path),
                 );
             }
         } else if let Some(ref home) = roots.home_dir {
@@ -338,11 +364,13 @@ pub fn discover_targets(
             let default_dir = home.join(".claude");
             let detected = default_json.is_file() || default_dir.is_dir();
             if detected || filter != TargetFilter::Auto {
+                let rules_path = default_dir.join("CLAUDE.md");
                 push_unique(
                     TargetKind::Claude,
                     "claude-code (~/.claude.json)".to_string(),
                     home.clone(),
                     default_json,
+                    Some(rules_path),
                 );
             }
 
@@ -367,11 +395,13 @@ pub fn discover_targets(
                         .and_then(|n| n.to_str())
                         .unwrap_or(".claude-profile");
                     let json_path = dir.join(".claude.json");
+                    let rules_path = dir.join("CLAUDE.md");
                     push_unique(
                         TargetKind::Claude,
                         format!("claude-code (~/{name})"),
                         dir,
                         json_path,
+                        Some(rules_path),
                     );
                 }
             }
@@ -383,11 +413,13 @@ pub fn discover_targets(
             let config_toml = codex_home.join("config.toml");
             let detected = codex_home.is_dir() || config_toml.is_file();
             if detected || filter != TargetFilter::Auto {
+                let rules_path = codex_home.join("AGENTS.md");
                 push_unique(
                     TargetKind::Codex,
                     "codex (~/.codex/config.toml)".to_string(),
                     codex_home.clone(),
                     config_toml,
+                    Some(rules_path),
                 );
             }
         }
@@ -497,11 +529,18 @@ pub fn inspect_profiles(roots: &DiscoveryRoots) -> Vec<ProfileStatus> {
                     legacy_plugins,
                     legacy_mcp_entry,
                     legacy_agents_symlink,
+                    rules_path: None,
+                    rules_installed: false,
                 }
             }
             TargetKind::Claude => {
                 let plugin_installed = has_claude_mcp_entry(&target.plugin_dir, PLUGIN_NAME);
                 let legacy_mcp_entry = has_claude_legacy_entries(&target.plugin_dir);
+                let rules_installed = target
+                    .rules_path
+                    .as_deref()
+                    .and_then(|p| fs::read_to_string(p).ok())
+                    .is_some_and(|c| has_managed_rules_block(&c));
                 ProfileStatus {
                     kind: target.kind,
                     label: target.label,
@@ -512,6 +551,8 @@ pub fn inspect_profiles(roots: &DiscoveryRoots) -> Vec<ProfileStatus> {
                     legacy_plugins: Vec::new(),
                     legacy_mcp_entry,
                     legacy_agents_symlink: None,
+                    rules_path: target.rules_path.map(|p| p.display().to_string()),
+                    rules_installed,
                 }
             }
             TargetKind::Codex => {
@@ -521,6 +562,11 @@ pub fn inspect_profiles(roots: &DiscoveryRoots) -> Vec<ProfileStatus> {
                 let legacy_mcp_entry = LEGACY_PLUGIN_NAMES
                     .iter()
                     .any(|legacy| has_codex_mcp_server(&content, legacy));
+                let rules_installed = target
+                    .rules_path
+                    .as_deref()
+                    .and_then(|p| fs::read_to_string(p).ok())
+                    .is_some_and(|c| has_managed_rules_block(&c));
                 ProfileStatus {
                     kind: target.kind,
                     label: target.label,
@@ -531,10 +577,190 @@ pub fn inspect_profiles(roots: &DiscoveryRoots) -> Vec<ProfileStatus> {
                     legacy_plugins: Vec::new(),
                     legacy_mcp_entry,
                     legacy_agents_symlink: None,
+                    rules_path: target.rules_path.map(|p| p.display().to_string()),
+                    rules_installed,
                 }
             }
         })
         .collect()
+}
+
+/// Outcome of upserting the marked rebar rules block into a `CLAUDE.md` / `AGENTS.md` file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RulesBlockAction {
+    Added,
+    Updated,
+    Unchanged,
+}
+
+fn render_managed_rules_block(rules_body: &str) -> String {
+    format!(
+        "{RULES_BLOCK_START}\n{}\n{RULES_BLOCK_END}",
+        rules_body.trim()
+    )
+}
+
+/// Return `true` when `content` contains a well-formed `<!-- rebar:rules:start --> ... <!-- rebar:rules:end -->` block.
+#[must_use]
+pub fn has_managed_rules_block(content: &str) -> bool {
+    let Some(start) = content.find(RULES_BLOCK_START) else {
+        return false;
+    };
+    let after_start = start + RULES_BLOCK_START.len();
+    content[after_start..].contains(RULES_BLOCK_END)
+}
+
+/// Insert or update the marked rebar rules block in `existing`, preserving all surrounding
+/// personal instructions verbatim. Refuses to edit when only one marker is present.
+pub fn upsert_managed_rules_block(
+    existing: &str,
+    rules_body: &str,
+) -> RebarResult<(String, RulesBlockAction)> {
+    let block = render_managed_rules_block(rules_body);
+    let start_pos = existing.find(RULES_BLOCK_START);
+    let end_pos = existing.find(RULES_BLOCK_END);
+
+    match (start_pos, end_pos) {
+        (Some(start), Some(end)) if start < end => {
+            let after_end = end + RULES_BLOCK_END.len();
+            let mut rendered = String::with_capacity(existing.len() + block.len());
+            rendered.push_str(&existing[..start]);
+            rendered.push_str(&block);
+            rendered.push_str(&existing[after_end..]);
+            if rendered == existing {
+                Ok((rendered, RulesBlockAction::Unchanged))
+            } else {
+                Ok((rendered, RulesBlockAction::Updated))
+            }
+        }
+        (Some(_), _) | (_, Some(_)) => Err(RebarError::InvalidInput(format!(
+            "Found malformed rebar rules marker (`{RULES_BLOCK_START}` / `{RULES_BLOCK_END}`); fix or remove the partial marker manually before retrying."
+        ))),
+        (None, None) => {
+            let mut rendered = String::with_capacity(existing.len() + block.len() + 4);
+            if existing.trim().is_empty() {
+                rendered.push_str(&block);
+                rendered.push('\n');
+            } else {
+                rendered.push_str(existing.trim_end_matches(['\r', '\n']));
+                rendered.push_str("\n\n");
+                rendered.push_str(&block);
+                rendered.push('\n');
+            }
+            Ok((rendered, RulesBlockAction::Added))
+        }
+    }
+}
+
+/// Remove the marked rebar rules block from `existing`, preserving all surrounding personal
+/// instructions verbatim. Returns `(cleaned_content, removed)`.
+pub fn remove_managed_rules_block(existing: &str) -> RebarResult<(String, bool)> {
+    let start_pos = existing.find(RULES_BLOCK_START);
+    let end_pos = existing.find(RULES_BLOCK_END);
+
+    match (start_pos, end_pos) {
+        (None, None) => Ok((existing.to_string(), false)),
+        (Some(start), Some(end)) if start < end => {
+            let before = &existing[..start];
+            let after = &existing[end + RULES_BLOCK_END.len()..];
+            let cleaned = match (before.trim().is_empty(), after.trim().is_empty()) {
+                (true, true) => String::new(),
+                (true, false) => {
+                    let tail = after.trim_start_matches(['\r', '\n']);
+                    if tail.ends_with('\n') {
+                        tail.to_string()
+                    } else {
+                        format!("{tail}\n")
+                    }
+                }
+                (false, true) => {
+                    format!("{}\n", before.trim_end_matches(['\r', '\n']))
+                }
+                (false, false) => {
+                    let head = before.trim_end_matches(['\r', '\n']);
+                    let tail = after.trim_start_matches(['\r', '\n']);
+                    if tail.ends_with('\n') {
+                        format!("{head}\n\n{tail}")
+                    } else {
+                        format!("{head}\n\n{tail}\n")
+                    }
+                }
+            };
+            Ok((cleaned, true))
+        }
+        (Some(_), _) | (_, Some(_)) => Err(RebarError::InvalidInput(format!(
+            "Found malformed rebar rules marker (`{RULES_BLOCK_START}` / `{RULES_BLOCK_END}`); fix or remove the partial marker manually before retrying."
+        ))),
+    }
+}
+
+fn write_atomic_following_symlink(path: &Path, contents: &str) -> RebarResult<()> {
+    let target = if fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    write_atomic_text(&target, contents)
+}
+
+fn apply_opt_in_rules_install(rules_path: &Path, dry_run: bool) -> RebarResult<(String, String)> {
+    let existing = match fs::read_to_string(rules_path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err.into()),
+    };
+    let (next, action) = upsert_managed_rules_block(&existing, EMBEDDED_RULES_MD)?;
+    let label = match (dry_run, action) {
+        (true, RulesBlockAction::Added) => "would add",
+        (true, RulesBlockAction::Updated) => "would update",
+        (true, RulesBlockAction::Unchanged) => "unchanged",
+        (false, RulesBlockAction::Added) => {
+            write_atomic_following_symlink(rules_path, &next)?;
+            "added"
+        }
+        (false, RulesBlockAction::Updated) => {
+            write_atomic_following_symlink(rules_path, &next)?;
+            "updated"
+        }
+        (false, RulesBlockAction::Unchanged) => "unchanged",
+    };
+    Ok((rules_path.display().to_string(), label.to_string()))
+}
+
+fn apply_rules_uninstall(
+    rules_path: &Path,
+    dry_run: bool,
+) -> RebarResult<Option<(String, String)>> {
+    let existing = match fs::read_to_string(rules_path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let (cleaned, removed) = remove_managed_rules_block(&existing)?;
+    if !removed {
+        return Ok(None);
+    }
+    if dry_run {
+        return Ok(Some((
+            rules_path.display().to_string(),
+            "would remove".to_string(),
+        )));
+    }
+    let is_symlink = fs::symlink_metadata(rules_path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if cleaned.is_empty() && !is_symlink {
+        fs::remove_file(rules_path)?;
+    } else {
+        write_atomic_following_symlink(rules_path, &cleaned)?;
+    }
+    Ok(Some((
+        rules_path.display().to_string(),
+        "removed".to_string(),
+    )))
 }
 
 #[cfg(unix)]
@@ -1146,6 +1372,8 @@ fn install_antigravity_target(
             },
             cleaned_legacy_mcp: legacy_mcp && options.clean_legacy,
             cleaned_legacy_agents_symlink: legacy_agents.is_some() && options.clean_legacy,
+            rules_path: None,
+            rules_action: None,
             warnings,
         });
     }
@@ -1274,6 +1502,8 @@ fn install_antigravity_target(
         cleaned_legacy_plugins,
         cleaned_legacy_mcp,
         cleaned_legacy_agents_symlink,
+        rules_path: None,
+        rules_action: None,
         warnings,
     })
 }
@@ -1286,6 +1516,17 @@ fn install_claude_target(
     let existed = has_claude_mcp_entry(&target.plugin_dir, PLUGIN_NAME);
     let legacy_mcp = has_claude_legacy_entries(&target.plugin_dir);
     let mut warnings = Vec::new();
+
+    let (rules_path, rules_action) = if options.with_rules {
+        if let Some(ref rp) = target.rules_path {
+            let (p, act) = apply_opt_in_rules_install(rp, options.dry_run)?;
+            (Some(p), Some(act))
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
 
     if options.dry_run {
         if legacy_mcp && !options.clean_legacy {
@@ -1309,6 +1550,8 @@ fn install_claude_target(
             cleaned_legacy_plugins: Vec::new(),
             cleaned_legacy_mcp: legacy_mcp && options.clean_legacy,
             cleaned_legacy_agents_symlink: false,
+            rules_path,
+            rules_action,
             warnings,
         });
     }
@@ -1338,6 +1581,8 @@ fn install_claude_target(
         cleaned_legacy_plugins: Vec::new(),
         cleaned_legacy_mcp,
         cleaned_legacy_agents_symlink: false,
+        rules_path,
+        rules_action,
         warnings,
     })
 }
@@ -1367,6 +1612,17 @@ fn install_codex_target(
         ));
     }
 
+    let (rules_path, rules_action) = if options.with_rules {
+        if let Some(ref rp) = target.rules_path {
+            let (p, act) = apply_opt_in_rules_install(rp, options.dry_run)?;
+            (Some(p), Some(act))
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+
     if options.dry_run {
         if legacy_mcp && !options.clean_legacy {
             warnings.push(format!(
@@ -1389,6 +1645,8 @@ fn install_codex_target(
             cleaned_legacy_plugins: Vec::new(),
             cleaned_legacy_mcp: legacy_mcp && options.clean_legacy,
             cleaned_legacy_agents_symlink: false,
+            rules_path,
+            rules_action,
             warnings,
         });
     }
@@ -1429,6 +1687,8 @@ fn install_codex_target(
         cleaned_legacy_plugins: Vec::new(),
         cleaned_legacy_mcp,
         cleaned_legacy_agents_symlink: false,
+        rules_path,
+        rules_action,
         warnings,
     })
 }
@@ -1564,11 +1824,21 @@ pub fn run_uninstall(
             }
         };
 
+        let (rules_path, rules_action) = match target.rules_path {
+            Some(ref rp) => match apply_rules_uninstall(rp, options.dry_run)? {
+                Some((p, act)) => (Some(p), Some(act)),
+                None => (None, None),
+            },
+            None => (None, None),
+        };
+
         outcomes.push(TargetUninstallOutcome {
             kind: target.kind,
             label: target.label.clone(),
             plugin_dir: target.plugin_dir.display().to_string(),
             action,
+            rules_path,
+            rules_action,
         });
     }
 
@@ -1638,6 +1908,9 @@ pub fn format_install_report(report: &InstallReport) -> String {
                 }
             );
         }
+        if let (Some(ref rp), Some(ref act)) = (&item.rules_path, &item.rules_action) {
+            let _ = writeln!(out, "    - rules block ({act}): {rp}");
+        }
         for warning in &item.warnings {
             let _ = writeln!(out, "    ! {warning}");
         }
@@ -1671,6 +1944,9 @@ pub fn format_uninstall_report(report: &UninstallReport) -> String {
                 "  [{}] {} -> {}",
                 item.action, item.label, item.plugin_dir
             );
+            if let (Some(ref rp), Some(ref act)) = (&item.rules_path, &item.rules_action) {
+                let _ = writeln!(out, "    - rules block ({act}): {rp}");
+            }
         }
     }
     out
@@ -1837,6 +2113,7 @@ url = "https://mcp.posthog.com/mcp"
                 profiles: vec![],
                 symlink: false,
                 clean_legacy: false,
+                with_rules: false,
                 dry_run: true,
                 validate: false,
             },
@@ -1848,7 +2125,7 @@ url = "https://mcp.posthog.com/mcp"
         assert!(legacy_devkit_dir.exists());
         assert!(legacy_agy_rebar_dir.exists());
 
-        // Real install with --clean-legacy across all 4 harnesses.
+        // Real install with --clean-legacy across all 4 harnesses (default with_rules: false).
         let installed = run_install(
             &roots,
             &fake_bin,
@@ -1857,6 +2134,7 @@ url = "https://mcp.posthog.com/mcp"
                 profiles: vec![],
                 symlink: false,
                 clean_legacy: true,
+                with_rules: false,
                 dry_run: false,
                 validate: false,
             },
@@ -1864,6 +2142,9 @@ url = "https://mcp.posthog.com/mcp"
         .unwrap();
         assert_eq!(installed.targets.len(), 4);
         assert!(installed.targets.iter().all(|t| t.action == "installed"));
+        assert!(installed.targets.iter().all(|t| t.rules_action.is_none()));
+        assert!(!home.join(".claude/CLAUDE.md").exists());
+        assert!(!codex.join("AGENTS.md").exists());
         assert!(user_bin.join(BINARY_FILENAME).is_file());
 
         // Antigravity & T3 plugin bundles installed; legacy plugins & mcp entry cleaned.
@@ -1914,6 +2195,7 @@ url = "https://mcp.posthog.com/mcp"
                 profiles: vec![],
                 symlink: false,
                 clean_legacy: false,
+                with_rules: false,
                 dry_run: false,
                 validate: false,
             },
@@ -1997,12 +2279,169 @@ command = "other"
                 profiles: vec![config_dir],
                 symlink: true,
                 clean_legacy: false,
+                with_rules: false,
                 dry_run: false,
                 validate: false,
             },
         )
         .unwrap_err();
         assert!(err.to_string().contains("--symlink"));
+    }
+
+    #[test]
+    fn opt_in_with_rules_is_marked_idempotent_preserves_personal_notes_and_uninstall_removes_it() {
+        let tmp = TempDir::new().unwrap();
+        let fake_bin = make_fake_binary(tmp.path());
+        let home = tmp.path().join("home");
+        let claude_dir = home.join(".claude");
+        let alt_claude = home.join(".claude-alt");
+        let codex = home.join(".codex");
+        let user_bin = home.join(".local/bin");
+
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::create_dir_all(&alt_claude).unwrap();
+        fs::create_dir_all(&codex).unwrap();
+        fs::write(home.join(".claude.json"), "{}\n").unwrap();
+        fs::write(alt_claude.join(".claude.json"), "{}\n").unwrap();
+        fs::write(codex.join("config.toml"), "model = \"gpt-6\"\n").unwrap();
+
+        let personal_claude = "# My Claude Rules\n\nAlways write tests.\n";
+        let personal_codex = "# My Codex Rules\n\nKeep diffs small.\n";
+        fs::write(claude_dir.join("CLAUDE.md"), personal_claude).unwrap();
+        fs::write(codex.join("AGENTS.md"), personal_codex).unwrap();
+        // alt_claude has no pre-existing CLAUDE.md (verify uninstall removes the empty file cleanly).
+
+        let roots = DiscoveryRoots {
+            home_dir: Some(home.clone()),
+            gemini_home: None,
+            t3_userdata: None,
+            claude_config_dir: None,
+            codex_home: Some(codex.clone()),
+            user_bin_dir: Some(user_bin),
+        };
+
+        // 1. Dry-run with_rules must not mutate files.
+        let dry = run_install(
+            &roots,
+            &fake_bin,
+            &InstallOptions {
+                target: TargetFilter::Auto,
+                profiles: vec![],
+                symlink: false,
+                clean_legacy: false,
+                with_rules: true,
+                dry_run: true,
+                validate: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(dry.targets.len(), 3);
+        assert!(dry
+            .targets
+            .iter()
+            .all(|t| t.rules_action.as_deref() == Some("would add")));
+        assert_eq!(
+            fs::read_to_string(claude_dir.join("CLAUDE.md")).unwrap(),
+            personal_claude
+        );
+        assert!(!alt_claude.join("CLAUDE.md").exists());
+
+        // 2. Real install with_rules adds marked blocks cleanly.
+        let added = run_install(
+            &roots,
+            &fake_bin,
+            &InstallOptions {
+                target: TargetFilter::Auto,
+                profiles: vec![],
+                symlink: false,
+                clean_legacy: false,
+                with_rules: true,
+                dry_run: false,
+                validate: false,
+            },
+        )
+        .unwrap();
+        assert!(added
+            .targets
+            .iter()
+            .all(|t| t.rules_action.as_deref() == Some("added")));
+
+        let claude_after = fs::read_to_string(claude_dir.join("CLAUDE.md")).unwrap();
+        assert!(claude_after.starts_with(personal_claude.trim_end()));
+        assert!(claude_after.contains(RULES_BLOCK_START));
+        assert!(claude_after.contains("lsp_rename"));
+        assert!(claude_after.contains(RULES_BLOCK_END));
+
+        let codex_after = fs::read_to_string(codex.join("AGENTS.md")).unwrap();
+        assert!(codex_after.starts_with(personal_codex.trim_end()));
+        assert!(codex_after.contains(RULES_BLOCK_START));
+        assert!(codex_after.contains(RULES_BLOCK_END));
+
+        assert!(alt_claude.join("CLAUDE.md").is_file());
+
+        // 3. Re-running with_rules is strictly idempotent.
+        let rerun = run_install(
+            &roots,
+            &fake_bin,
+            &InstallOptions {
+                target: TargetFilter::Auto,
+                profiles: vec![],
+                symlink: false,
+                clean_legacy: false,
+                with_rules: true,
+                dry_run: false,
+                validate: false,
+            },
+        )
+        .unwrap();
+        assert!(rerun
+            .targets
+            .iter()
+            .all(|t| t.rules_action.as_deref() == Some("unchanged")));
+        assert_eq!(
+            fs::read_to_string(claude_dir.join("CLAUDE.md")).unwrap(),
+            claude_after
+        );
+
+        // 4. Updating an older block in place preserves text before AND after it.
+        let with_trailer =
+            format!("# Top\n\n{RULES_BLOCK_START}\nold rules\n{RULES_BLOCK_END}\n\n# Bottom\n");
+        let (updated_doc, act) = upsert_managed_rules_block(&with_trailer, "new rules").unwrap();
+        assert_eq!(act, RulesBlockAction::Updated);
+        assert_eq!(
+            updated_doc,
+            format!("# Top\n\n{RULES_BLOCK_START}\nnew rules\n{RULES_BLOCK_END}\n\n# Bottom\n")
+        );
+
+        // 5. Malformed single marker is rejected without modifying disk.
+        let malformed = format!("# Keep\n{RULES_BLOCK_START}\nmissing end\n");
+        assert!(upsert_managed_rules_block(&malformed, "new").is_err());
+        assert!(remove_managed_rules_block(&malformed).is_err());
+
+        // 6. Uninstall removes marked blocks everywhere, restores personal text verbatim,
+        // and deletes files that became completely empty.
+        let uninstalled = run_uninstall(
+            &roots,
+            &UninstallOptions {
+                target: TargetFilter::Auto,
+                profiles: vec![],
+                dry_run: false,
+            },
+        )
+        .unwrap();
+        assert!(uninstalled
+            .targets
+            .iter()
+            .all(|t| t.rules_action.as_deref() == Some("removed")));
+        assert_eq!(
+            fs::read_to_string(claude_dir.join("CLAUDE.md")).unwrap(),
+            personal_claude
+        );
+        assert_eq!(
+            fs::read_to_string(codex.join("AGENTS.md")).unwrap(),
+            personal_codex
+        );
+        assert!(!alt_claude.join("CLAUDE.md").exists());
     }
 
     #[cfg(unix)]
@@ -2041,6 +2480,7 @@ command = "other"
                 profiles: vec![],
                 symlink: false,
                 clean_legacy: true,
+                with_rules: false,
                 dry_run: false,
                 validate: false,
             },
