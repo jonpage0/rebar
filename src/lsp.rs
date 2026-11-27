@@ -451,7 +451,7 @@ async fn discover_candidates(
             }
             let bundled_bin_dirs = collect_bundled_node_bin_dirs();
 
-            let ts_ls_init = json!({ "hostInfo": "agy-rebar" });
+            let ts_ls_init = json!({ "hostInfo": "rebar" });
 
             // 1. Project-local binaries first.
             for bin_dir in &local_bin_dirs {
@@ -493,7 +493,7 @@ async fn discover_candidates(
                 );
             }
 
-            // 3. Fallback: agy-rebar's own bundled node_modules/.bin (e.g. TS 7 `tsc`).
+            // 3. Fallback: rebar's own bundled node_modules/.bin (e.g. TS 7 `tsc`).
             for bin_dir in &bundled_bin_dirs {
                 if let Some(p) = find_local_executable(bin_dir, "tsgo") {
                     push_unique("tsgo", p, &["--lsp", "--stdio"], json!({}), json!({}));
@@ -1990,7 +1990,7 @@ impl LspManager {
         let candidates = discover_candidates(family, &norm_root, cwd).await;
         if candidates.is_empty() {
             return Err(RebarError::Unavailable(format!(
-                "No language server found for {}. {} Run `agy-rebar doctor` to inspect detected servers.",
+                "No language server found for {}. {} Run `rebar doctor` to inspect detected servers.",
                 family.display_name(),
                 family.install_hint()
             )));
@@ -2025,7 +2025,7 @@ impl LspManager {
                 Err(RebarError::Cancelled(msg)) => return Err(RebarError::Cancelled(msg)),
                 Err(err) => {
                     eprintln!(
-                        "agy-rebar: LSP candidate '{}' ({}) failed to initialize: {err}",
+                        "rebar: LSP candidate '{}' ({}) failed to initialize: {err}",
                         candidate.server_id,
                         candidate.command.display()
                     );

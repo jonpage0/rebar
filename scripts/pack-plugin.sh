@@ -1,5 +1,5 @@
 #!/bin/sh
-# Pure POSIX packaging script for agy-rebar Antigravity plugins (zero Bun dependency).
+# Pure POSIX packaging script for rebar Antigravity plugins (zero Bun dependency).
 set -eu
 
 usage() {
@@ -9,15 +9,15 @@ Usage:
   pack-plugin.sh --universal <checksums_file> [options]
 
 Modes:
-  --offline <target> <binary_path>   Build dist/agy-rebar-<version>-<target>.zip
-                                     with bundled native bin/agy-rebar + bin/launch.sh.
-  --universal <checksums_file>       Build dist/agy-rebar-<version>-universal.zip
+  --offline <target> <binary_path>   Build dist/rebar-<version>-<target>.zip
+                                     with bundled native bin/rebar + bin/launch.sh.
+  --universal <checksums_file>       Build dist/rebar-<version>-universal.zip
                                      (bin/launch.sh + pinned checksums.sha256) and
                                      dist/marketplace.json with pinned zip sha256.
 
 Options:
   --version <version>                Override plugin version (default: packaging/plugin.json)
-  --repo <owner/repo>                Override GitHub repo slug (default: $AGY_REBAR_REPO or jonpage/agy-rebar)
+  --repo <owner/repo>                Override GitHub repo slug (default: $REBAR_REPO or jonpage/rebar)
   --dist-dir <dir>                   Output directory for archives & marketplace.json (default: <repo>/dist)
   --out-dir <dir>                    Also copy the assembled plugin directory to <dir>
   --validate-marketplace             Also run `agy plugin validate --strict` on marketplace.json
@@ -49,8 +49,8 @@ mode=""
 target=""
 binary_path=""
 checksums_file=""
-version="${AGY_REBAR_VERSION:-}"
-repo="${AGY_REBAR_REPO:-jonpage/agy-rebar}"
+version="${REBAR_VERSION:-}"
+repo="${REBAR_REPO:-jonpage/rebar}"
 dist_dir="${repo_root}/dist"
 out_dir=""
 skip_validate=0
@@ -173,30 +173,30 @@ cleanup() {
 trap cleanup EXIT HUP INT TERM
 
 stage=$(mktemp -d "${dist_dir}/.pack.XXXXXX")
-plugin_dir="${stage}/agy-rebar"
+plugin_dir="${stage}/rebar"
 mkdir -p -- "${plugin_dir}/assets" "${plugin_dir}/bin" "${plugin_dir}/rules"
 
 # Write plugin.json
 cat > "${plugin_dir}/plugin.json" <<EOF
 {
   "\$schema": "https://antigravity.google/schemas/v1/plugin.json",
-  "name": "agy-rebar",
-  "displayName": "Agy Rebar",
+  "name": "rebar",
+  "displayName": "Rebar",
   "version": "${version}",
-  "description": "Structural Rust reinforcement for Antigravity: persistent Python and JavaScript kernels, snapshot-verified block edits with transactional undo, LSP navigation and blast-radius impact analysis, AST search, and previewable refactors.",
+  "description": "Structural Rust reinforcement for AI coding agents: persistent Python and JavaScript kernels, snapshot-verified block edits with transactional undo, LSP navigation and blast-radius impact analysis, AST search, and previewable refactors.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Jon Page"
   },
   "repository": "https://github.com/${repo}",
-  "homepage": "https://github.com/${repo}#readme"
+  "homepage": "https://rebar.fm"
 }
 EOF
 
 # Write mcp_config.json (eager declarations for all 10 core coding tools).
 # Antigravity expands ${PLUGIN_ROOT} in "args" (not "command"), so both offline
 # and universal packages invoke /bin/sh "${PLUGIN_ROOT}/bin/launch.sh"; in
-# offline packages launch.sh immediately execs the bundled bin/agy-rebar with
+# offline packages launch.sh immediately execs the bundled bin/rebar with
 # zero network access.
 cat > "${plugin_dir}/mcp_config.json" <<'EOF'
 {
@@ -243,20 +243,20 @@ cat > "${plugin_dir}/mcp_config.json" <<'EOF'
 }
 EOF
 
-if [ "$repo" = "jonpage/agy-rebar" ]; then
+if [ "$repo" = "jonpage/rebar" ]; then
   cp -- "$template_launcher" "${plugin_dir}/bin/launch.sh"
 else
-  sed "s|jonpage/agy-rebar|${repo}|g" "$template_launcher" > "${plugin_dir}/bin/launch.sh"
+  sed "s|jonpage/rebar|${repo}|g" "$template_launcher" > "${plugin_dir}/bin/launch.sh"
 fi
 chmod 0755 "${plugin_dir}/bin/launch.sh"
 
 if [ "$mode" = "offline" ]; then
-  cp -- "$binary_path" "${plugin_dir}/bin/agy-rebar"
-  chmod 0755 "${plugin_dir}/bin/agy-rebar"
-  output="${dist_dir}/agy-rebar-${version}-${target}.zip"
+  cp -- "$binary_path" "${plugin_dir}/bin/rebar"
+  chmod 0755 "${plugin_dir}/bin/rebar"
+  output="${dist_dir}/rebar-${version}-${target}.zip"
 else
   cp -- "$checksums_file" "${plugin_dir}/checksums.sha256"
-  output="${dist_dir}/agy-rebar-${version}-universal.zip"
+  output="${dist_dir}/rebar-${version}-universal.zip"
 fi
 
 cp -- "$template_logo" "${plugin_dir}/assets/logo.svg"
@@ -291,7 +291,7 @@ fi
 archive="${stage}/$(basename -- "$output")"
 (
   cd -- "$stage"
-  zip -X -q -r "$archive" "agy-rebar"
+  zip -X -q -r "$archive" "rebar"
 )
 mv -f -- "$archive" "$output"
 
@@ -308,14 +308,14 @@ if [ "$mode" = "universal" ]; then
     die "unexpected SHA-256 length for ${output}: ${zip_sha256}"
   fi
 
-  if [ -n "${AGY_REBAR_RELEASE_BASE_URL:-}" ]; then
-    release_base_url="${AGY_REBAR_RELEASE_BASE_URL%/}"
+  if [ -n "${REBAR_RELEASE_BASE_URL:-}" ]; then
+    release_base_url="${REBAR_RELEASE_BASE_URL%/}"
   else
     release_base_url="https://github.com/${repo}/releases/download/v${version}"
   fi
   case "$release_base_url" in
     *\"*|*\\*)
-      die "invalid AGY_REBAR_RELEASE_BASE_URL: '${release_base_url}'"
+      die "invalid REBAR_RELEASE_BASE_URL: '${release_base_url}'"
       ;;
   esac
 
@@ -323,15 +323,15 @@ if [ "$mode" = "universal" ]; then
   marketplace_out="${dist_dir}/marketplace.json"
   cat > "$marketplace_tmp" <<EOF
 {
-  "name": "agy-rebar",
+  "name": "rebar",
   "interface": {
-    "displayName": "Agy Rebar"
+    "displayName": "Rebar"
   },
   "plugins": [
     {
-      "name": "agy-rebar",
+      "name": "rebar",
       "version": "${version}",
-      "description": "Structural Rust reinforcement for Antigravity: persistent Python and JavaScript kernels, snapshot-verified block edits with transactional undo, LSP navigation and blast-radius impact analysis, AST search, and previewable refactors.",
+      "description": "Structural Rust reinforcement for AI coding agents: persistent Python and JavaScript kernels, snapshot-verified block edits with transactional undo, LSP navigation and blast-radius impact analysis, AST search, and previewable refactors.",
       "source": {
         "url": "${release_base_url}/$(basename -- "$output")",
         "sha256": "${zip_sha256}"

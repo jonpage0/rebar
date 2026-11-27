@@ -91,7 +91,7 @@ impl WorkspaceScope {
         }
 
         let id = Uuid::new_v4().to_string();
-        let artifacts_dir = std::env::temp_dir().join(format!("agy-rebar-{id}"));
+        let artifacts_dir = std::env::temp_dir().join(format!("rebar-{id}"));
         tokio::fs::create_dir_all(&artifacts_dir).await?;
 
         let results = ResultStore::new(artifacts_dir.clone());
@@ -159,7 +159,7 @@ impl WorkspaceScope {
         if let Err(err) = tokio::fs::remove_dir_all(&self.state.artifacts_dir).await {
             if err.kind() != std::io::ErrorKind::NotFound {
                 eprintln!(
-                    "agy-rebar: failed to clean up artifacts dir {}: {err}",
+                    "rebar: failed to clean up artifacts dir {}: {err}",
                     self.state.artifacts_dir.display()
                 );
             }

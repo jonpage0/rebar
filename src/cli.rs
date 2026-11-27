@@ -15,13 +15,13 @@ use crate::stats::{
 };
 use crate::types::{RebarError, RebarResult};
 
-/// Structural Rust reinforcement for Antigravity: persistent eval, LSP navigation/impact/rename,
+/// Structural Rust reinforcement for AI coding agents: persistent eval, LSP navigation/impact/rename,
 /// AST search/rewrite, snapshot-verified block edits, transactional undo, and usage stats.
 #[derive(Parser, Debug)]
 #[command(
-    name = "agy-rebar",
+    name = "rebar",
     version,
-    about = "Standalone Rust MCP server and plugin installer for Antigravity and T3 Code"
+    about = "Standalone Rust MCP server and multi-harness installer for Antigravity, T3 Code, Claude Code, and Codex"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -32,39 +32,39 @@ pub struct Cli {
 pub enum Command {
     /// Run the MCP stdio server (default when no subcommand is given).
     Serve,
-    /// Check available language servers, eval runtimes, and Antigravity/T3 Code profiles.
+    /// Check available language servers, eval runtimes, and detected coding-agent harnesses.
     Doctor {
         /// Output machine-readable JSON instead of human-readable text.
         #[arg(long)]
         json: bool,
     },
-    /// Install the standalone agy-rebar plugin into detected Antigravity and T3 Code profiles.
+    /// Install rebar into detected Antigravity, T3 Code, Claude Code, and Codex profiles.
     Install {
-        /// Which targets to install into (default: auto-detect Antigravity + T3 Code).
+        /// Which harness targets to install into (default: auto-detect all installed harnesses).
         #[arg(long, value_enum, default_value_t = TargetFilter::Auto)]
         target: TargetFilter,
         /// Additional or explicit Antigravity config directory (repeatable, e.g. ~/.gemini/config or .agents).
         #[arg(long = "profile", value_name = "DIR")]
         profiles: Vec<PathBuf>,
-        /// Symlink the current agy-rebar binary instead of copying it (handy during local development).
+        /// Symlink the current rebar binary instead of copying it (handy during local development).
         #[arg(long)]
         symlink: bool,
-        /// Remove legacy `agy-devkit` plugins, standalone `mcpServers` entries, and old rule symlinks.
+        /// Remove legacy `agy-devkit`/`agy-rebar` plugins, standalone MCP entries, and old rule symlinks.
         #[arg(long)]
         clean_legacy: bool,
         /// Show detected targets and planned actions without modifying any files.
         #[arg(long)]
         dry_run: bool,
-        /// Skip running `agy plugin validate --strict` after installing.
+        /// Skip running `agy plugin validate --strict` after installing Antigravity plugins.
         #[arg(long)]
         no_validate: bool,
         /// Output machine-readable JSON instead of human-readable text.
         #[arg(long)]
         json: bool,
     },
-    /// Uninstall the agy-rebar plugin from detected Antigravity and T3 Code profiles.
+    /// Uninstall rebar from detected Antigravity, T3 Code, Claude Code, and Codex profiles.
     Uninstall {
-        /// Which targets to uninstall from (default: auto-detect Antigravity + T3 Code).
+        /// Which harness targets to uninstall from (default: auto-detect all installed harnesses).
         #[arg(long, value_enum, default_value_t = TargetFilter::Auto)]
         target: TargetFilter,
         /// Additional or explicit Antigravity config directory (repeatable).
@@ -88,7 +88,7 @@ pub enum Command {
         /// Delete the local usage ledger file.
         #[arg(long)]
         reset: bool,
-        /// Override the ledger file path (defaults to AGY_REBAR_STATS_FILE or <data_local_dir>/agy-rebar/usage.jsonl).
+        /// Override the ledger file path (defaults to REBAR_STATS_FILE or <data_local_dir>/rebar/usage.jsonl).
         #[arg(long, value_name = "PATH")]
         file: Option<PathBuf>,
         /// Output machine-readable JSON instead of human-readable text.
@@ -212,7 +212,7 @@ fn probe_spec(spec: &CheckSpec) -> BinaryCheck {
     }
 }
 
-/// Inspect the host PATH and Antigravity/T3 profiles and return a structured [`DoctorReport`].
+/// Inspect the host PATH and detected coding-agent profiles and return a structured [`DoctorReport`].
 pub fn run_doctor() -> DoctorReport {
     let roots = DiscoveryRoots::from_env();
     DoctorReport {
@@ -226,7 +226,7 @@ pub fn run_doctor() -> DoctorReport {
 /// Format a [`DoctorReport`] for human-readable terminal display.
 pub fn format_doctor_report(report: &DoctorReport) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "agy-rebar {} doctor", report.version);
+    let _ = writeln!(out, "rebar {} doctor", report.version);
     let _ = writeln!(out);
 
     let _ = writeln!(out, "Eval runtimes:");
@@ -265,9 +265,12 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
     }
 
     let _ = writeln!(out);
-    let _ = writeln!(out, "Antigravity / T3 Code profiles:");
+    let _ = writeln!(out, "Coding-agent profiles (Antigravity / T3 Code / Claude Code / Codex):");
     if report.profiles.is_empty() {
-        let _ = writeln!(out, "  [none]    No Antigravity or T3 Code profiles detected.");
+        let _ = writeln!(
+            out,
+            "  [none]    No Antigravity, T3 Code, Claude Code, or Codex profiles detected."
+        );
     } else {
         for profile in &report.profiles {
             let status = if profile.plugin_installed {
@@ -280,25 +283,25 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
                 "not installed"
             };
             let mut notes = Vec::new();
-            if profile.legacy_devkit_plugin {
-                notes.push("legacy agy-devkit plugin present");
+            for legacy in &profile.legacy_plugins {
+                notes.push(format!("legacy {legacy} plugin present"));
             }
             if profile.legacy_mcp_entry {
-                notes.push("legacy standalone mcpServers entry present");
+                notes.push("legacy MCP entry present".to_string());
             }
             if profile.legacy_agents_symlink.is_some() {
-                notes.push("legacy AGENTS.md symlink present");
+                notes.push("legacy AGENTS.md symlink present".to_string());
             }
             if notes.is_empty() {
                 let _ = writeln!(
                     out,
-                    "  [{:<13}] {:<30} -> {}",
+                    "  [{:<13}] {:<32} -> {}",
                     status, profile.label, profile.plugin_dir
                 );
             } else {
                 let _ = writeln!(
                     out,
-                    "  [{:<13}] {:<30} -> {} ({})",
+                    "  [{:<13}] {:<32} -> {} ({})",
                     status,
                     profile.label,
                     profile.plugin_dir,
@@ -434,40 +437,47 @@ mod tests {
 
     #[test]
     fn cli_parses_default_serve_doctor_install_uninstall_and_stats() {
-        let default_cli = Cli::parse_from(["agy-rebar"]);
+        let default_cli = Cli::parse_from(["rebar"]);
         assert_eq!(default_cli.command, None);
 
-        let serve_cli = Cli::parse_from(["agy-rebar", "serve"]);
+        let serve_cli = Cli::parse_from(["rebar", "serve"]);
         assert_eq!(serve_cli.command, Some(Command::Serve));
 
-        let doctor_cli = Cli::parse_from(["agy-rebar", "doctor"]);
+        let doctor_cli = Cli::parse_from(["rebar", "doctor"]);
         assert_eq!(doctor_cli.command, Some(Command::Doctor { json: false }));
 
-        let doctor_json = Cli::parse_from(["agy-rebar", "doctor", "--json"]);
+        let doctor_json = Cli::parse_from(["rebar", "doctor", "--json"]);
         assert_eq!(doctor_json.command, Some(Command::Doctor { json: true }));
 
-        let install_cli = Cli::parse_from([
-            "agy-rebar",
-            "install",
-            "--target",
-            "t3",
-            "--clean-legacy",
-            "--dry-run",
-        ]);
-        assert_eq!(
-            install_cli.command,
-            Some(Command::Install {
-                target: TargetFilter::T3,
-                profiles: vec![],
-                symlink: false,
-                clean_legacy: true,
-                dry_run: true,
-                no_validate: false,
-                json: false,
-            })
-        );
+        for (flag, expected) in [
+            ("t3", TargetFilter::T3),
+            ("claude", TargetFilter::Claude),
+            ("codex", TargetFilter::Codex),
+            ("all", TargetFilter::All),
+        ] {
+            let install_cli = Cli::parse_from([
+                "rebar",
+                "install",
+                "--target",
+                flag,
+                "--clean-legacy",
+                "--dry-run",
+            ]);
+            assert_eq!(
+                install_cli.command,
+                Some(Command::Install {
+                    target: expected,
+                    profiles: vec![],
+                    symlink: false,
+                    clean_legacy: true,
+                    dry_run: true,
+                    no_validate: false,
+                    json: false,
+                })
+            );
+        }
 
-        let uninstall_cli = Cli::parse_from(["agy-rebar", "uninstall", "--dry-run"]);
+        let uninstall_cli = Cli::parse_from(["rebar", "uninstall", "--dry-run"]);
         assert_eq!(
             uninstall_cli.command,
             Some(Command::Uninstall {
@@ -478,7 +488,7 @@ mod tests {
             })
         );
 
-        let stats_default = Cli::parse_from(["agy-rebar", "stats"]);
+        let stats_default = Cli::parse_from(["rebar", "stats"]);
         assert_eq!(
             stats_default.command,
             Some(Command::Stats {
@@ -491,7 +501,7 @@ mod tests {
         );
 
         let stats_flags = Cli::parse_from([
-            "agy-rebar",
+            "rebar",
             "stats",
             "--since",
             "7d",

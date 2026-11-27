@@ -3,32 +3,6 @@
 version = 4
 
 [[package]]
-name = "agy-rebar"
-version = "0.3.0"
-dependencies = [
- "ast-grep-core",
- "ast-grep-language",
- "clap",
- "dirs",
- "globset",
- "ignore",
- "libc",
- "lsp-types",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "similar",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-util",
- "url",
- "uuid",
- "which",
-]
-
-[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -797,6 +771,32 @@ name = "r-efi"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
+
+[[package]]
+name = "rebar-mcp"
+version = "0.3.0"
+dependencies = [
+ "ast-grep-core",
+ "ast-grep-language",
+ "clap",
+ "dirs",
+ "globset",
+ "ignore",
+ "libc",
+ "lsp-types",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "similar",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "url",
+ "uuid",
+ "which",
+]
 
 [[package]]
 name = "redox_users"

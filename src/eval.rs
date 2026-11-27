@@ -302,7 +302,7 @@ fn discover_runtime(language: EvalLanguage, cwd: &Path) -> RebarResult<PathBuf> 
                 return Ok(path);
             }
             Err(RebarError::Unavailable(
-                "Python 3 is required for `eval` with `language: \"py\"`. Install Python 3.9+ (or create a `.venv` in the workspace) and run `agy-rebar doctor` to verify."
+                "Python 3 is required for `eval` with `language: \"py\"`. Install Python 3.9+ (or create a `.venv` in the workspace) and run `rebar doctor` to verify."
                     .to_string(),
             ))
         }
@@ -314,7 +314,7 @@ fn discover_runtime(language: EvalLanguage, cwd: &Path) -> RebarResult<PathBuf> 
                 return Ok(path);
             }
             Err(RebarError::Unavailable(
-                "Bun or Node.js is required for `eval` with `language: \"js\"`. Install Bun (https://bun.sh) or Node.js 20+ and run `agy-rebar doctor` to verify."
+                "Bun or Node.js is required for `eval` with `language: \"js\"`. Install Bun (https://bun.sh) or Node.js 20+ and run `rebar doctor` to verify."
                     .to_string(),
             ))
         }

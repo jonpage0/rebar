@@ -6,13 +6,13 @@ use std::process::Command as StdCommand;
 
 use clap::ValueEnum;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use crate::types::{RebarError, RebarResult};
 
-pub const PLUGIN_NAME: &str = "agy-rebar";
-pub const LEGACY_PLUGIN_NAME: &str = "agy-devkit";
+pub const PLUGIN_NAME: &str = "rebar";
+pub const LEGACY_PLUGIN_NAMES: &[&str] = &["agy-rebar", "agy-devkit"];
 
 const EMBEDDED_PLUGIN_JSON: &str = include_str!("../packaging/plugin.json");
 const EMBEDDED_MCP_CONFIG_JSON: &str = include_str!("../packaging/mcp_config.json");
@@ -21,17 +21,26 @@ const EMBEDDED_RULES_AGENTS_MD: &str = include_str!("../packaging/rules/AGENTS.m
 const EMBEDDED_README_MD: &str = include_str!("../packaging/README.md");
 const EMBEDDED_LOGO_SVG: &str = include_str!("../packaging/assets/logo.svg");
 
+#[cfg(windows)]
+const BINARY_FILENAME: &str = "rebar.exe";
+#[cfg(not(windows))]
+const BINARY_FILENAME: &str = "rebar";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TargetFilter {
-    /// Auto-detect installed Antigravity CLI/App and T3 Code profiles.
+    /// Auto-detect installed Antigravity, T3 Code, Claude Code, and Codex profiles.
     Auto,
-    /// Install into stock Antigravity (~/.gemini/config) plus every detected T3 Code profile.
+    /// Target Antigravity, T3 Code, Claude Code, and Codex (initializing missing defaults).
     All,
     /// Target only stock Antigravity (~/.gemini/config).
     Antigravity,
     /// Target only T3 Code Antigravity provider profiles (~/.t3/userdata/providers/antigravity/*/config).
     T3,
+    /// Target only Claude Code (~/.claude.json and detected ~/.claude-*/.claude.json profiles).
+    Claude,
+    /// Target only OpenAI Codex CLI (~/.codex/config.toml).
+    Codex,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -39,38 +48,80 @@ pub enum TargetFilter {
 pub enum TargetKind {
     Antigravity,
     T3,
+    Claude,
+    Codex,
     Custom,
+}
+
+impl TargetKind {
+    pub fn is_antigravity_plugin(self) -> bool {
+        matches!(self, Self::Antigravity | Self::T3 | Self::Custom)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct InstallTarget {
     pub kind: TargetKind,
     pub label: String,
+    /// For Antigravity/T3/Custom: the `config` directory. For Claude/Codex: the parent dir of the config file.
     pub config_dir: PathBuf,
+    /// For Antigravity/T3/Custom: `config/plugins/rebar`. For Claude/Codex: the config file (`~/.claude.json` or `config.toml`).
     pub plugin_dir: PathBuf,
 }
 
 #[derive(Debug, Clone)]
 pub struct DiscoveryRoots {
+    pub home_dir: Option<PathBuf>,
     pub gemini_home: Option<PathBuf>,
     pub t3_userdata: Option<PathBuf>,
+    pub claude_config_dir: Option<PathBuf>,
+    pub codex_home: Option<PathBuf>,
+    pub user_bin_dir: Option<PathBuf>,
 }
 
 impl DiscoveryRoots {
     pub fn from_env() -> Self {
-        let home = dirs::home_dir();
+        let home_dir = dirs::home_dir();
         let gemini_home = std::env::var_os("GEMINI_CONFIG_DIR")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .or_else(|| home.as_ref().map(|h| h.join(".gemini")));
+            .or_else(|| home_dir.as_ref().map(|h| h.join(".gemini")));
         let t3_userdata = std::env::var_os("T3_USERDATA_DIR")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .or_else(|| home.as_ref().map(|h| h.join(".t3").join("userdata")));
+            .or_else(|| home_dir.as_ref().map(|h| h.join(".t3").join("userdata")));
+        let claude_config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let codex_home = std::env::var_os("CODEX_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home_dir.as_ref().map(|h| h.join(".codex")));
+        let user_bin_dir = std::env::var_os("REBAR_BIN_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| default_user_bin_dir(home_dir.as_deref()));
         Self {
+            home_dir,
             gemini_home,
             t3_userdata,
+            claude_config_dir,
+            codex_home,
+            user_bin_dir,
         }
+    }
+}
+
+fn default_user_bin_dir(home: Option<&Path>) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        dirs::data_local_dir()
+            .map(|d| d.join(PLUGIN_NAME).join("bin"))
+            .or_else(|| home.map(|h| h.join(".local").join("bin")))
+    }
+    #[cfg(not(windows))]
+    {
+        home.map(|h| h.join(".local").join("bin"))
     }
 }
 
@@ -99,7 +150,7 @@ pub struct ProfileStatus {
     pub plugin_dir: String,
     pub plugin_installed: bool,
     pub plugin_disabled_in_config: bool,
-    pub legacy_devkit_plugin: bool,
+    pub legacy_plugins: Vec<String>,
     pub legacy_mcp_entry: bool,
     pub legacy_agents_symlink: Option<String>,
 }
@@ -113,7 +164,7 @@ pub struct TargetInstallOutcome {
     pub action: String,
     pub binary_mode: String,
     pub validated: Option<bool>,
-    pub cleaned_legacy_plugin: bool,
+    pub cleaned_legacy_plugins: Vec<String>,
     pub cleaned_legacy_mcp: bool,
     pub cleaned_legacy_agents_symlink: bool,
     pub warnings: Vec<String>,
@@ -123,6 +174,8 @@ pub struct TargetInstallOutcome {
 pub struct InstallReport {
     pub version: String,
     pub source_binary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed_binary: Option<String>,
     pub dry_run: bool,
     pub targets: Vec<TargetInstallOutcome>,
 }
@@ -176,7 +229,7 @@ fn is_t3_antigravity_profile(dir: &Path) -> bool {
         || dir.join("antigravity-cli").is_dir()
 }
 
-/// Discover Antigravity CLI/App and T3 Code Antigravity provider config directories.
+/// Discover Antigravity, T3 Code, Claude Code, and Codex configuration targets.
 pub fn discover_targets(
     roots: &DiscoveryRoots,
     filter: TargetFilter,
@@ -185,20 +238,20 @@ pub fn discover_targets(
     let mut targets = Vec::new();
     let mut seen = BTreeSet::new();
 
-    let mut push_unique = |kind: TargetKind, label: String, config_dir: PathBuf| {
-        let key = dedup_key(&config_dir);
-        if seen.insert(key) {
-            let plugin_dir = config_dir.join("plugins").join(PLUGIN_NAME);
-            targets.push(InstallTarget {
-                kind,
-                label,
-                config_dir,
-                plugin_dir,
-            });
-        }
-    };
+    let mut push_unique =
+        |kind: TargetKind, label: String, config_dir: PathBuf, plugin_dir: PathBuf| {
+            let key = (kind.is_antigravity_plugin(), dedup_key(&plugin_dir));
+            if seen.insert(key) {
+                targets.push(InstallTarget {
+                    kind,
+                    label,
+                    config_dir,
+                    plugin_dir,
+                });
+            }
+        };
 
-    // Custom profiles always apply first when explicitly requested.
+    // Custom Antigravity config profiles always apply first when explicitly requested.
     for profile in custom_profiles {
         let resolved = if profile.is_absolute() {
             profile.clone()
@@ -208,7 +261,8 @@ pub fn discover_targets(
                 .unwrap_or_else(|_| profile.clone())
         };
         let label = format!("custom ({})", resolved.display());
-        push_unique(TargetKind::Custom, label, resolved);
+        let plugin_dir = resolved.join("plugins").join(PLUGIN_NAME);
+        push_unique(TargetKind::Custom, label, resolved, plugin_dir);
     }
 
     // If the user explicitly passed `--profile` with default `--target auto`,
@@ -225,16 +279,26 @@ pub fn discover_targets(
         filter,
         TargetFilter::Auto | TargetFilter::All | TargetFilter::T3
     );
+    let include_claude = matches!(
+        filter,
+        TargetFilter::Auto | TargetFilter::All | TargetFilter::Claude
+    );
+    let include_codex = matches!(
+        filter,
+        TargetFilter::Auto | TargetFilter::All | TargetFilter::Codex
+    );
 
     if include_antigravity {
         if let Some(ref gemini_home) = roots.gemini_home {
             let config_dir = gemini_home.join("config");
             let detected = gemini_home.is_dir() || config_dir.is_dir();
             if detected || filter != TargetFilter::Auto {
+                let plugin_dir = config_dir.join("plugins").join(PLUGIN_NAME);
                 push_unique(
                     TargetKind::Antigravity,
                     "antigravity (~/.gemini/config)".to_string(),
                     config_dir,
+                    plugin_dir,
                 );
             }
         }
@@ -257,8 +321,82 @@ pub fn discover_targets(
                         .and_then(|n| n.to_str())
                         .unwrap_or("profile");
                     let label = format!("t3-code ({})", short_profile_id(name));
-                    push_unique(TargetKind::T3, label, profile_dir.join("config"));
+                    let config_dir = profile_dir.join("config");
+                    let plugin_dir = config_dir.join("plugins").join(PLUGIN_NAME);
+                    push_unique(TargetKind::T3, label, config_dir, plugin_dir);
                 }
+            }
+        }
+    }
+
+    if include_claude {
+        if let Some(ref claude_dir) = roots.claude_config_dir {
+            let claude_json = claude_dir.join(".claude.json");
+            let detected = claude_dir.is_dir() || claude_json.is_file();
+            if detected || filter != TargetFilter::Auto {
+                push_unique(
+                    TargetKind::Claude,
+                    format!("claude-code ({})", claude_dir.display()),
+                    claude_dir.clone(),
+                    claude_json,
+                );
+            }
+        } else if let Some(ref home) = roots.home_dir {
+            let default_json = home.join(".claude.json");
+            let default_dir = home.join(".claude");
+            let detected = default_json.is_file() || default_dir.is_dir();
+            if detected || filter != TargetFilter::Auto {
+                push_unique(
+                    TargetKind::Claude,
+                    "claude-code (~/.claude.json)".to_string(),
+                    home.clone(),
+                    default_json,
+                );
+            }
+
+            // Detect alternate CLAUDE_CONFIG_DIR profiles (`~/.claude-*` containing `.claude.json`).
+            if let Ok(entries) = fs::read_dir(home) {
+                let mut alt_dirs: Vec<PathBuf> = entries
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_dir()
+                            && p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.starts_with(".claude-"))
+                            && p.join(".claude.json").is_file()
+                    })
+                    .collect();
+                alt_dirs.sort();
+
+                for dir in alt_dirs {
+                    let name = dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(".claude-profile");
+                    let json_path = dir.join(".claude.json");
+                    push_unique(
+                        TargetKind::Claude,
+                        format!("claude-code (~/{name})"),
+                        dir,
+                        json_path,
+                    );
+                }
+            }
+        }
+    }
+
+    if include_codex {
+        if let Some(ref codex_home) = roots.codex_home {
+            let config_toml = codex_home.join("config.toml");
+            let detected = codex_home.is_dir() || config_toml.is_file();
+            if detected || filter != TargetFilter::Auto {
+                push_unique(
+                    TargetKind::Codex,
+                    "codex (~/.codex/config.toml)".to_string(),
+                    codex_home.clone(),
+                    config_toml,
+                );
             }
         }
     }
@@ -278,12 +416,19 @@ fn has_legacy_mcp_entry(config_dir: &Path) -> bool {
     doc.get("mcpServers")
         .and_then(Value::as_object)
         .is_some_and(|servers| {
-            servers.contains_key(PLUGIN_NAME) || servers.contains_key(LEGACY_PLUGIN_NAME)
+            servers.contains_key(PLUGIN_NAME)
+                || LEGACY_PLUGIN_NAMES
+                    .iter()
+                    .any(|legacy| servers.contains_key(*legacy))
         })
 }
 
-fn has_legacy_devkit_plugin(config_dir: &Path) -> bool {
-    config_dir.join("plugins").join(LEGACY_PLUGIN_NAME).exists()
+fn find_legacy_plugin_dirs(config_dir: &Path) -> Vec<String> {
+    LEGACY_PLUGIN_NAMES
+        .iter()
+        .filter(|name| config_dir.join("plugins").join(name).exists())
+        .map(|name| (*name).to_string())
+        .collect()
 }
 
 fn is_plugin_disabled_in_config(config_dir: &Path) -> bool {
@@ -300,7 +445,8 @@ fn is_plugin_disabled_in_config(config_dir: &Path) -> bool {
 }
 
 /// Detect whether `<profile_root>/AGENTS.md` is a symlink pointing (directly or
-/// transitively) to a legacy `agy-devkit/rules/devkit.md` or `agy-rebar/rules/rebar.md` file.
+/// transitively) to a legacy `agy-devkit/rules/devkit.md`, `agy-rebar/rules/rebar.md`,
+/// or `rebar/rules/rebar.md` file.
 fn find_legacy_agents_symlink(config_dir: &Path) -> Option<PathBuf> {
     let profile_root = config_dir.parent()?;
     let agents_md = profile_root.join("AGENTS.md");
@@ -312,36 +458,89 @@ fn find_legacy_agents_symlink(config_dir: &Path) -> Option<PathBuf> {
     let direct_target = fs::read_link(&agents_md).ok()?;
     let resolved = fs::canonicalize(&agents_md).unwrap_or(direct_target);
     let rendered = resolved.to_string_lossy();
-    if (rendered.contains("agy-devkit") && rendered.ends_with("rules/devkit.md"))
+    let is_legacy = (rendered.contains("agy-devkit") && rendered.ends_with("rules/devkit.md"))
         || (rendered.contains("agy-rebar") && rendered.ends_with("rules/rebar.md"))
-    {
+        || (rendered.contains("rebar") && rendered.ends_with("rules/rebar.md"));
+    if is_legacy {
         Some(agents_md)
     } else {
         None
     }
 }
 
-/// Inspect all detected Antigravity and T3 Code profiles (used by `agy-rebar doctor`).
+fn has_claude_mcp_entry(claude_json: &Path, server_name: &str) -> bool {
+    let Some(doc) = read_json_file(claude_json) else {
+        return false;
+    };
+    doc.get("mcpServers")
+        .and_then(Value::as_object)
+        .is_some_and(|servers| servers.contains_key(server_name))
+}
+
+fn has_claude_legacy_entries(claude_json: &Path) -> bool {
+    LEGACY_PLUGIN_NAMES
+        .iter()
+        .any(|legacy| has_claude_mcp_entry(claude_json, legacy))
+}
+
+/// Inspect all detected Antigravity, T3 Code, Claude Code, and Codex profiles (used by `rebar doctor`).
 pub fn inspect_profiles(roots: &DiscoveryRoots) -> Vec<ProfileStatus> {
     discover_targets(roots, TargetFilter::Auto, &[])
         .into_iter()
-        .map(|target| {
-            let plugin_installed = target.plugin_dir.join("plugin.json").is_file();
-            let plugin_disabled_in_config = is_plugin_disabled_in_config(&target.config_dir);
-            let legacy_devkit_plugin = has_legacy_devkit_plugin(&target.config_dir);
-            let legacy_mcp_entry = has_legacy_mcp_entry(&target.config_dir);
-            let legacy_agents_symlink = find_legacy_agents_symlink(&target.config_dir)
-                .map(|p| p.display().to_string());
-            ProfileStatus {
-                kind: target.kind,
-                label: target.label,
-                config_dir: target.config_dir.display().to_string(),
-                plugin_dir: target.plugin_dir.display().to_string(),
-                plugin_installed,
-                plugin_disabled_in_config,
-                legacy_devkit_plugin,
-                legacy_mcp_entry,
-                legacy_agents_symlink,
+        .map(|target| match target.kind {
+            TargetKind::Antigravity | TargetKind::T3 | TargetKind::Custom => {
+                let plugin_installed = target.plugin_dir.join("plugin.json").is_file();
+                let plugin_disabled_in_config = is_plugin_disabled_in_config(&target.config_dir);
+                let legacy_plugins = find_legacy_plugin_dirs(&target.config_dir);
+                let legacy_mcp_entry = has_legacy_mcp_entry(&target.config_dir);
+                let legacy_agents_symlink = find_legacy_agents_symlink(&target.config_dir)
+                    .map(|p| p.display().to_string());
+                ProfileStatus {
+                    kind: target.kind,
+                    label: target.label,
+                    config_dir: target.config_dir.display().to_string(),
+                    plugin_dir: target.plugin_dir.display().to_string(),
+                    plugin_installed,
+                    plugin_disabled_in_config,
+                    legacy_plugins,
+                    legacy_mcp_entry,
+                    legacy_agents_symlink,
+                }
+            }
+            TargetKind::Claude => {
+                let plugin_installed = has_claude_mcp_entry(&target.plugin_dir, PLUGIN_NAME);
+                let legacy_mcp_entry = has_claude_legacy_entries(&target.plugin_dir);
+                ProfileStatus {
+                    kind: target.kind,
+                    label: target.label,
+                    config_dir: target.config_dir.display().to_string(),
+                    plugin_dir: target.plugin_dir.display().to_string(),
+                    plugin_installed,
+                    plugin_disabled_in_config: false,
+                    legacy_plugins: Vec::new(),
+                    legacy_mcp_entry,
+                    legacy_agents_symlink: None,
+                }
+            }
+            TargetKind::Codex => {
+                let content = fs::read_to_string(&target.plugin_dir).unwrap_or_default();
+                let plugin_installed = has_codex_mcp_server(&content, PLUGIN_NAME);
+                let plugin_disabled_in_config =
+                    is_codex_mcp_server_disabled(&content, PLUGIN_NAME);
+                let legacy_mcp_entry = LEGACY_PLUGIN_NAMES
+                    .iter()
+                    .any(|legacy| has_codex_mcp_server(&content, legacy));
+                ProfileStatus {
+                    kind: target.kind,
+                    label: target.label,
+                    config_dir: target.config_dir.display().to_string(),
+                    plugin_dir: target.plugin_dir.display().to_string(),
+                    plugin_installed,
+                    plugin_disabled_in_config,
+                    legacy_plugins: Vec::new(),
+                    legacy_mcp_entry,
+                    legacy_agents_symlink: None,
+                }
             }
         })
         .collect()
@@ -377,7 +576,8 @@ fn write_atomic_text(path: &Path, contents: &str) -> RebarResult<()> {
     let parent = path
         .parent()
         .ok_or_else(|| RebarError::InvalidInput(format!("Invalid file path: {}", path.display())))?;
-    let tmp = parent.join(format!(".agy-rebar-tmp-{}", Uuid::new_v4().simple()));
+    fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!(".rebar-tmp-{}", Uuid::new_v4().simple()));
     let existing_perms = fs::metadata(path).ok().map(|m| m.permissions());
 
     let write_res = (|| -> RebarResult<()> {
@@ -395,6 +595,51 @@ fn write_atomic_text(path: &Path, contents: &str) -> RebarResult<()> {
     write_res
 }
 
+fn install_shared_binary(
+    source_binary: &Path,
+    dest_binary: &Path,
+    symlink: bool,
+    dry_run: bool,
+) -> RebarResult<PathBuf> {
+    let canonical_source =
+        fs::canonicalize(source_binary).unwrap_or_else(|_| source_binary.to_path_buf());
+    let same_path = dedup_key(dest_binary) == dedup_key(&canonical_source);
+
+    if symlink && same_path {
+        return Err(RebarError::InvalidInput(format!(
+            "Cannot use --symlink when running directly from the target binary ({}).",
+            dest_binary.display()
+        )));
+    }
+
+    if dry_run || same_path {
+        return Ok(dest_binary.to_path_buf());
+    }
+
+    let parent = dest_binary.parent().ok_or_else(|| {
+        RebarError::InvalidInput(format!("Invalid binary path: {}", dest_binary.display()))
+    })?;
+    fs::create_dir_all(parent)?;
+
+    let tmp = parent.join(format!(".rebar-bin-{}", Uuid::new_v4().simple()));
+    let stage_res = (|| -> RebarResult<()> {
+        if symlink {
+            create_binary_symlink(&canonical_source, &tmp)?;
+        } else {
+            fs::copy(&canonical_source, &tmp)?;
+            set_executable(&tmp)?;
+        }
+        fs::rename(&tmp, dest_binary)?;
+        Ok(())
+    })();
+
+    if stage_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    stage_res?;
+    Ok(dest_binary.to_path_buf())
+}
+
 fn remove_legacy_mcp_entry(config_dir: &Path) -> RebarResult<bool> {
     let mcp_path = config_dir.join("mcp_config.json");
     let raw = match fs::read_to_string(&mcp_path) {
@@ -408,9 +653,13 @@ fn remove_legacy_mcp_entry(config_dir: &Path) -> RebarResult<bool> {
         .get_mut("mcpServers")
         .and_then(Value::as_object_mut)
         .is_some_and(|servers| {
-            let removed_current = servers.remove(PLUGIN_NAME).is_some();
-            let removed_legacy = servers.remove(LEGACY_PLUGIN_NAME).is_some();
-            removed_current || removed_legacy
+            let mut any = servers.remove(PLUGIN_NAME).is_some();
+            for legacy in LEGACY_PLUGIN_NAMES {
+                if servers.remove(*legacy).is_some() {
+                    any = true;
+                }
+            }
+            any
         });
 
     if !removed {
@@ -421,6 +670,382 @@ fn remove_legacy_mcp_entry(config_dir: &Path) -> RebarResult<bool> {
     rendered.push('\n');
     write_atomic_text(&mcp_path, &rendered)?;
     Ok(true)
+}
+
+fn upsert_claude_mcp_entry(
+    claude_json: &Path,
+    command_path: &Path,
+    clean_legacy: bool,
+) -> RebarResult<(bool, bool)> {
+    let mut doc: Value = match fs::read_to_string(claude_json) {
+        Ok(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw).map_err(|err| {
+            RebarError::InvalidInput(format!(
+                "Failed to parse Claude config {}: {err}",
+                claude_json.display()
+            ))
+        })?,
+        Ok(_) => Value::Object(Map::new()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Value::Object(Map::new()),
+        Err(err) => return Err(err.into()),
+    };
+
+    let root = doc.as_object_mut().ok_or_else(|| {
+        RebarError::InvalidInput(format!(
+            "Claude config {} is not a JSON object.",
+            claude_json.display()
+        ))
+    })?;
+
+    let servers = root
+        .entry("mcpServers".to_string())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| {
+            RebarError::InvalidInput(format!(
+                "Claude config {} has a non-object `mcpServers` field.",
+                claude_json.display()
+            ))
+        })?;
+
+    let existed = servers.contains_key(PLUGIN_NAME);
+    servers.insert(
+        PLUGIN_NAME.to_string(),
+        json!({
+            "type": "stdio",
+            "command": command_path.display().to_string(),
+            "args": []
+        }),
+    );
+
+    let mut cleaned_legacy = false;
+    if clean_legacy {
+        for legacy in LEGACY_PLUGIN_NAMES {
+            if servers.remove(*legacy).is_some() {
+                cleaned_legacy = true;
+            }
+        }
+    }
+
+    let mut rendered = serde_json::to_string_pretty(&doc)?;
+    rendered.push('\n');
+    write_atomic_text(claude_json, &rendered)?;
+    Ok((existed, cleaned_legacy))
+}
+
+fn remove_claude_mcp_entry(claude_json: &Path) -> RebarResult<bool> {
+    let raw = match fs::read_to_string(claude_json) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    if raw.trim().is_empty() {
+        return Ok(false);
+    }
+
+    let mut doc: Value = serde_json::from_str(&raw)?;
+    let removed = doc
+        .get_mut("mcpServers")
+        .and_then(Value::as_object_mut)
+        .and_then(|servers| servers.remove(PLUGIN_NAME))
+        .is_some();
+
+    if !removed {
+        return Ok(false);
+    }
+
+    let mut rendered = serde_json::to_string_pretty(&doc)?;
+    rendered.push('\n');
+    write_atomic_text(claude_json, &rendered)?;
+    Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// Surgical, comment-preserving TOML editing for Codex `~/.codex/config.toml`
+// ---------------------------------------------------------------------------
+
+fn parse_toml_table_header(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('[') || trimmed.starts_with("[[") {
+        return None;
+    }
+    let rest = &trimmed[1..];
+    // Find closing bracket outside of quotes.
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in rest.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                ']' => {
+                    let after = rest[idx + 1..].trim();
+                    if after.is_empty() || after.starts_with('#') {
+                        return Some(rest[..idx].trim());
+                    }
+                    return None;
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn split_toml_key_path(header: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+
+    for ch in header.chars() {
+        if in_double {
+            if escaped {
+                current.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            } else {
+                current.push(ch);
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '.' => {
+                    parts.push(current.trim().to_string());
+                    current.clear();
+                }
+                _ => current.push(ch),
+            }
+        }
+    }
+    if !current.trim().is_empty() || !parts.is_empty() {
+        parts.push(current.trim().to_string());
+    }
+    parts
+}
+
+fn is_mcp_server_exact_header(header: &str, name: &str) -> bool {
+    let parts = split_toml_key_path(header);
+    parts.len() == 2 && parts[0] == "mcp_servers" && parts[1] == name
+}
+
+fn is_mcp_server_any_header(header: &str, name: &str) -> bool {
+    let parts = split_toml_key_path(header);
+    parts.len() >= 2 && parts[0] == "mcp_servers" && parts[1] == name
+}
+
+fn toml_quote_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn toml_key_name(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
+        return None;
+    }
+    let (lhs, _) = trimmed.split_once('=')?;
+    Some(lhs.trim().trim_matches('"').trim_matches('\''))
+}
+
+pub fn has_codex_mcp_server(content: &str, name: &str) -> bool {
+    content
+        .lines()
+        .filter_map(parse_toml_table_header)
+        .any(|header| is_mcp_server_exact_header(header, name))
+}
+
+fn is_codex_mcp_server_disabled(content: &str, name: &str) -> bool {
+    let mut in_target = false;
+    for line in content.lines() {
+        if let Some(header) = parse_toml_table_header(line) {
+            in_target = is_mcp_server_exact_header(header, name);
+            continue;
+        }
+        if in_target && toml_key_name(line) == Some("enabled") {
+            if let Some((_, rhs)) = line.split_once('=') {
+                let value = rhs.split('#').next().unwrap_or("").trim();
+                return value == "false";
+            }
+        }
+    }
+    false
+}
+
+/// Remove `[mcp_servers.<name>]` and any `[mcp_servers.<name>.*]` subtables while
+/// preserving every unrelated line and comment verbatim.
+pub fn remove_codex_mcp_server(content: &str, name: &str) -> (String, bool) {
+    let mut out_lines: Vec<&str> = Vec::new();
+    let mut skipping = false;
+    let mut removed = false;
+
+    for line in content.lines() {
+        if let Some(header) = parse_toml_table_header(line) {
+            if is_mcp_server_any_header(header, name) {
+                skipping = true;
+                removed = true;
+                // Trim a single blank separator line immediately preceding the removed section.
+                if out_lines.last().is_some_and(|prev| prev.trim().is_empty()) {
+                    out_lines.pop();
+                }
+                continue;
+            }
+            skipping = false;
+        }
+        if !skipping {
+            out_lines.push(line);
+        }
+    }
+
+    if !removed {
+        return (content.to_string(), false);
+    }
+
+    while out_lines.last().is_some_and(|l| l.trim().is_empty()) {
+        out_lines.pop();
+    }
+    let mut rendered = out_lines.join("\n");
+    if !rendered.is_empty() {
+        rendered.push('\n');
+    }
+    (rendered, true)
+}
+
+/// Upsert `[mcp_servers.<name>]` with `command` and `args = []` in-place when present
+/// (preserving extra keys like `tool_timeout_sec` and `[mcp_servers.<name>.env]`), or
+/// append cleanly at EOF when absent.
+pub fn upsert_codex_mcp_server(content: &str, name: &str, command: &str) -> (String, bool) {
+    let cmd_line = format!("command = {}", toml_quote_string(command));
+    let args_line = "args = []".to_string();
+
+    if !has_codex_mcp_server(content, name) {
+        let mut rendered = content.to_string();
+        if !rendered.is_empty() {
+            if !rendered.ends_with('\n') {
+                rendered.push('\n');
+            }
+            if !rendered.ends_with("\n\n") {
+                rendered.push('\n');
+            }
+        }
+        let header = if name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            format!("[mcp_servers.{name}]")
+        } else {
+            format!("[mcp_servers.{}]", toml_quote_string(name))
+        };
+        let _ = writeln!(rendered, "{header}");
+        let _ = writeln!(rendered, "{cmd_line}");
+        let _ = writeln!(rendered, "{args_line}");
+        return (rendered, false);
+    }
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_target = false;
+    let mut wrote_cmd = false;
+    let mut wrote_args = false;
+
+    for line in content.lines() {
+        if let Some(header) = parse_toml_table_header(line) {
+            if in_target {
+                let trailing_blank = out_lines.last().is_some_and(|l| l.trim().is_empty());
+                let saved_blank = if trailing_blank {
+                    out_lines.pop()
+                } else {
+                    None
+                };
+                if !wrote_cmd {
+                    out_lines.push(cmd_line.clone());
+                }
+                if !wrote_args {
+                    out_lines.push(args_line.clone());
+                }
+                if let Some(blank) = saved_blank {
+                    out_lines.push(blank);
+                }
+            }
+            in_target = is_mcp_server_exact_header(header, name);
+            if in_target {
+                wrote_cmd = false;
+                wrote_args = false;
+            }
+            out_lines.push(line.to_string());
+            continue;
+        }
+
+        if in_target {
+            match toml_key_name(line) {
+                Some("command") => {
+                    if !wrote_cmd {
+                        out_lines.push(cmd_line.clone());
+                        wrote_cmd = true;
+                    }
+                    continue;
+                }
+                Some("args") => {
+                    if !wrote_args {
+                        out_lines.push(args_line.clone());
+                        wrote_args = true;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out_lines.push(line.to_string());
+    }
+
+    if in_target {
+        if !wrote_cmd {
+            out_lines.push(cmd_line);
+        }
+        if !wrote_args {
+            out_lines.push(args_line);
+        }
+    }
+
+    let mut rendered = out_lines.join("\n");
+    if !rendered.is_empty() {
+        rendered.push('\n');
+    }
+    (rendered, true)
 }
 
 fn validate_with_agy(plugin_dir: &Path) -> Option<Result<(), String>> {
@@ -448,14 +1073,15 @@ fn validate_with_agy(plugin_dir: &Path) -> Option<Result<(), String>> {
     }
 }
 
-fn install_single_target(
+fn install_antigravity_target(
     target: &InstallTarget,
     source_binary: &Path,
     options: &InstallOptions,
     legacy_agents: Option<PathBuf>,
 ) -> RebarResult<TargetInstallOutcome> {
-    let canonical_source = fs::canonicalize(source_binary).unwrap_or_else(|_| source_binary.to_path_buf());
-    let dest_binary_final = target.plugin_dir.join("bin").join(PLUGIN_NAME);
+    let canonical_source =
+        fs::canonicalize(source_binary).unwrap_or_else(|_| source_binary.to_path_buf());
+    let dest_binary_final = target.plugin_dir.join("bin").join(BINARY_FILENAME);
 
     if options.symlink {
         let final_norm = dedup_key(&dest_binary_final);
@@ -468,7 +1094,7 @@ fn install_single_target(
     }
 
     let existed = target.plugin_dir.exists();
-    let legacy_devkit_plugin = has_legacy_devkit_plugin(&target.config_dir);
+    let legacy_plugins = find_legacy_plugin_dirs(&target.config_dir);
     let legacy_mcp = has_legacy_mcp_entry(&target.config_dir);
     let disabled_in_config = is_plugin_disabled_in_config(&target.config_dir);
 
@@ -487,11 +1113,13 @@ fn install_single_target(
     };
 
     if options.dry_run {
-        if legacy_devkit_plugin && !options.clean_legacy {
-            warnings.push(format!(
-                "Legacy `{LEGACY_PLUGIN_NAME}` plugin detected at {}/plugins/{LEGACY_PLUGIN_NAME} (pass --clean-legacy to remove it and avoid duplicate servers).",
-                target.config_dir.display()
-            ));
+        if !legacy_plugins.is_empty() && !options.clean_legacy {
+            for legacy in &legacy_plugins {
+                warnings.push(format!(
+                    "Legacy `{legacy}` plugin detected at {}/plugins/{legacy} (pass --clean-legacy to remove it and avoid duplicate servers).",
+                    target.config_dir.display()
+                ));
+            }
         }
         if legacy_mcp && !options.clean_legacy {
             warnings.push(format!(
@@ -520,7 +1148,11 @@ fn install_single_target(
             },
             binary_mode,
             validated: None,
-            cleaned_legacy_plugin: legacy_devkit_plugin && options.clean_legacy,
+            cleaned_legacy_plugins: if options.clean_legacy {
+                legacy_plugins
+            } else {
+                Vec::new()
+            },
             cleaned_legacy_mcp: legacy_mcp && options.clean_legacy,
             cleaned_legacy_agents_symlink: legacy_agents.is_some() && options.clean_legacy,
             warnings,
@@ -546,7 +1178,7 @@ fn install_single_target(
         fs::write(&launch_path, EMBEDDED_LAUNCH_SH)?;
         set_executable(&launch_path)?;
 
-        let staged_bin = stage_dir.join("bin").join(PLUGIN_NAME);
+        let staged_bin = stage_dir.join("bin").join(BINARY_FILENAME);
         if options.symlink {
             create_binary_symlink(&canonical_source, &staged_bin)?;
         } else {
@@ -562,7 +1194,8 @@ fn install_single_target(
     }
 
     let backup_dir = if existed {
-        let backup = plugins_dir.join(format!(".{PLUGIN_NAME}-backup-{}", Uuid::new_v4().simple()));
+        let backup =
+            plugins_dir.join(format!(".{PLUGIN_NAME}-backup-{}", Uuid::new_v4().simple()));
         if let Err(err) = fs::rename(&target.plugin_dir, &backup) {
             let _ = fs::remove_dir_all(&stage_dir);
             return Err(err.into());
@@ -584,16 +1217,16 @@ fn install_single_target(
         let _ = fs::remove_dir_all(backup);
     }
 
-    let mut cleaned_legacy_plugin = false;
-    if legacy_devkit_plugin {
-        let legacy_plugin_dir = target.config_dir.join("plugins").join(LEGACY_PLUGIN_NAME);
+    let mut cleaned_legacy_plugins = Vec::new();
+    for legacy in legacy_plugins {
+        let legacy_dir = target.config_dir.join("plugins").join(&legacy);
         if options.clean_legacy {
-            fs::remove_dir_all(&legacy_plugin_dir)?;
-            cleaned_legacy_plugin = true;
+            fs::remove_dir_all(&legacy_dir)?;
+            cleaned_legacy_plugins.push(legacy);
         } else {
             warnings.push(format!(
-                "Legacy `{LEGACY_PLUGIN_NAME}` plugin still exists at {} (re-run with --clean-legacy to remove the old plugin directory).",
-                legacy_plugin_dir.display()
+                "Legacy `{legacy}` plugin still exists at {} (re-run with --clean-legacy to remove the old plugin directory).",
+                legacy_dir.display()
             ));
         }
     }
@@ -648,14 +1281,169 @@ fn install_single_target(
         },
         binary_mode,
         validated,
-        cleaned_legacy_plugin,
+        cleaned_legacy_plugins,
         cleaned_legacy_mcp,
         cleaned_legacy_agents_symlink,
         warnings,
     })
 }
 
-/// Install the standalone `agy-rebar` Antigravity plugin into all selected/detected profiles.
+fn install_claude_target(
+    target: &InstallTarget,
+    shared_binary: &Path,
+    options: &InstallOptions,
+) -> RebarResult<TargetInstallOutcome> {
+    let existed = has_claude_mcp_entry(&target.plugin_dir, PLUGIN_NAME);
+    let legacy_mcp = has_claude_legacy_entries(&target.plugin_dir);
+    let mut warnings = Vec::new();
+
+    if options.dry_run {
+        if legacy_mcp && !options.clean_legacy {
+            warnings.push(format!(
+                "Legacy `agy-devkit`/`agy-rebar` MCP entry detected in {} (pass --clean-legacy to remove it).",
+                target.plugin_dir.display()
+            ));
+        }
+        return Ok(TargetInstallOutcome {
+            kind: target.kind,
+            label: target.label.clone(),
+            config_dir: target.config_dir.display().to_string(),
+            plugin_dir: target.plugin_dir.display().to_string(),
+            action: if existed {
+                "would update".to_string()
+            } else {
+                "would install".to_string()
+            },
+            binary_mode: "mcp".to_string(),
+            validated: None,
+            cleaned_legacy_plugins: Vec::new(),
+            cleaned_legacy_mcp: legacy_mcp && options.clean_legacy,
+            cleaned_legacy_agents_symlink: false,
+            warnings,
+        });
+    }
+
+    let (was_present, cleaned_legacy_mcp) =
+        upsert_claude_mcp_entry(&target.plugin_dir, shared_binary, options.clean_legacy)?;
+
+    if legacy_mcp && !options.clean_legacy {
+        warnings.push(format!(
+            "Legacy `agy-devkit`/`agy-rebar` MCP entry still exists in {} (re-run with --clean-legacy to remove it).",
+            target.plugin_dir.display()
+        ));
+    }
+
+    Ok(TargetInstallOutcome {
+        kind: target.kind,
+        label: target.label.clone(),
+        config_dir: target.config_dir.display().to_string(),
+        plugin_dir: target.plugin_dir.display().to_string(),
+        action: if was_present {
+            "updated".to_string()
+        } else {
+            "installed".to_string()
+        },
+        binary_mode: "mcp".to_string(),
+        validated: None,
+        cleaned_legacy_plugins: Vec::new(),
+        cleaned_legacy_mcp,
+        cleaned_legacy_agents_symlink: false,
+        warnings,
+    })
+}
+
+fn install_codex_target(
+    target: &InstallTarget,
+    shared_binary: &Path,
+    options: &InstallOptions,
+) -> RebarResult<TargetInstallOutcome> {
+    let content = match fs::read_to_string(&target.plugin_dir) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err.into()),
+    };
+
+    let existed = has_codex_mcp_server(&content, PLUGIN_NAME);
+    let disabled = is_codex_mcp_server_disabled(&content, PLUGIN_NAME);
+    let legacy_mcp = LEGACY_PLUGIN_NAMES
+        .iter()
+        .any(|legacy| has_codex_mcp_server(&content, legacy));
+    let mut warnings = Vec::new();
+
+    if disabled {
+        warnings.push(format!(
+            "`[mcp_servers.{PLUGIN_NAME}]` has `enabled = false` in {} (set `enabled = true` to enable it).",
+            target.plugin_dir.display()
+        ));
+    }
+
+    if options.dry_run {
+        if legacy_mcp && !options.clean_legacy {
+            warnings.push(format!(
+                "Legacy `[mcp_servers.agy-*]` entry detected in {} (pass --clean-legacy to remove it).",
+                target.plugin_dir.display()
+            ));
+        }
+        return Ok(TargetInstallOutcome {
+            kind: target.kind,
+            label: target.label.clone(),
+            config_dir: target.config_dir.display().to_string(),
+            plugin_dir: target.plugin_dir.display().to_string(),
+            action: if existed {
+                "would update".to_string()
+            } else {
+                "would install".to_string()
+            },
+            binary_mode: "mcp".to_string(),
+            validated: None,
+            cleaned_legacy_plugins: Vec::new(),
+            cleaned_legacy_mcp: legacy_mcp && options.clean_legacy,
+            cleaned_legacy_agents_symlink: false,
+            warnings,
+        });
+    }
+
+    let (mut next, was_present) =
+        upsert_codex_mcp_server(&content, PLUGIN_NAME, &shared_binary.display().to_string());
+
+    let mut cleaned_legacy_mcp = false;
+    if options.clean_legacy {
+        for legacy in LEGACY_PLUGIN_NAMES {
+            let (stripped, removed) = remove_codex_mcp_server(&next, legacy);
+            if removed {
+                next = stripped;
+                cleaned_legacy_mcp = true;
+            }
+        }
+    } else if legacy_mcp {
+        warnings.push(format!(
+            "Legacy `[mcp_servers.agy-*]` entry still exists in {} (re-run with --clean-legacy to remove it).",
+            target.plugin_dir.display()
+        ));
+    }
+
+    write_atomic_text(&target.plugin_dir, &next)?;
+
+    Ok(TargetInstallOutcome {
+        kind: target.kind,
+        label: target.label.clone(),
+        config_dir: target.config_dir.display().to_string(),
+        plugin_dir: target.plugin_dir.display().to_string(),
+        action: if was_present {
+            "updated".to_string()
+        } else {
+            "installed".to_string()
+        },
+        binary_mode: "mcp".to_string(),
+        validated: None,
+        cleaned_legacy_plugins: Vec::new(),
+        cleaned_legacy_mcp,
+        cleaned_legacy_agents_symlink: false,
+        warnings,
+    })
+}
+
+/// Install `rebar` into all selected/detected harnesses (Antigravity, T3 Code, Claude Code, Codex).
 pub fn run_install(
     roots: &DiscoveryRoots,
     source_binary: &Path,
@@ -671,38 +1459,69 @@ pub fn run_install(
     let targets = discover_targets(roots, options.target, &options.profiles);
     if targets.is_empty() {
         return Err(RebarError::NotFound(
-            "No Antigravity or T3 Code profiles were detected. Pass `--target antigravity` to initialize ~/.gemini/config or `--profile <config-dir>` to specify a directory."
+            "No Antigravity, T3 Code, Claude Code, or Codex profiles were detected. Pass `--target <antigravity|t3|claude|codex|all>` or `--profile <config-dir>` to specify a target."
                 .to_string(),
         ));
     }
 
-    // Resolve legacy AGENTS.md symlinks across all targets BEFORE mutating any
-    // profile so chained symlinks (e.g. T3 AGENTS.md -> ~/.gemini/AGENTS.md ->
-    // agy-devkit/rules/devkit.md) are still identified even after the first link is removed.
+    // Install shared `~/.local/bin/rebar` binary when any Claude Code or Codex target is selected.
+    let needs_shared_bin = targets
+        .iter()
+        .any(|t| matches!(t.kind, TargetKind::Claude | TargetKind::Codex));
+    let installed_binary = if needs_shared_bin {
+        let bin_dir = roots.user_bin_dir.as_ref().ok_or_else(|| {
+            RebarError::Internal(
+                "Could not determine user bin directory; set REBAR_BIN_DIR.".to_string(),
+            )
+        })?;
+        let dest_bin = bin_dir.join(BINARY_FILENAME);
+        let path = install_shared_binary(source_binary, &dest_bin, options.symlink, options.dry_run)?;
+        Some(path)
+    } else {
+        None
+    };
+
+    // Resolve legacy AGENTS.md symlinks across all Antigravity/T3 targets BEFORE mutating
+    // any profile so chained symlinks are still identified even after the first link is removed.
     let predetected_agents: Vec<Option<PathBuf>> = targets
         .iter()
-        .map(|target| find_legacy_agents_symlink(&target.config_dir))
+        .map(|target| {
+            if target.kind.is_antigravity_plugin() {
+                find_legacy_agents_symlink(&target.config_dir)
+            } else {
+                None
+            }
+        })
         .collect();
 
     let mut outcomes = Vec::with_capacity(targets.len());
     for (target, legacy_agents) in targets.iter().zip(predetected_agents) {
-        outcomes.push(install_single_target(
-            target,
-            source_binary,
-            options,
-            legacy_agents,
-        )?);
+        let outcome = match target.kind {
+            TargetKind::Antigravity | TargetKind::T3 | TargetKind::Custom => {
+                install_antigravity_target(target, source_binary, options, legacy_agents)?
+            }
+            TargetKind::Claude => {
+                let bin = installed_binary.as_deref().unwrap_or(source_binary);
+                install_claude_target(target, bin, options)?
+            }
+            TargetKind::Codex => {
+                let bin = installed_binary.as_deref().unwrap_or(source_binary);
+                install_codex_target(target, bin, options)?
+            }
+        };
+        outcomes.push(outcome);
     }
 
     Ok(InstallReport {
         version: env!("CARGO_PKG_VERSION").to_string(),
         source_binary: source_binary.display().to_string(),
+        installed_binary: installed_binary.map(|p| p.display().to_string()),
         dry_run: options.dry_run,
         targets: outcomes,
     })
 }
 
-/// Uninstall the `agy-rebar` Antigravity plugin from all selected/detected profiles.
+/// Uninstall `rebar` from all selected/detected harnesses.
 pub fn run_uninstall(
     roots: &DiscoveryRoots,
     options: &UninstallOptions,
@@ -711,14 +1530,47 @@ pub fn run_uninstall(
     let mut outcomes = Vec::with_capacity(targets.len());
 
     for target in &targets {
-        let existed = target.plugin_dir.exists();
-        let action = if !existed {
-            "not installed".to_string()
-        } else if options.dry_run {
-            "would remove".to_string()
-        } else {
-            fs::remove_dir_all(&target.plugin_dir)?;
-            "removed".to_string()
+        let action = match target.kind {
+            TargetKind::Antigravity | TargetKind::T3 | TargetKind::Custom => {
+                if !target.plugin_dir.exists() {
+                    "not installed".to_string()
+                } else if options.dry_run {
+                    "would remove".to_string()
+                } else {
+                    fs::remove_dir_all(&target.plugin_dir)?;
+                    "removed".to_string()
+                }
+            }
+            TargetKind::Claude => {
+                if !has_claude_mcp_entry(&target.plugin_dir, PLUGIN_NAME) {
+                    "not installed".to_string()
+                } else if options.dry_run {
+                    "would remove".to_string()
+                } else {
+                    let removed = remove_claude_mcp_entry(&target.plugin_dir)?;
+                    if removed {
+                        "removed".to_string()
+                    } else {
+                        "not installed".to_string()
+                    }
+                }
+            }
+            TargetKind::Codex => {
+                let content = fs::read_to_string(&target.plugin_dir).unwrap_or_default();
+                if !has_codex_mcp_server(&content, PLUGIN_NAME) {
+                    "not installed".to_string()
+                } else if options.dry_run {
+                    "would remove".to_string()
+                } else {
+                    let (next, removed) = remove_codex_mcp_server(&content, PLUGIN_NAME);
+                    if removed {
+                        write_atomic_text(&target.plugin_dir, &next)?;
+                        "removed".to_string()
+                    } else {
+                        "not installed".to_string()
+                    }
+                }
+            }
         };
 
         outcomes.push(TargetUninstallOutcome {
@@ -738,8 +1590,16 @@ pub fn run_uninstall(
 pub fn format_install_report(report: &InstallReport) -> String {
     let mut out = String::new();
     let mode_note = if report.dry_run { " (dry run)" } else { "" };
-    let _ = writeln!(out, "agy-rebar {} install{mode_note}", report.version);
+    let _ = writeln!(out, "rebar {} install{mode_note}", report.version);
     let _ = writeln!(out, "Source binary: {}", report.source_binary);
+    if let Some(ref installed_bin) = report.installed_binary {
+        let verb = if report.dry_run {
+            "Planned CLI binary"
+        } else {
+            "Installed CLI binary"
+        };
+        let _ = writeln!(out, "{verb}: {installed_bin}");
+    }
     let _ = writeln!(out);
 
     for item in &report.targets {
@@ -753,10 +1613,10 @@ pub fn format_install_report(report: &InstallReport) -> String {
             "  [{}] {} -> {} ({}){}",
             item.action, item.label, item.plugin_dir, item.binary_mode, valid_note
         );
-        if item.cleaned_legacy_plugin {
+        for legacy in &item.cleaned_legacy_plugins {
             let _ = writeln!(
                 out,
-                "    - {} legacy `{LEGACY_PLUGIN_NAME}` plugin from {}/plugins/{LEGACY_PLUGIN_NAME}",
+                "    - {} legacy `{legacy}` plugin from {}/plugins/{legacy}",
                 if report.dry_run {
                     "would remove"
                 } else {
@@ -768,13 +1628,12 @@ pub fn format_install_report(report: &InstallReport) -> String {
         if item.cleaned_legacy_mcp {
             let _ = writeln!(
                 out,
-                "    - {} legacy standalone `mcpServers` entry from {}/mcp_config.json",
+                "    - {} legacy MCP entry",
                 if report.dry_run {
                     "would remove"
                 } else {
                     "removed"
-                },
-                item.config_dir
+                }
             );
         }
         if item.cleaned_legacy_agents_symlink {
@@ -797,7 +1656,7 @@ pub fn format_install_report(report: &InstallReport) -> String {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "Start a fresh Antigravity or T3 Code thread to load `agy-rebar_tools`."
+            "Start a fresh Antigravity, T3 Code, Claude Code, or Codex session to load `rebar` (`rebar_tools` in Antigravity plugins)."
         );
     }
 
@@ -807,13 +1666,20 @@ pub fn format_install_report(report: &InstallReport) -> String {
 pub fn format_uninstall_report(report: &UninstallReport) -> String {
     let mut out = String::new();
     let mode_note = if report.dry_run { " (dry run)" } else { "" };
-    let _ = writeln!(out, "agy-rebar uninstall{mode_note}");
+    let _ = writeln!(out, "rebar uninstall{mode_note}");
     let _ = writeln!(out);
     if report.targets.is_empty() {
-        let _ = writeln!(out, "  No Antigravity or T3 Code profiles detected.");
+        let _ = writeln!(
+            out,
+            "  No Antigravity, T3 Code, Claude Code, or Codex profiles detected."
+        );
     } else {
         for item in &report.targets {
-            let _ = writeln!(out, "  [{}] {} -> {}", item.action, item.label, item.plugin_dir);
+            let _ = writeln!(
+                out,
+                "  [{}] {} -> {}",
+                item.action, item.label, item.plugin_dir
+            );
         }
     }
     out
@@ -825,19 +1691,20 @@ mod tests {
     use tempfile::TempDir;
 
     fn make_fake_binary(dir: &Path) -> PathBuf {
-        let bin = dir.join("fake-agy-rebar");
+        let bin = dir.join("fake-rebar");
         fs::write(&bin, "#!/bin/sh\necho ok\n").unwrap();
         set_executable(&bin).unwrap();
         bin
     }
 
     #[test]
-    fn auto_detects_antigravity_and_t3_code_profiles() {
+    fn auto_detects_antigravity_t3_claude_and_codex_profiles() {
         let tmp = TempDir::new().unwrap();
-        let gemini = tmp.path().join(".gemini");
+        let home = tmp.path().join("home");
+        let gemini = home.join(".gemini");
         fs::create_dir_all(gemini.join("config")).unwrap();
 
-        let t3 = tmp.path().join(".t3").join("userdata");
+        let t3 = home.join(".t3").join("userdata");
         let t3_profile_a = t3.join("providers/antigravity/ac0a3dfd12345678");
         let t3_profile_b = t3.join("providers/antigravity/ff99887766554433");
         let t3_non_profile = t3.join("providers/antigravity/empty-junk");
@@ -845,64 +1712,82 @@ mod tests {
         fs::create_dir_all(t3_profile_b.join("antigravity-acp")).unwrap();
         fs::create_dir_all(&t3_non_profile).unwrap();
 
+        // Default Claude Code + alternate profile + unrelated `.claude-mem` (no .claude.json).
+        fs::write(home.join(".claude.json"), "{}\n").unwrap();
+        fs::create_dir_all(home.join(".claude-kaena")).unwrap();
+        fs::write(home.join(".claude-kaena/.claude.json"), "{}\n").unwrap();
+        fs::create_dir_all(home.join(".claude-mem")).unwrap();
+
+        // Codex CLI config.
+        let codex = home.join(".codex");
+        fs::create_dir_all(&codex).unwrap();
+        fs::write(codex.join("config.toml"), "model = \"gpt-6\"\n").unwrap();
+
         let roots = DiscoveryRoots {
+            home_dir: Some(home.clone()),
             gemini_home: Some(gemini.clone()),
             t3_userdata: Some(t3),
+            claude_config_dir: None,
+            codex_home: Some(codex.clone()),
+            user_bin_dir: Some(home.join(".local/bin")),
         };
 
         let all = discover_targets(&roots, TargetFilter::Auto, &[]);
-        assert_eq!(all.len(), 3);
+        assert_eq!(all.len(), 6);
         assert_eq!(all[0].kind, TargetKind::Antigravity);
-        assert_eq!(all[0].config_dir, gemini.join("config"));
         assert_eq!(all[1].kind, TargetKind::T3);
-        assert_eq!(all[1].label, "t3-code (ac0a3dfd)");
-        assert_eq!(all[1].config_dir, t3_profile_a.join("config"));
         assert_eq!(all[2].kind, TargetKind::T3);
-        assert_eq!(all[2].label, "t3-code (ff998877)");
-        assert_eq!(all[2].config_dir, t3_profile_b.join("config"));
+        assert_eq!(all[3].kind, TargetKind::Claude);
+        assert_eq!(all[3].plugin_dir, home.join(".claude.json"));
+        assert_eq!(all[4].kind, TargetKind::Claude);
+        assert_eq!(all[4].plugin_dir, home.join(".claude-kaena/.claude.json"));
+        assert_eq!(all[5].kind, TargetKind::Codex);
+        assert_eq!(all[5].plugin_dir, codex.join("config.toml"));
 
-        let t3_only = discover_targets(&roots, TargetFilter::T3, &[]);
-        assert_eq!(t3_only.len(), 2);
-        assert!(t3_only.iter().all(|t| t.kind == TargetKind::T3));
-
-        let agy_only = discover_targets(&roots, TargetFilter::Antigravity, &[]);
-        assert_eq!(agy_only.len(), 1);
-        assert_eq!(agy_only[0].kind, TargetKind::Antigravity);
+        assert_eq!(discover_targets(&roots, TargetFilter::T3, &[]).len(), 2);
+        assert_eq!(
+            discover_targets(&roots, TargetFilter::Antigravity, &[]).len(),
+            1
+        );
+        assert_eq!(discover_targets(&roots, TargetFilter::Claude, &[]).len(), 2);
+        assert_eq!(discover_targets(&roots, TargetFilter::Codex, &[]).len(), 1);
     }
 
     #[test]
-    fn install_writes_complete_plugin_and_cleans_legacy_config_safely() {
+    fn install_writes_all_harnesses_cleans_legacy_and_uninstalls_cleanly() {
         let tmp = TempDir::new().unwrap();
         let fake_bin = make_fake_binary(tmp.path());
 
-        let gemini = tmp.path().join(".gemini");
-        let t3 = tmp.path().join(".t3/userdata");
+        let home = tmp.path().join("home");
+        let gemini = home.join(".gemini");
+        let t3 = home.join(".t3/userdata");
         let t3_profile = t3.join("providers/antigravity/ac0a3dfd9999");
+        let codex = home.join(".codex");
+        let user_bin = home.join(".local/bin");
         fs::create_dir_all(gemini.join("config")).unwrap();
         fs::create_dir_all(t3_profile.join("config")).unwrap();
+        fs::create_dir_all(&codex).unwrap();
 
-        // Populate legacy mcp_config.json with both agy-devkit and an unrelated server (dig).
-        let legacy_mcp = r#"{
+        // Populate legacy Antigravity mcp_config + both legacy plugins (agy-devkit & agy-rebar).
+        fs::write(
+            t3_profile.join("config/mcp_config.json"),
+            r#"{
   "mcpServers": {
-    "agy-devkit": {
-      "command": "/Users/test/.bun/bin/bun",
-      "args": ["/tmp/server.ts"]
-    },
-    "dig": {
-      "command": "node",
-      "args": ["/tmp/dig.mjs"]
-    }
+    "agy-devkit": { "command": "bun", "args": [] },
+    "dig": { "command": "node", "args": ["/tmp/dig.mjs"] }
   }
 }
-"#;
-        fs::write(t3_profile.join("config/mcp_config.json"), legacy_mcp).unwrap();
-        // Populate a legacy `plugins/agy-devkit` directory on T3 profile to verify migration cleanup.
-        let legacy_plugin_dir = t3_profile.join("config/plugins/agy-devkit");
-        fs::create_dir_all(&legacy_plugin_dir).unwrap();
-        fs::write(legacy_plugin_dir.join("plugin.json"), "{}\n").unwrap();
+"#,
+        )
+        .unwrap();
+        let legacy_devkit_dir = t3_profile.join("config/plugins/agy-devkit");
+        let legacy_agy_rebar_dir = t3_profile.join("config/plugins/agy-rebar");
+        fs::create_dir_all(&legacy_devkit_dir).unwrap();
+        fs::create_dir_all(&legacy_agy_rebar_dir).unwrap();
+        fs::write(legacy_devkit_dir.join("plugin.json"), "{}\n").unwrap();
+        fs::write(legacy_agy_rebar_dir.join("plugin.json"), "{}\n").unwrap();
 
-        // Create a legacy symlink to agy-devkit/rules/devkit.md on T3 profile
-        // and a regular non-symlink AGENTS.md on gemini (which MUST NOT be removed!).
+        // Legacy AGENTS.md symlink on T3, normal AGENTS.md on gemini (must NOT be removed!).
         let fake_repo_rule = tmp.path().join("agy-devkit/rules/devkit.md");
         fs::create_dir_all(fake_repo_rule.parent().unwrap()).unwrap();
         fs::write(&fake_repo_rule, "# rules\n").unwrap();
@@ -910,12 +1795,50 @@ mod tests {
         std::os::unix::fs::symlink(&fake_repo_rule, t3_profile.join("AGENTS.md")).unwrap();
         fs::write(gemini.join("AGENTS.md"), "# user custom rules\n").unwrap();
 
+        // Claude Code `~/.claude.json` with existing unrelated MCP server + legacy `agy-rebar`.
+        fs::write(
+            home.join(".claude.json"),
+            r#"{
+  "numStartups": 42,
+  "mcpServers": {
+    "dig": { "type": "stdio", "command": "node", "args": ["dig.js"] },
+    "agy-rebar": { "type": "stdio", "command": "/old/agy-rebar", "args": [] }
+  }
+}
+"#,
+        )
+        .unwrap();
+
+        // Codex `~/.codex/config.toml` with comments, unrelated MCP servers, and legacy `[mcp_servers.agy-rebar]`.
+        fs::write(
+            codex.join("config.toml"),
+            r#"# Keep this top comment
+model = "gpt-6"
+
+[mcp_servers.dig]
+command = "/usr/bin/dig"
+args = []
+
+[mcp_servers.agy-rebar]
+command = "/old/agy-rebar"
+args = []
+
+[mcp_servers.posthog]
+url = "https://mcp.posthog.com/mcp"
+"#,
+        )
+        .unwrap();
+
         let roots = DiscoveryRoots {
+            home_dir: Some(home.clone()),
             gemini_home: Some(gemini.clone()),
             t3_userdata: Some(t3),
+            claude_config_dir: None,
+            codex_home: Some(codex.clone()),
+            user_bin_dir: Some(user_bin.clone()),
         };
 
-        // Dry run must not write anything.
+        // Dry run must not mutate anything.
         let dry = run_install(
             &roots,
             &fake_bin,
@@ -929,20 +1852,13 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(dry.targets.len(), 2);
-        assert!(!gemini.join("config/plugins/agy-rebar").exists());
-        assert!(!t3_profile.join("config/plugins/agy-rebar").exists());
-        assert!(legacy_plugin_dir.exists());
-        assert!(dry.targets[1]
-            .warnings
-            .iter()
-            .any(|w| w.contains("mcp_config.json")));
-        assert!(dry.targets[1]
-            .warnings
-            .iter()
-            .any(|w| w.contains("plugins/agy-devkit")));
+        assert_eq!(dry.targets.len(), 4);
+        assert!(!user_bin.join(BINARY_FILENAME).exists());
+        assert!(!gemini.join("config/plugins/rebar").exists());
+        assert!(legacy_devkit_dir.exists());
+        assert!(legacy_agy_rebar_dir.exists());
 
-        // Real install with --clean-legacy.
+        // Real install with --clean-legacy across all 4 harnesses.
         let installed = run_install(
             &roots,
             &fake_bin,
@@ -956,49 +1872,57 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(installed.targets.len(), 2);
-        assert_eq!(installed.targets[0].action, "installed");
-        assert_eq!(installed.targets[1].action, "installed");
-        assert!(installed.targets[1].cleaned_legacy_plugin);
-        assert!(installed.targets[1].cleaned_legacy_mcp);
-        #[cfg(unix)]
-        assert!(installed.targets[1].cleaned_legacy_agents_symlink);
-        assert!(!legacy_plugin_dir.exists());
+        assert_eq!(installed.targets.len(), 4);
+        assert!(installed.targets.iter().all(|t| t.action == "installed"));
+        assert!(user_bin.join(BINARY_FILENAME).is_file());
 
-        // Verify all plugin files exist on both Antigravity and T3 Code.
+        // Antigravity & T3 plugin bundles installed; legacy plugins & mcp entry cleaned.
         for plugin_dir in [
-            gemini.join("config/plugins/agy-rebar"),
-            t3_profile.join("config/plugins/agy-rebar"),
+            gemini.join("config/plugins/rebar"),
+            t3_profile.join("config/plugins/rebar"),
         ] {
             assert!(plugin_dir.join("plugin.json").is_file());
             assert!(plugin_dir.join("mcp_config.json").is_file());
             assert!(plugin_dir.join("rules/AGENTS.md").is_file());
-            assert!(plugin_dir.join("README.md").is_file());
             assert!(plugin_dir.join("assets/logo.svg").is_file());
             assert!(plugin_dir.join("bin/launch.sh").is_file());
-            assert!(plugin_dir.join("bin/agy-rebar").is_file());
+            assert!(plugin_dir.join("bin").join(BINARY_FILENAME).is_file());
         }
-
-        // Verify legacy agy-devkit was removed while unrelated `dig` was preserved.
-        let updated_mcp: Value =
-            serde_json::from_str(&fs::read_to_string(t3_profile.join("config/mcp_config.json")).unwrap())
-                .unwrap();
-        assert!(updated_mcp["mcpServers"].get("agy-devkit").is_none());
-        assert_eq!(updated_mcp["mcpServers"]["dig"]["command"], "node");
-
-        // Regular non-symlink AGENTS.md is untouched; legacy symlink was removed.
+        assert!(!legacy_devkit_dir.exists());
+        assert!(!legacy_agy_rebar_dir.exists());
         assert!(gemini.join("AGENTS.md").is_file());
         #[cfg(unix)]
         assert!(fs::symlink_metadata(t3_profile.join("AGENTS.md")).is_err());
 
-        // Re-running reports "updated" cleanly.
+        // Verify Claude Code config preserved unrelated keys + `dig`, removed `agy-rebar`, added `rebar`.
+        let claude_doc: Value =
+            serde_json::from_str(&fs::read_to_string(home.join(".claude.json")).unwrap()).unwrap();
+        assert_eq!(claude_doc["numStartups"], 42);
+        assert_eq!(claude_doc["mcpServers"]["dig"]["command"], "node");
+        assert!(claude_doc["mcpServers"].get("agy-rebar").is_none());
+        assert_eq!(
+            claude_doc["mcpServers"]["rebar"]["command"],
+            user_bin.join(BINARY_FILENAME).display().to_string()
+        );
+        assert_eq!(claude_doc["mcpServers"]["rebar"]["type"], "stdio");
+
+        // Verify Codex config preserved comments + unrelated servers, removed `agy-rebar`, added `rebar`.
+        let codex_toml = fs::read_to_string(codex.join("config.toml")).unwrap();
+        assert!(codex_toml.contains("# Keep this top comment"));
+        assert!(codex_toml.contains("[mcp_servers.dig]"));
+        assert!(codex_toml.contains("[mcp_servers.posthog]"));
+        assert!(!codex_toml.contains("[mcp_servers.agy-rebar]"));
+        assert!(has_codex_mcp_server(&codex_toml, "rebar"));
+        assert!(codex_toml.contains(&user_bin.join(BINARY_FILENAME).display().to_string()));
+
+        // Re-running reports "updated" cleanly across all 4 harnesses.
         let updated = run_install(
             &roots,
             &fake_bin,
             &InstallOptions {
                 target: TargetFilter::Auto,
                 profiles: vec![],
-                symlink: true,
+                symlink: false,
                 clean_legacy: false,
                 dry_run: false,
                 validate: false,
@@ -1006,15 +1930,8 @@ mod tests {
         )
         .unwrap();
         assert!(updated.targets.iter().all(|t| t.action == "updated"));
-        #[cfg(unix)]
-        assert!(
-            fs::symlink_metadata(t3_profile.join("config/plugins/agy-rebar/bin/agy-rebar"))
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
 
-        // Uninstall removes both plugins cleanly.
+        // Uninstall removes rebar from all 4 harnesses cleanly while preserving unrelated configs.
         let uninstalled = run_uninstall(
             &roots,
             &UninstallOptions {
@@ -1025,21 +1942,62 @@ mod tests {
         )
         .unwrap();
         assert!(uninstalled.targets.iter().all(|t| t.action == "removed"));
-        assert!(!gemini.join("config/plugins/agy-rebar").exists());
-        assert!(!t3_profile.join("config/plugins/agy-rebar").exists());
+        assert!(!gemini.join("config/plugins/rebar").exists());
+        assert!(!t3_profile.join("config/plugins/rebar").exists());
+        assert!(!has_claude_mcp_entry(&home.join(".claude.json"), "rebar"));
+        assert!(has_claude_mcp_entry(&home.join(".claude.json"), "dig"));
+        let codex_after = fs::read_to_string(codex.join("config.toml")).unwrap();
+        assert!(!has_codex_mcp_server(&codex_after, "rebar"));
+        assert!(has_codex_mcp_server(&codex_after, "dig"));
+        assert!(codex_after.contains("[mcp_servers.posthog]"));
+    }
+
+    #[test]
+    fn codex_toml_upsert_preserves_extra_keys_and_env_subtable() {
+        let initial = r#"# header
+[mcp_servers.rebar]
+command = "/old/path"
+args = ["--old"]
+tool_timeout_sec = 900
+
+[mcp_servers.rebar.env]
+REBAR_STATS = "1"
+
+[mcp_servers.other]
+command = "other"
+"#;
+        let (updated, existed) = upsert_codex_mcp_server(initial, "rebar", "/new/bin/rebar");
+        assert!(existed);
+        assert!(updated.contains("# header"));
+        assert!(updated.contains("command = \"/new/bin/rebar\""));
+        assert!(updated.contains("args = []"));
+        assert!(updated.contains("tool_timeout_sec = 900"));
+        assert!(updated.contains("[mcp_servers.rebar.env]"));
+        assert!(updated.contains("REBAR_STATS = \"1\""));
+        assert!(updated.contains("[mcp_servers.other]"));
+
+        let (removed_text, removed) = remove_codex_mcp_server(&updated, "rebar");
+        assert!(removed);
+        assert!(!removed_text.contains("[mcp_servers.rebar"));
+        assert!(!removed_text.contains("REBAR_STATS"));
+        assert!(removed_text.contains("[mcp_servers.other]"));
     }
 
     #[test]
     fn symlink_install_refuses_self_referential_binary() {
         let tmp = TempDir::new().unwrap();
         let config_dir = tmp.path().join("custom-config");
-        let plugin_bin = config_dir.join("plugins/agy-rebar/bin/agy-rebar");
+        let plugin_bin = config_dir.join("plugins/rebar/bin").join(BINARY_FILENAME);
         fs::create_dir_all(plugin_bin.parent().unwrap()).unwrap();
         fs::write(&plugin_bin, "#!/bin/sh\n").unwrap();
 
         let roots = DiscoveryRoots {
+            home_dir: None,
             gemini_home: None,
             t3_userdata: None,
+            claude_config_dir: None,
+            codex_home: None,
+            user_bin_dir: None,
         };
         let err = run_install(
             &roots,
@@ -1056,6 +2014,7 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("--symlink"));
     }
+
     #[cfg(unix)]
     #[test]
     fn clean_legacy_removes_chained_t3_agents_symlink() {
@@ -1078,8 +2037,12 @@ mod tests {
             .unwrap();
 
         let roots = DiscoveryRoots {
+            home_dir: None,
             gemini_home: Some(gemini.clone()),
             t3_userdata: Some(t3),
+            claude_config_dir: None,
+            codex_home: None,
+            user_bin_dir: None,
         };
         let report = run_install(
             &roots,

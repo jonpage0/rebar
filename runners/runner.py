@@ -17,7 +17,7 @@ import traceback
 import types
 from typing import Any, Iterator, Optional
 
-_SENTINEL = "__agy_rebar_cell_result__"
+_SENTINEL = "__rebar_cell_result__"
 _NO_VALUE = object()
 _FUTURE_FLAG_MASK = 0
 for _fname in __future__.all_feature_names:

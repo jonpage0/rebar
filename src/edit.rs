@@ -2703,12 +2703,12 @@ mod tests {
         edit_ok(
             dir.path(),
             &store,
-            &format!("{md_header}\nPUT 3*:\n+## Install\n+cargo install agy-rebar"),
+            &format!("{md_header}\nPUT 3*:\n+## Install\n+cargo install rebar-mcp"),
         )
         .await;
         assert_eq!(
             tokio::fs::read_to_string(&md_path).await.unwrap(),
-            "# Guide\nintro\n## Install\ncargo install agy-rebar\n## Usage\nrun it\n"
+            "# Guide\nintro\n## Install\ncargo install rebar-mcp\n## Usage\nrun it\n"
         );
 
         // Single-line non-block must be rejected cleanly.

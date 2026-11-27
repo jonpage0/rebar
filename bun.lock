@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "agy-devkit",
+      "name": "rebar",
       "devDependencies": {
         "@modelcontextprotocol/sdk": "1.32.2",
         "@types/bun": "1.4.5",

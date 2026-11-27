@@ -26,10 +26,10 @@ use crate::stats::{self, StatsRecorder, UsageEvent};
 use crate::types::{ContentItem, RebarError, RebarResult, McpTool, ToolResult};
 use crate::workspace::WorkspaceScope;
 
-pub const SERVER_NAME: &str = "agy-rebar";
+pub const SERVER_NAME: &str = "rebar";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
-pub const SERVER_INSTRUCTIONS: &str = "Use native read_file/edit_file for routine reads and small edits. Use agy-rebar for LSP navigation/impact/renames, AST search/rewrites, persistent Python/JS eval (with await tool.result(\"res_N\") for large saved results), and large/block/multi-file edits via snapshot_read + block_edit. Pass diagnostics: true on edits for instant post-edit LSP checks, and use undo to safely reverse committed multi-file edits. Pass root to snapshot_read for a one-step open+read, or call open_workspace first. Reuse your workspace handle across turns.";
+pub const SERVER_INSTRUCTIONS: &str = "Use native read_file/edit_file for routine reads and small edits. Use rebar for LSP navigation/impact/renames, AST search/rewrites, persistent Python/JS eval (with await tool.result(\"res_N\") for large saved results), and large/block/multi-file edits via snapshot_read + block_edit. Pass diagnostics: true on edits for instant post-edit LSP checks, and use undo to safely reverse committed multi-file edits. Pass root to snapshot_read for a one-step open+read, or call open_workspace first. Reuse your workspace handle across turns.";
 
 const HANDLE_DESCRIPTION: &str =
     "Handle returned by the first snapshot_read or open_workspace in this conversation.";
@@ -42,7 +42,7 @@ fn handle_schema() -> Value {
     })
 }
 
-/// Build the catalog of the 10 core agy-rebar MCP tools.
+/// Build the catalog of the 10 core rebar MCP tools.
 pub fn builtin_catalog() -> Vec<McpTool> {
     let readonly_actions: Vec<Value> = LSP_READONLY_ACTIONS
         .iter()
@@ -540,13 +540,13 @@ impl McpServer {
                         server.in_flight.lock().await.remove(&req_key);
                         if !server.stopping.load(Ordering::SeqCst) {
                             if let Err(err) = write_response(&out, &response).await {
-                                eprintln!("agy-rebar: failed writing MCP response: {err}");
+                                eprintln!("rebar: failed writing MCP response: {err}");
                             }
                         }
                     });
                 }
                 Err(err) => {
-                    eprintln!("agy-rebar: stdin read error: {err}");
+                    eprintln!("rebar: stdin read error: {err}");
                     break;
                 }
             }
@@ -1036,7 +1036,7 @@ mod tests {
             .await;
             assert_eq!(init["id"], req_id);
             assert_eq!(init["result"]["protocolVersion"], expected);
-            assert_eq!(init["result"]["serverInfo"]["name"], "agy-rebar");
+            assert_eq!(init["result"]["serverInfo"]["name"], "rebar");
             assert_eq!(init["result"]["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
             assert_eq!(init["result"]["instructions"], SERVER_INSTRUCTIONS);
             let instructions = init["result"]["instructions"].as_str().unwrap();

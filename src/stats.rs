@@ -1,4 +1,4 @@
-//! Local personal usage ledger, `agy-rebar stats` reporting, and optional OTLP/HTTP JSON trace export.
+//! Local personal usage ledger, `rebar stats` reporting, and optional OTLP/HTTP JSON trace export.
 //!
 //! All telemetry stays strictly local by default (appended as NDJSON to a single unified
 //! `usage.jsonl` ledger, storing zero file contents, code, or full directory paths).
@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use crate::types::{RebarError, RebarResult};
 
-/// Full catalog of built-in MCP tools tracked by `agy-rebar stats`.
+/// Full catalog of built-in MCP tools tracked by `rebar stats`.
 pub const CATALOG_TOOLS: &[&str] = &[
     "open_workspace",
     "close_workspace",
@@ -39,7 +39,7 @@ pub const CATALOG_TOOLS: &[&str] = &[
 ];
 
 const OTLP_EXPORT_TIMEOUT: Duration = Duration::from_secs(2);
-const DEFAULT_OTLP_SERVICE_NAME: &str = "agy-rebar";
+const DEFAULT_OTLP_SERVICE_NAME: &str = "rebar";
 
 /// Current Unix timestamp in whole seconds (returns `0` if the system clock precedes the epoch).
 pub fn unix_timestamp_secs() -> u64 {
@@ -73,12 +73,12 @@ fn is_stats_disabled(value: &str) -> bool {
 
 fn platform_default_stats_path() -> Option<PathBuf> {
     dirs::data_local_dir()
-        .map(|d| d.join("agy-rebar").join("usage.jsonl"))
+        .map(|d| d.join("rebar").join("usage.jsonl"))
         .or_else(|| {
             dirs::home_dir().map(|h| {
                 h.join(".local")
                     .join("share")
-                    .join("agy-rebar")
+                    .join("rebar")
                     .join("usage.jsonl")
             })
         })
@@ -103,20 +103,20 @@ fn resolve_stats_path_with(
     non_empty_os_path(file_env).or(default_path)
 }
 
-/// Resolve the unified local ledger path for display/reporting even when `AGY_REBAR_STATS=0`.
+/// Resolve the unified local ledger path for display/reporting even when `REBAR_STATS=0`.
 ///
-/// Honors `AGY_REBAR_STATS_FILE` when set and non-empty; otherwise falls back to
-/// `<data_local_dir>/agy-rebar/usage.jsonl` (or `~/.local/share/agy-rebar/usage.jsonl`).
+/// Honors `REBAR_STATS_FILE` when set and non-empty; otherwise falls back to
+/// `<data_local_dir>/rebar/usage.jsonl` (or `~/.local/share/rebar/usage.jsonl`).
 pub fn default_stats_file_path() -> Option<PathBuf> {
-    let file_env = std::env::var_os("AGY_REBAR_STATS_FILE");
+    let file_env = std::env::var_os("REBAR_STATS_FILE");
     non_empty_os_path(file_env.as_deref()).or_else(platform_default_stats_path)
 }
 
 /// Resolve the active local ledger path for recording, returning `None` when disabled via
-/// `AGY_REBAR_STATS` (`0`, `false`, `off`, or `no`, case-insensitive).
+/// `REBAR_STATS` (`0`, `false`, `off`, or `no`, case-insensitive).
 pub fn resolve_stats_path() -> Option<PathBuf> {
-    let stats_env = std::env::var("AGY_REBAR_STATS").ok();
-    let file_env = std::env::var_os("AGY_REBAR_STATS_FILE");
+    let stats_env = std::env::var("REBAR_STATS").ok();
+    let file_env = std::env::var_os("REBAR_STATS_FILE");
     resolve_stats_path_with(
         stats_env.as_deref(),
         file_env.as_deref(),
@@ -525,8 +525,8 @@ pub struct StatsRecorder {
 }
 
 impl StatsRecorder {
-    /// Construct a recorder configured from environment variables (`AGY_REBAR_STATS`,
-    /// `AGY_REBAR_STATS_FILE`, and optional `OTEL_EXPORTER_OTLP_*`).
+    /// Construct a recorder configured from environment variables (`REBAR_STATS`,
+    /// `REBAR_STATS_FILE`, and optional `OTEL_EXPORTER_OTLP_*`).
     pub fn from_env() -> Self {
         Self {
             path: resolve_stats_path(),
@@ -882,7 +882,7 @@ pub struct WorkspaceStats {
     pub errors: usize,
 }
 
-/// Complete summarized report for `agy-rebar stats`.
+/// Complete summarized report for `rebar stats`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StatsReport {
     pub log_path: String,
@@ -1195,7 +1195,7 @@ pub fn format_stats_report(report: &StatsReport, show_clients: bool) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::new();
-    let _ = writeln!(out, "agy-rebar stats (window: {})", report.window);
+    let _ = writeln!(out, "rebar stats (window: {})", report.window);
     let _ = writeln!(out, "Ledger: {}", report.log_path);
 
     if report.total_calls == 0 {
@@ -1350,7 +1350,7 @@ mod tests {
             session_id: "sess-1".to_string(),
             client_name: Some("antigravity-acp".to_string()),
             client_version: Some("1.5.15".to_string()),
-            workspace: Some("agy-rebar".to_string()),
+            workspace: Some("rebar".to_string()),
             tool: tool.to_string(),
             sub_action: None,
             ok: true,
@@ -1365,7 +1365,7 @@ mod tests {
     fn stats_recorder_is_send_sync_and_path_resolution_rules() {
         assert_send_sync::<StatsRecorder>();
 
-        let default_path = Some(PathBuf::from("/default/agy-rebar/usage.jsonl"));
+        let default_path = Some(PathBuf::from("/default/rebar/usage.jsonl"));
 
         for disabled in ["0", "false", "FALSE", "off", "Off", "no", " NO "] {
             assert_eq!(
@@ -1375,7 +1375,7 @@ mod tests {
                     default_path.clone()
                 ),
                 None,
-                "expected disabled for AGY_REBAR_STATS={disabled:?}"
+                "expected disabled for REBAR_STATS={disabled:?}"
             );
         }
 
@@ -1399,12 +1399,12 @@ mod tests {
         );
 
         assert_eq!(
-            workspace_basename(Path::new("/Users/alice/Code/agy-rebar")),
-            Some("agy-rebar".to_string())
+            workspace_basename(Path::new("/Users/alice/Code/rebar")),
+            Some("rebar".to_string())
         );
         assert_eq!(
-            workspace_basename(Path::new("/Users/alice/Code/agy-rebar/")),
-            Some("agy-rebar".to_string())
+            workspace_basename(Path::new("/Users/alice/Code/rebar/")),
+            Some("rebar".to_string())
         );
         assert_eq!(workspace_basename(Path::new("/")), None);
         assert_eq!(workspace_basename(Path::new("")), None);
@@ -1690,7 +1690,7 @@ mod tests {
 
         // Per-workspace grouping.
         assert_eq!(report_1h.workspaces.len(), 2);
-        assert_eq!(report_1h.workspaces[0].workspace, "agy-rebar");
+        assert_eq!(report_1h.workspaces[0].workspace, "rebar");
         assert_eq!(report_1h.workspaces[0].calls, 20);
         assert_eq!(report_1h.workspaces[0].errors, 1);
         assert_eq!(report_1h.workspaces[1].workspace, "other-repo");
@@ -1699,7 +1699,7 @@ mod tests {
 
         // Formatting includes table, unused callout, multi-client section (even with show_clients=false), and workspaces.
         let rendered = format_stats_report(&report_1h, false);
-        assert!(rendered.contains("agy-rebar stats (window: 1h)"));
+        assert!(rendered.contains("rebar stats (window: 1h)"));
         assert!(rendered.contains("Tools:"));
         assert!(rendered.contains("lsp"));
         assert!(rendered.contains("snapshot_read"));
@@ -1825,7 +1825,7 @@ mod tests {
         ok_event.bytes_out = 1_234;
         ok_event.truncated = true;
 
-        let ok_payload = build_otlp_trace_payload("agy-rebar", "0.2.0", &ok_event);
+        let ok_payload = build_otlp_trace_payload("rebar", "0.2.0", &ok_event);
         let span = &ok_payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
         assert_eq!(span["name"], "mcp.tool.lsp");
         assert_eq!(span["status"]["code"], 1);
@@ -1841,12 +1841,12 @@ mod tests {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
 
         // Same session_id produces deterministic traceId; spans get distinct spanIds.
-        let second_payload = build_otlp_trace_payload("agy-rebar", "0.2.0", &ok_event);
+        let second_payload = build_otlp_trace_payload("rebar", "0.2.0", &ok_event);
         let second_span = &second_payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
         assert_eq!(second_span["traceId"].as_str(), Some(trace_id));
         assert_ne!(second_span["spanId"].as_str(), Some(span_id));
 
-        // OtlpConfig defaults service_name to "agy-rebar" and rejects unsupported schemes.
+        // OtlpConfig defaults service_name to "rebar" and rejects unsupported schemes.
         let default_cfg = OtlpConfig::from_env_values(
             None,
             Some("http://127.0.0.1:4318"),
@@ -1855,7 +1855,7 @@ mod tests {
             "0.2.0",
         )
         .unwrap();
-        assert_eq!(default_cfg.service_name, "agy-rebar");
+        assert_eq!(default_cfg.service_name, "rebar");
         assert_eq!(default_cfg.endpoint, "http://127.0.0.1:4318/v1/traces");
         assert!(OtlpConfig::from_env_values(
             Some("grpc://127.0.0.1:4317"),
@@ -1873,7 +1873,7 @@ mod tests {
         let mut err_event = sample_event("block_edit");
         err_event.ok = false;
         err_event.error_kind = Some("StaleSnapshot".to_string());
-        let err_payload = build_otlp_trace_payload("agy-rebar", "0.2.0", &err_event);
+        let err_payload = build_otlp_trace_payload("rebar", "0.2.0", &err_event);
         let err_span = &err_payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
         assert_eq!(err_span["name"], "mcp.tool.block_edit");
         assert_eq!(err_span["status"]["code"], 2);
@@ -1941,7 +1941,7 @@ mod tests {
             None,
             Some(&format!("http://{addr}")),
             Some("Authorization=Bearer%20secret%2Btoken,X-Custom-Header=hello%20world"),
-            Some("agy-rebar-test"),
+            Some("rebar-test"),
             "0.2.0",
         )
         .unwrap();
@@ -1985,7 +1985,7 @@ mod tests {
             .unwrap();
         assert!(resource_attrs
             .iter()
-            .any(|a| a["key"] == "service.name" && a["value"]["stringValue"] == "agy-rebar-test"));
+            .any(|a| a["key"] == "service.name" && a["value"]["stringValue"] == "rebar-test"));
         assert!(resource_attrs
             .iter()
             .any(|a| a["key"] == "service.version" && a["value"]["stringValue"] == "0.2.0"));
@@ -2008,7 +2008,7 @@ mod tests {
             .any(|a| a["key"] == "mcp.client.version" && a["value"]["stringValue"] == "1.5.15"));
         assert!(attrs
             .iter()
-            .any(|a| a["key"] == "mcp.workspace" && a["value"]["stringValue"] == "agy-rebar"));
+            .any(|a| a["key"] == "mcp.workspace" && a["value"]["stringValue"] == "rebar"));
         assert!(attrs
             .iter()
             .any(|a| a["key"] == "mcp.bytes_out" && a["value"]["intValue"] == "2048"));

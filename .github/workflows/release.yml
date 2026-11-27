@@ -64,13 +64,13 @@ jobs:
 
       - name: Stage binary and offline plugin ZIP
         env:
-          AGY_REBAR_REPO: ${{ github.repository }}
+          REBAR_REPO: ${{ github.repository }}
         run: |
           set -eu
           version="${GITHUB_REF_NAME#v}"
           mkdir -p release-assets
-          bin_name="agy-rebar-${version}-${{ matrix.target }}"
-          cp "target/${{ matrix.rust_target }}/release/agy-rebar" "release-assets/${bin_name}"
+          bin_name="rebar-${version}-${{ matrix.target }}"
+          cp "target/${{ matrix.rust_target }}/release/rebar" "release-assets/${bin_name}"
           chmod 0755 "release-assets/${bin_name}"
           sh scripts/pack-plugin.sh \
             --offline "${{ matrix.target }}" "release-assets/${bin_name}" \
@@ -105,17 +105,17 @@ jobs:
 
       - name: Generate checksums, universal plugin ZIP, and marketplace.json
         env:
-          AGY_REBAR_REPO: ${{ github.repository }}
+          REBAR_REPO: ${{ github.repository }}
         run: |
           set -eu
           version="${GITHUB_REF_NAME#v}"
           (
             cd release-assets
             LC_ALL=C sha256sum \
-              "agy-rebar-${version}-darwin-arm64" \
-              "agy-rebar-${version}-darwin-x64" \
-              "agy-rebar-${version}-linux-x64" \
-              "agy-rebar-${version}-linux-arm64" \
+              "rebar-${version}-darwin-arm64" \
+              "rebar-${version}-darwin-x64" \
+              "rebar-${version}-linux-x64" \
+              "rebar-${version}-linux-arm64" \
               > binary-checksums.sha256
           )
           sh scripts/pack-plugin.sh \
@@ -126,7 +126,7 @@ jobs:
           rm -f release-assets/binary-checksums.sha256
           (
             cd release-assets
-            LC_ALL=C sha256sum agy-rebar-"${version}"-* marketplace.json > checksums.sha256
+            LC_ALL=C sha256sum rebar-"${version}"-* marketplace.json > checksums.sha256
           )
 
       - name: Create or update GitHub Release
@@ -139,6 +139,6 @@ jobs:
             gh release upload "${tag}" release-assets/* --clobber
           else
             gh release create "${tag}" release-assets/* \
-              --title "agy-rebar ${tag}" \
+              --title "rebar ${tag}" \
               --generate-notes
           fi

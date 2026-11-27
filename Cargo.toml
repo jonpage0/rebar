@@ -1,15 +1,17 @@
 [package]
-name = "agy-rebar"
+name = "rebar-mcp"
 version = "0.3.0"
 edition = "2021"
-description = "Structural Rust reinforcement for Antigravity: persistent Python/JS eval, LSP navigation/impact/rename, AST search/rewrite, snapshot-verified block edits, transactional undo, and usage stats."
+description = "Structural Rust reinforcement for AI coding agents (Antigravity, T3 Code, Claude Code, Codex): persistent Python/JS eval, LSP navigation/impact/rename, AST search/rewrite, snapshot-verified block edits, transactional undo, and usage stats."
+homepage = "https://rebar.fm"
+repository = "https://github.com/jonpage/rebar"
 
 [lib]
-name = "agy_rebar"
+name = "rebar_mcp"
 path = "src/lib.rs"
 
 [[bin]]
-name = "agy-rebar"
+name = "rebar"
 path = "src/main.rs"
 
 [dependencies]
