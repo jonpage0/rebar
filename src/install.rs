@@ -67,8 +67,9 @@ pub struct InstallTarget {
     pub config_dir: PathBuf,
     /// For Antigravity/Custom: `config/plugins/rebar`. For Claude/Codex: the config file (`~/.claude.json` or `config.toml`).
     pub plugin_dir: PathBuf,
-    /// Optional user-level instruction file (`CLAUDE.md` for Claude Code, `AGENTS.md` for Codex)
-    /// managed only when `--with-rules` is passed (and always cleaned up on `rebar uninstall`).
+    /// User-level instruction file (`CLAUDE.md` for Claude Code, `AGENTS.md` for Codex)
+    /// managed by default during `rebar install` (unless `--no-rules` is passed) and always
+    /// cleaned up on `rebar uninstall`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rules_path: Option<PathBuf>,
 }

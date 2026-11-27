@@ -61,8 +61,11 @@ pub enum Command {
         /// Remove legacy `agy-devkit`/`agy-rebar` plugins, standalone MCP entries, and old rule symlinks.
         #[arg(long)]
         clean_legacy: bool,
-        /// Opt-in: append a marked, removable rebar rules block to Claude Code's CLAUDE.md and Codex's AGENTS.md.
-        #[arg(long)]
+        /// Skip adding or updating the marked rebar rules block in Claude Code's CLAUDE.md and Codex's AGENTS.md.
+        #[arg(long, conflicts_with = "with_rules")]
+        no_rules: bool,
+        /// Compatibility alias (the marked rebar rules block is now installed by default; pass --no-rules to skip).
+        #[arg(long, hide = true)]
         with_rules: bool,
         /// Show detected targets and planned actions without modifying any files.
         #[arg(long)]
@@ -601,7 +604,8 @@ pub async fn run() -> RebarResult<()> {
             profiles,
             symlink,
             clean_legacy,
-            with_rules,
+            no_rules,
+            with_rules: _,
             dry_run,
             no_validate,
             json,
@@ -616,7 +620,7 @@ pub async fn run() -> RebarResult<()> {
                     profiles,
                     symlink,
                     clean_legacy,
-                    with_rules,
+                    with_rules: !no_rules,
                     dry_run,
                     validate: !no_validate,
                 },
@@ -793,6 +797,7 @@ mod tests {
                     profiles: vec![],
                     symlink: false,
                     clean_legacy: true,
+                    no_rules: false,
                     with_rules: false,
                     dry_run: true,
                     no_validate: false,
@@ -800,6 +805,22 @@ mod tests {
                 })
             );
         }
+
+        let no_rules_cli = Cli::parse_from(["rebar", "install", "--no-rules"]);
+        assert_eq!(
+            no_rules_cli.command,
+            Some(Command::Install {
+                target: TargetFilter::Auto,
+                profiles: vec![],
+                symlink: false,
+                clean_legacy: false,
+                no_rules: true,
+                with_rules: false,
+                dry_run: false,
+                no_validate: false,
+                json: false,
+            })
+        );
 
         let with_rules_cli = Cli::parse_from(["rebar", "install", "--with-rules"]);
         assert_eq!(
@@ -809,6 +830,7 @@ mod tests {
                 profiles: vec![],
                 symlink: false,
                 clean_legacy: false,
+                no_rules: false,
                 with_rules: true,
                 dry_run: false,
                 no_validate: false,

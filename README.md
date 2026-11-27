@@ -43,7 +43,7 @@ cargo build --release
 
 # Useful flags:
 #   --clean-legacy         Remove legacy `agy-devkit` / `agy-rebar` plugins, standalone entries, & old rule symlinks
-#   --with-rules           Opt-in: append a marked, removable rebar rules block to Claude Code's CLAUDE.md and Codex's AGENTS.md (removed by `rebar uninstall`)
+#   --no-rules             Skip adding/updating the marked rebar rules block in Claude Code's CLAUDE.md and Codex's AGENTS.md (installed by default; removed by `rebar uninstall`)
 #   --target antigravity   Install only into detected Antigravity profiles
 #   --target claude        Install ~/.local/bin/rebar and register in Claude Code (~/.claude.json & profiles)
 #   --target codex         Install ~/.local/bin/rebar and register in Codex (~/.codex/config.toml)
