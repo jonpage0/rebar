@@ -13,6 +13,9 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ast_grep_core::{Doc, Node};
+use ast_grep_language::{LanguageExt, SupportLang};
+use ignore::WalkBuilder;
 use lsp_types::{
     CallHierarchyIncomingCall, CallHierarchyItem, CallHierarchyOutgoingCall, Diagnostic,
     DiagnosticSeverity, DocumentChangeOperation, DocumentChanges, DocumentSymbol,
@@ -73,6 +76,28 @@ const REFERENCE_SNIPPET_LIMIT: usize = 50;
 const SNIPPET_FILE_CACHE_LIMIT: usize = 200;
 const IMPACT_DEFAULT_DEPTH: u32 = 1;
 const IMPACT_MIN_DEPTH: u32 = 1;
+const COVERAGE_SCAN_MAX_FILE_BYTES: u64 = 512 * 1024;
+const COVERAGE_SCAN_MAX_FILES: usize = 10_000;
+const COVERAGE_RETRY_OPEN_LIMIT: usize = 32;
+const COVERAGE_LOOSE_TS_PRIME_LIMIT: usize = 64;
+const COVERAGE_WARNING_FILE_LIMIT: usize = 25;
+const COVERAGE_SKIP_DIRS: &[&str] = &[
+    "node_modules",
+    ".git",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    ".nuxt",
+    ".output",
+    ".turbo",
+    ".svelte-kit",
+    ".generated",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "vendor",
+];
 const IMPACT_MAX_DEPTH: u32 = 4;
 const IMPACT_DEFAULT_LIMIT: usize = 50;
 const IMPACT_MAX_LIMIT: usize = 200;
@@ -131,6 +156,11 @@ pub struct LspRenameArgs {
     /// When `true` alongside `apply: true`, collect post-edit LSP diagnostics on touched files.
     #[serde(default)]
     pub diagnostics: bool,
+    /// When `true` alongside `apply: true`, proceed even when the workspace coverage guard finds
+    /// unlisted same-language files containing the symbol name in code (e.g. unrelated same-name
+    /// locals or shadowed symbols). Default `false` refuses partial renames until verified.
+    #[serde(default)]
+    pub force: bool,
 }
 
 /// Detailed result returned by [`run_lsp_detailed`], optionally carrying a complete
@@ -318,6 +348,663 @@ fn find_project_root(target_file: &Path, cwd: &Path, markers: &[&str]) -> PathBu
     } else {
         start_dir
     }
+}
+
+fn package_json_has_workspaces(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    val.as_object()
+        .and_then(|obj| obj.get("workspaces"))
+        .is_some_and(|ws| {
+            ws.as_array().is_some_and(|a| !a.is_empty())
+                || ws
+                    .as_object()
+                    .and_then(|o| o.get("packages"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+        })
+}
+
+fn tsconfig_has_references(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    // Tolerate JSONC comments in tsconfig.json.
+    if let Ok(val) = serde_json::from_str::<Value>(&text) {
+        return val
+            .as_object()
+            .and_then(|obj| obj.get("references"))
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+    }
+    text.contains("\"references\"") && text.contains('[')
+}
+
+fn is_ts_monorepo_root(dir: &Path) -> bool {
+    const MONOREPO_MARKERS: &[&str] = &[
+        "pnpm-workspace.yaml",
+        "pnpm-workspace.yml",
+        "turbo.json",
+        "nx.json",
+        "lerna.json",
+        "rush.json",
+        "tsconfig.base.json",
+    ];
+    if has_any_marker(dir, MONOREPO_MARKERS) {
+        return true;
+    }
+    let pkg = dir.join("package.json");
+    if pkg.is_file() && package_json_has_workspaces(&pkg) {
+        return true;
+    }
+    let tsc = dir.join("tsconfig.json");
+    if tsc.is_file() && tsconfig_has_references(&tsc) {
+        return true;
+    }
+    false
+}
+
+fn cargo_toml_is_workspace(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed == "[workspace]" || trimmed.starts_with("[workspace.")
+    })
+}
+
+/// Workspace-aware project root lookup for a [`LanguageFamily`].
+///
+/// For TypeScript/JavaScript monorepos (`pnpm-workspace.yaml`, `package.json` `workspaces`,
+/// `turbo.json`, `nx.json`, `lerna.json`, `rush.json`, `tsconfig.base.json`, or root
+/// `tsconfig.json` `references`), Rust Cargo workspaces (`[workspace]`), and Go workspaces
+/// (`go.work`), resolves to the outermost workspace root up to `cwd` so cross-package
+/// `references`, `impact`, and `lsp_rename` run inside a single language server instead of
+/// isolated per-package servers.
+fn find_project_root_for_family(family: LanguageFamily, target_file: &Path, cwd: &Path) -> PathBuf {
+    let norm_cwd = canonicalize_or_normalize(cwd);
+    let norm_file = canonicalize_or_normalize(target_file);
+    let start_dir = norm_file
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| norm_cwd.clone());
+    let clamped_to_cwd = start_dir.starts_with(&norm_cwd);
+
+    match family {
+        LanguageFamily::TypeScript | LanguageFamily::Rust | LanguageFamily::Go => {
+            let mut workspace_root: Option<PathBuf> = None;
+            let mut nearest_marker: Option<PathBuf> = None;
+            let mut current = start_dir.as_path();
+
+            loop {
+                if nearest_marker.is_none() && has_any_marker(current, family.root_markers()) {
+                    nearest_marker = Some(current.to_path_buf());
+                }
+                let is_ws = match family {
+                    LanguageFamily::TypeScript => is_ts_monorepo_root(current),
+                    LanguageFamily::Rust => {
+                        let cargo = current.join("Cargo.toml");
+                        cargo.is_file() && cargo_toml_is_workspace(&cargo)
+                    }
+                    LanguageFamily::Go => current.join("go.work").is_file(),
+                    _ => false,
+                };
+                if is_ws {
+                    workspace_root = Some(current.to_path_buf());
+                }
+                if clamped_to_cwd && current == norm_cwd.as_path() {
+                    break;
+                }
+                match current.parent() {
+                    Some(parent) if parent != current => current = parent,
+                    _ => break,
+                }
+            }
+
+            if let Some(root) = workspace_root {
+                return root;
+            }
+            if let Some(root) = nearest_marker {
+                return root;
+            }
+            if clamped_to_cwd {
+                norm_cwd
+            } else {
+                start_dir
+            }
+        }
+        _ => find_project_root(target_file, cwd, family.root_markers()),
+    }
+}
+
+/// Find the nearest directory containing `tsconfig.json` or `jsconfig.json` from `file_path`
+/// upward, stopping at `stop_dir` (inclusive).
+fn nearest_ts_config_dir(file_path: &Path, stop_dir: &Path) -> Option<PathBuf> {
+    let norm_stop = canonicalize_or_normalize(stop_dir);
+    let norm_file = canonicalize_or_normalize(file_path);
+    let mut cur = norm_file.parent()?;
+    let clamped = cur.starts_with(&norm_stop);
+    loop {
+        if cur.join("tsconfig.json").is_file() || cur.join("jsconfig.json").is_file() {
+            return Some(cur.to_path_buf());
+        }
+        if clamped && cur == norm_stop.as_path() {
+            break;
+        }
+        match cur.parent() {
+            Some(parent) if parent != cur => cur = parent,
+            _ => break,
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+struct FileSymbolMention {
+    abs_path: PathBuf,
+    rel_path: String,
+    code_lines: Vec<u32>,
+    text_only_lines: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct WorkspaceSymbolScan {
+    symbol: String,
+    family: Option<LanguageFamily>,
+    files: Vec<FileSymbolMention>,
+    files_scanned: usize,
+    files_skipped_oversized: usize,
+    hit_file_cap: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CoverageGuardReport {
+    symbol: String,
+    family: Option<LanguageFamily>,
+    unlisted_code: Vec<FileSymbolMention>,
+    unlisted_text_only: Vec<FileSymbolMention>,
+    files_skipped_oversized: usize,
+    hit_file_cap: bool,
+}
+
+impl CoverageGuardReport {
+    fn has_any_notice(&self) -> bool {
+        !self.unlisted_code.is_empty()
+            || !self.unlisted_text_only.is_empty()
+            || self.hit_file_cap
+            || self.files_skipped_oversized > 0
+    }
+}
+
+fn infer_coverage_support_lang(path: &Path) -> Option<SupportLang> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" => Some(SupportLang::Rust),
+        "ts" | "mts" | "cts" => Some(SupportLang::TypeScript),
+        "tsx" => Some(SupportLang::Tsx),
+        "js" | "jsx" | "mjs" | "cjs" => Some(SupportLang::JavaScript),
+        "py" | "pyi" => Some(SupportLang::Python),
+        "go" => Some(SupportLang::Go),
+        "c" => Some(SupportLang::C),
+        "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Some(SupportLang::Cpp),
+        _ => None,
+    }
+}
+
+fn is_text_literal_node_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "comment"
+            | "line_comment"
+            | "block_comment"
+            | "doc_comment"
+            | "string"
+            | "string_literal"
+            | "raw_string_literal"
+            | "string_content"
+            | "string_fragment"
+            | "interpreted_string_literal"
+            | "char_literal"
+            | "character_literal"
+            | "template_string"
+            | "template_chars"
+            | "regex"
+            | "regex_pattern"
+            | "jsx_text"
+    )
+}
+
+fn is_code_interpolation_node_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "template_substitution" | "interpolation" | "formatted_expression" | "jsx_expression"
+    )
+}
+
+/// Descend from `root` to the deepest syntax node enclosing `byte_start..byte_end` and return
+/// `true` if that occurrence lies inside a comment, string/template literal, regex, or JSX text
+/// (while respecting `${...}` / `{...}` interpolations as code).
+fn span_is_in_text_literal<D: Doc>(root: &Node<'_, D>, byte_start: usize, byte_end: usize) -> bool {
+    let mut current = root.clone();
+    let mut in_text = false;
+
+    loop {
+        let kind = current.kind();
+        let kind_ref = kind.as_ref();
+        if is_code_interpolation_node_kind(kind_ref) {
+            in_text = false;
+        } else if is_text_literal_node_kind(kind_ref) {
+            in_text = true;
+        }
+
+        let next = current.children().find(|child| {
+            let r = child.range();
+            r.start <= byte_start && byte_end <= r.end && (r.start < r.end)
+        });
+        match next {
+            Some(child) => current = child,
+            None => break,
+        }
+    }
+
+    in_text
+}
+
+/// Classify every whole-word occurrence of `symbol` in `content` into 1-based `code_lines` vs
+/// `text_only_lines` (comments/strings), deduplicated per line.
+fn classify_file_symbol_mentions(path: &Path, content: &str, symbol: &str) -> (Vec<u32>, Vec<u32>) {
+    let mut occurrences: Vec<(usize, usize, u32)> = Vec::new();
+    let mut line_start_byte = 0usize;
+    for (idx, raw_line) in content.split_inclusive('\n').enumerate() {
+        let line = raw_line
+            .strip_suffix('\n')
+            .unwrap_or(raw_line)
+            .strip_suffix('\r')
+            .unwrap_or(raw_line);
+        if line.contains(symbol) {
+            for rel_off in find_symbol_byte_offsets(line, symbol, false) {
+                let start = line_start_byte + rel_off;
+                let end = start + symbol.len();
+                occurrences.push((start, end, (idx + 1) as u32));
+            }
+        }
+        line_start_byte += raw_line.len();
+    }
+    if occurrences.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut code_lines = BTreeSet::new();
+    let mut text_lines = BTreeSet::new();
+
+    if let Some(lang) = infer_coverage_support_lang(path) {
+        let grep = lang.ast_grep(content);
+        let root = grep.root();
+        for (start, end, line_1based) in occurrences {
+            if span_is_in_text_literal(&root, start, end) {
+                text_lines.insert(line_1based);
+            } else {
+                code_lines.insert(line_1based);
+            }
+        }
+    } else {
+        for (_, _, line_1based) in occurrences {
+            code_lines.insert(line_1based);
+        }
+    }
+
+    // Lines with at least one code mention belong exclusively in `code_lines`.
+    for line in &code_lines {
+        text_lines.remove(line);
+    }
+
+    (
+        code_lines.into_iter().collect(),
+        text_lines.into_iter().collect(),
+    )
+}
+
+/// Scan `cwd` (respecting `.gitignore` and skipping build/vendor directories) for same-language
+/// files containing `symbol` as a whole word, classifying code vs comment/string-only mentions.
+async fn scan_workspace_symbol_mentions(
+    cwd: &Path,
+    family: LanguageFamily,
+    symbol: &str,
+    cancel: &CancellationToken,
+) -> RebarResult<WorkspaceSymbolScan> {
+    let norm_cwd = canonicalize_or_normalize(cwd);
+    let sym = symbol.to_string();
+    let cancel_clone = cancel.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let mut scan = WorkspaceSymbolScan {
+            symbol: sym.clone(),
+            family: Some(family),
+            ..WorkspaceSymbolScan::default()
+        };
+
+        let walker = WalkBuilder::new(&norm_cwd)
+            .standard_filters(true)
+            .filter_entry(|entry| {
+                if entry.depth() == 0 {
+                    return true;
+                }
+                if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                    if let Some(name) = entry.file_name().to_str() {
+                        if COVERAGE_SKIP_DIRS.contains(&name) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            })
+            .build();
+
+        for entry_res in walker {
+            if cancel_clone.is_cancelled() {
+                return Err(RebarError::Cancelled(
+                    "coverage scan cancelled.".to_string(),
+                ));
+            }
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let path = entry.path();
+            if detect_language(path).is_none_or(|(f, _)| f != family) {
+                continue;
+            }
+            if scan.files_scanned >= COVERAGE_SCAN_MAX_FILES {
+                scan.hit_file_cap = true;
+                break;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.len() > COVERAGE_SCAN_MAX_FILE_BYTES {
+                scan.files_skipped_oversized += 1;
+                continue;
+            }
+            scan.files_scanned += 1;
+            let Ok(content) = std::fs::read_to_string(path) else {
+                continue;
+            };
+            if !content.contains(&sym) {
+                continue;
+            }
+            let (code_lines, text_only_lines) = classify_file_symbol_mentions(path, &content, &sym);
+            if code_lines.is_empty() && text_only_lines.is_empty() {
+                continue;
+            }
+            let abs_path = canonicalize_or_normalize(path);
+            let rel_path = format_rel_path(&abs_path, &norm_cwd);
+            scan.files.push(FileSymbolMention {
+                abs_path,
+                rel_path,
+                code_lines,
+                text_only_lines,
+            });
+        }
+
+        scan.files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        Ok(scan)
+    })
+    .await
+    .map_err(|err| RebarError::Internal(format!("coverage scan task failed: {err}")))?
+}
+
+fn evaluate_coverage_guard(
+    scan: &WorkspaceSymbolScan,
+    covered_files: &HashSet<PathBuf>,
+) -> CoverageGuardReport {
+    let mut report = CoverageGuardReport {
+        symbol: scan.symbol.clone(),
+        family: scan.family,
+        files_skipped_oversized: scan.files_skipped_oversized,
+        hit_file_cap: scan.hit_file_cap,
+        ..CoverageGuardReport::default()
+    };
+
+    for m in &scan.files {
+        if covered_files.contains(&m.abs_path) {
+            continue;
+        }
+        if !m.code_lines.is_empty() {
+            report.unlisted_code.push(m.clone());
+        } else if !m.text_only_lines.is_empty() {
+            report.unlisted_text_only.push(m.clone());
+        }
+    }
+    report
+}
+
+fn format_line_list(lines: &[u32]) -> String {
+    const MAX_LINES: usize = 6;
+    let shown: Vec<String> = lines
+        .iter()
+        .take(MAX_LINES)
+        .map(std::string::ToString::to_string)
+        .collect();
+    let noun = if lines.len() == 1 { "line" } else { "lines" };
+    if lines.len() > MAX_LINES {
+        format!(
+            "{noun} {}, +{} more",
+            shown.join(", "),
+            lines.len() - MAX_LINES
+        )
+    } else {
+        format!("{noun} {}", shown.join(", "))
+    }
+}
+
+fn format_coverage_guard_notice(
+    report: &CoverageGuardReport,
+    context_label: &str,
+    server_id: &str,
+    is_rename_preview: bool,
+) -> Option<String> {
+    if !report.has_any_notice() {
+        return None;
+    }
+
+    let lang_label = report
+        .family
+        .map_or("same-language", LanguageFamily::display_name);
+    let mut out = String::new();
+
+    if !report.unlisted_code.is_empty() {
+        let total = report.unlisted_code.len();
+        let _ = write!(
+            out,
+            "Coverage warning ({context_label}): {total} other {lang_label} file(s) in this workspace contain `{}` in code but were not returned by `{server_id}` (could be unindexed/excluded files, cross-package references, or unrelated same-name symbols):",
+            report.symbol
+        );
+        for m in report
+            .unlisted_code
+            .iter()
+            .take(COVERAGE_WARNING_FILE_LIMIT)
+        {
+            let _ = write!(
+                out,
+                "\n  - {} ({})",
+                m.rel_path,
+                format_line_list(&m.code_lines)
+            );
+        }
+        if total > COVERAGE_WARNING_FILE_LIMIT {
+            let _ = write!(
+                out,
+                "\n  ... {} more unlisted file(s) not shown.",
+                total - COVERAGE_WARNING_FILE_LIMIT
+            );
+        }
+        if is_rename_preview {
+            out.push_str(
+                "\nApplying with `apply: true` will refuse until these files are verified; re-run with `force: true` ONLY after confirming they are unrelated same-name symbols.",
+            );
+        }
+    }
+
+    if !report.unlisted_text_only.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        let total = report.unlisted_text_only.len();
+        let _ = write!(
+            out,
+            "Note: {total} other {lang_label} file(s) mention `{}` only in comments/strings:",
+            report.symbol
+        );
+        for m in report
+            .unlisted_text_only
+            .iter()
+            .take(COVERAGE_WARNING_FILE_LIMIT)
+        {
+            let _ = write!(
+                out,
+                "\n  - {} ({})",
+                m.rel_path,
+                format_line_list(&m.text_only_lines)
+            );
+        }
+        if total > COVERAGE_WARNING_FILE_LIMIT {
+            let _ = write!(
+                out,
+                "\n  ... {} more file(s) not shown.",
+                total - COVERAGE_WARNING_FILE_LIMIT
+            );
+        }
+    }
+
+    if report.hit_file_cap || report.files_skipped_oversized > 0 {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        let mut parts = Vec::new();
+        if report.hit_file_cap {
+            parts.push(format!(
+                "workspace scan capped at {COVERAGE_SCAN_MAX_FILES} files"
+            ));
+        }
+        if report.files_skipped_oversized > 0 {
+            parts.push(format!(
+                "{} file(s) exceeded {} KiB scan limit",
+                report.files_skipped_oversized,
+                COVERAGE_SCAN_MAX_FILE_BYTES / 1024
+            ));
+        }
+        let _ = write!(out, "Coverage scan disclosure: {}.", parts.join("; "));
+    }
+
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn format_rename_coverage_refusal(
+    report: &CoverageGuardReport,
+    new_name: &str,
+    covered_count: usize,
+    server_id: &str,
+) -> String {
+    let lang_label = report
+        .family
+        .map_or("same-language", LanguageFamily::display_name);
+    let total = report.unlisted_code.len();
+    let mut out = format!(
+        "Refused to apply rename `{}` -> `{new_name}`: `{server_id}` edit covers {covered_count} file(s), but {total} other {lang_label} file(s) in this workspace contain `{}` in code:",
+        report.symbol, report.symbol
+    );
+    for m in report
+        .unlisted_code
+        .iter()
+        .take(COVERAGE_WARNING_FILE_LIMIT)
+    {
+        let _ = write!(
+            out,
+            "\n  - {} ({})",
+            m.rel_path,
+            format_line_list(&m.code_lines)
+        );
+    }
+    if total > COVERAGE_WARNING_FILE_LIMIT {
+        let _ = write!(
+            out,
+            "\n  ... {} more unlisted file(s) not shown.",
+            total - COVERAGE_WARNING_FILE_LIMIT
+        );
+    }
+    out.push_str(
+        "\nNo files were modified. Inspect these files first (the server may have missed cross-package/excluded files, or they may be unrelated same-name symbols). Re-run `lsp_rename` with `apply: true` and `force: true` ONLY after confirming the unlisted mentions should not be renamed.",
+    );
+    out
+}
+
+fn workspace_edit_covered_files(edit: &WorkspaceEdit) -> HashSet<PathBuf> {
+    let mut covered = HashSet::new();
+    for op in extract_workspace_ops(edit) {
+        match op {
+            PlannedWorkspaceOp::TextEdits { uri, edits } if !edits.is_empty() => {
+                if let Some(path) = url_to_path(&uri) {
+                    covered.insert(canonicalize_or_normalize(&path));
+                }
+            }
+            PlannedWorkspaceOp::CreateFile { uri, .. }
+            | PlannedWorkspaceOp::DeleteFile { uri, .. } => {
+                if let Some(path) = url_to_path(&uri) {
+                    covered.insert(canonicalize_or_normalize(&path));
+                }
+            }
+            PlannedWorkspaceOp::RenameFile {
+                old_uri, new_uri, ..
+            } => {
+                if let Some(path) = url_to_path(&old_uri) {
+                    covered.insert(canonicalize_or_normalize(&path));
+                }
+                if let Some(path) = url_to_path(&new_uri) {
+                    covered.insert(canonicalize_or_normalize(&path));
+                }
+            }
+            _ => {}
+        }
+    }
+    covered
+}
+
+fn locations_covered_files(locations: &[Location]) -> HashSet<PathBuf> {
+    let mut covered = HashSet::new();
+    for loc in locations {
+        if let Some(path) = url_to_path(&loc.uri) {
+            covered.insert(canonicalize_or_normalize(&path));
+        }
+    }
+    covered
+}
+
+fn resolve_query_symbol_name(
+    text: &str,
+    position: Position,
+    symbol_arg: Option<&str>,
+    occurrence: Option<usize>,
+) -> Option<String> {
+    symbol_arg
+        .and_then(|spec| {
+            parse_symbol_and_occurrence(spec, occurrence)
+                .ok()
+                .map(|(sym, _)| sym)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| extract_symbol_at_position(text, position))
+        .filter(|s| is_bare_identifier(s))
 }
 
 fn find_local_executable(bin_dir: &Path, name: &str) -> Option<PathBuf> {
@@ -1757,6 +2444,9 @@ struct LspClient {
     diagnostics: Arc<Mutex<DiagnosticsStore>>,
     diagnostics_notify: Arc<Notify>,
     open_docs: Mutex<HashMap<String, OpenDocState>>,
+    /// Distinct TypeScript/JavaScript `tsconfig.json`/`jsconfig.json` directories already primed
+    /// with at least one `didOpen` document in this long-lived server process.
+    primed_ts_projects: Mutex<HashSet<PathBuf>>,
     server_capabilities: RwLock<Value>,
     dynamic_capabilities: Arc<Mutex<HashMap<String, String>>>,
     progress: Arc<Mutex<ProgressState>>,
@@ -1999,6 +2689,7 @@ impl LspClient {
             diagnostics,
             diagnostics_notify,
             open_docs: Mutex::new(HashMap::new()),
+            primed_ts_projects: Mutex::new(HashSet::new()),
             server_capabilities: RwLock::new(json!({})),
             dynamic_capabilities,
             progress,
@@ -2664,6 +3355,126 @@ impl LspClient {
             }
         }
         any_changed
+    }
+
+    /// For TypeScript/JavaScript monorepos (`tsrs` / `tsgo` load each package's `tsconfig.json`
+    /// lazily on first open), prime every workspace package mentioning the queried symbol by
+    /// opening one seed file per unprimed `tsconfig.json`/`jsconfig.json` directory (plus any
+    /// loose mentioning files outside a config).
+    async fn prime_ts_projects_for_scan(
+        &self,
+        scan: &WorkspaceSymbolScan,
+        cancel: &CancellationToken,
+    ) -> usize {
+        if self.language_family != LanguageFamily::TypeScript {
+            return 0;
+        }
+        let norm_root = canonicalize_or_normalize(&self.root_dir);
+        let mut seeds: Vec<(PathBuf, &'static str)> = Vec::new();
+        let mut loose_count = 0usize;
+
+        {
+            let mut primed = self.primed_ts_projects.lock().await;
+            let open_docs = self.open_docs.lock().await;
+            for mention in &scan.files {
+                if mention.code_lines.is_empty() {
+                    continue;
+                }
+                if !mention.abs_path.starts_with(&norm_root) {
+                    continue;
+                }
+                let Some((_, lang_id)) = detect_language(&mention.abs_path) else {
+                    continue;
+                };
+                if let Some(cfg_dir) = nearest_ts_config_dir(&mention.abs_path, &norm_root) {
+                    if primed.insert(cfg_dir) {
+                        seeds.push((mention.abs_path.clone(), lang_id));
+                    }
+                } else if loose_count < COVERAGE_LOOSE_TS_PRIME_LIMIT {
+                    let already_open = path_to_url(&mention.abs_path)
+                        .ok()
+                        .is_some_and(|u| open_docs.contains_key(&uri_norm_key(&u)));
+                    if !already_open {
+                        loose_count += 1;
+                        seeds.push((mention.abs_path.clone(), lang_id));
+                    }
+                }
+            }
+        }
+
+        let mut opened = 0usize;
+        for (path, lang_id) in seeds {
+            if cancel.is_cancelled() {
+                break;
+            }
+            if self
+                .sync_file_from_disk(&path, lang_id, false)
+                .await
+                .is_ok()
+            {
+                opened += 1;
+            }
+        }
+        if opened > 0 {
+            self.wait_for_progress_idle(Duration::from_secs(3), cancel)
+                .await;
+        }
+        opened
+    }
+
+    /// Open up to `COVERAGE_RETRY_OPEN_LIMIT` unlisted same-language files that are not yet open
+    /// in this client so a single retry can catch excluded/inferred-project files or lazily
+    /// loaded packages.
+    async fn open_unlisted_files_for_retry(
+        &self,
+        unlisted: &[FileSymbolMention],
+        cancel: &CancellationToken,
+    ) -> usize {
+        let norm_root = canonicalize_or_normalize(&self.root_dir);
+        let mut to_open: Vec<(PathBuf, &'static str)> = Vec::new();
+
+        {
+            let open_docs = self.open_docs.lock().await;
+            for mention in unlisted {
+                if to_open.len() >= COVERAGE_RETRY_OPEN_LIMIT {
+                    break;
+                }
+                if !mention.abs_path.starts_with(&norm_root) {
+                    continue;
+                }
+                let Some((family, lang_id)) = detect_language(&mention.abs_path) else {
+                    continue;
+                };
+                if family != self.language_family {
+                    continue;
+                }
+                let already_open = path_to_url(&mention.abs_path)
+                    .ok()
+                    .is_some_and(|u| open_docs.contains_key(&uri_norm_key(&u)));
+                if !already_open {
+                    to_open.push((mention.abs_path.clone(), lang_id));
+                }
+            }
+        }
+
+        let mut opened = 0usize;
+        for (path, lang_id) in to_open {
+            if cancel.is_cancelled() {
+                break;
+            }
+            if self
+                .sync_file_from_disk(&path, lang_id, false)
+                .await
+                .is_ok()
+            {
+                opened += 1;
+            }
+        }
+        if opened > 0 {
+            self.wait_for_progress_idle(Duration::from_secs(3), cancel)
+                .await;
+        }
+        opened
     }
 
     /// Close any open document at or under `target_path` (`didClose`) and clear its diagnostics.
@@ -3511,7 +4322,7 @@ impl LspManager {
                 file_path.display()
             ))
         })?;
-        let root_dir = find_project_root(file_path, cwd, family.root_markers());
+        let root_dir = find_project_root_for_family(family, file_path, cwd);
         let client = self
             .get_or_start_for_family(family, &root_dir, cwd, cancel)
             .await?;
@@ -6559,20 +7370,34 @@ pub async fn run_lsp_detailed_with_budget(
             let (uri, _, _) = client
                 .sync_file_from_disk(&target_file, language_id, false)
                 .await?;
-            let position = resolve_position_in_file(
-                &target_file,
+            let target_text = tokio::fs::read_to_string(&target_file).await?;
+            let position = resolve_position_in_text(
+                &target_text,
                 args.line,
                 args.column,
                 args.symbol.as_deref(),
                 args.occurrence,
-            )
-            .await?;
+            )?;
+            let query_symbol = resolve_query_symbol_name(
+                &target_text,
+                position,
+                args.symbol.as_deref(),
+                args.occurrence,
+            );
+            let workspace_scan = if let Some(ref sym) = query_symbol {
+                let scan =
+                    scan_workspace_symbol_mentions(cwd, client.language_family, sym, &cancel)
+                        .await?;
+                client.prime_ts_projects_for_scan(&scan, &cancel).await;
+                Some(scan)
+            } else {
+                None
+            };
             client
                 .wait_for_progress_idle(PROGRESS_WAIT_TIMEOUT, &cancel)
                 .await;
 
-            let mut locations: Vec<Location> = Vec::new();
-            for attempt in 0..3 {
+            let fetch_refs = || async {
                 let val = client
                     .request_raw(
                         "textDocument/references",
@@ -6585,14 +7410,18 @@ pub async fn run_lsp_detailed_with_budget(
                         &cancel,
                     )
                     .await?;
-
-                locations = if val.is_null() {
-                    Vec::new()
+                if val.is_null() {
+                    Ok(Vec::new())
                 } else {
-                    serde_json::from_value(val).map_err(|err| {
+                    serde_json::from_value::<Vec<Location>>(val).map_err(|err| {
                         RebarError::External(format!("Failed parsing references response: {err}"))
-                    })?
-                };
+                    })
+                }
+            };
+
+            let mut locations: Vec<Location> = Vec::new();
+            for attempt in 0..3 {
+                locations = fetch_refs().await?;
 
                 if attempt == 2
                     || (!locations.is_empty()
@@ -6612,8 +7441,33 @@ pub async fn run_lsp_detailed_with_budget(
                 }
             }
 
+            let coverage_notice = if let Some(ref scan) = workspace_scan {
+                let mut guard = evaluate_coverage_guard(scan, &locations_covered_files(&locations));
+                if !guard.unlisted_code.is_empty() {
+                    let opened = client
+                        .open_unlisted_files_for_retry(&guard.unlisted_code, &cancel)
+                        .await;
+                    if opened == 0 {
+                        client
+                            .wait_for_progress_idle(Duration::from_secs(2), &cancel)
+                            .await;
+                        tokio::select! {
+                            _ = cancel.cancelled() => {
+                                return Err(RebarError::Cancelled("lsp references cancelled.".to_string()));
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                        }
+                    }
+                    locations = fetch_refs().await?;
+                    guard = evaluate_coverage_guard(scan, &locations_covered_files(&locations));
+                }
+                format_coverage_guard_notice(&guard, "references", &client.server_id, false)
+            } else {
+                None
+            };
+
             let preview_limit = args.limit.unwrap_or(DEFAULT_PREVIEW_ITEMS);
-            let formatted = format_locations_detailed(
+            let mut formatted = format_locations_detailed(
                 &locations,
                 cwd,
                 "reference",
@@ -6621,6 +7475,10 @@ pub async fn run_lsp_detailed_with_budget(
                 preview_bytes,
             )
             .await;
+            if let Some(ref notice) = coverage_notice {
+                let _ = write!(formatted.preview_text, "\n\n{notice}");
+                let _ = write!(formatted.full_text, "\n\n{notice}");
+            }
             let stored = if formatted.total > 0 {
                 let rel_target = format_rel_path(&target_file, cwd);
                 let summary = format!(
@@ -6690,14 +7548,29 @@ pub async fn run_lsp_detailed_with_budget(
             let (uri, _, _) = client
                 .sync_file_from_disk(&target_file, language_id, false)
                 .await?;
-            let position = resolve_position_in_file(
-                &target_file,
+            let target_text = tokio::fs::read_to_string(&target_file).await?;
+            let position = resolve_position_in_text(
+                &target_text,
                 args.line,
                 args.column,
                 args.symbol.as_deref(),
                 args.occurrence,
-            )
-            .await?;
+            )?;
+            if action == "incoming_calls" && client.language_family == LanguageFamily::TypeScript {
+                if let Some(sym) = resolve_query_symbol_name(
+                    &target_text,
+                    position,
+                    args.symbol.as_deref(),
+                    args.occurrence,
+                ) {
+                    if let Ok(scan) =
+                        scan_workspace_symbol_mentions(cwd, client.language_family, &sym, &cancel)
+                            .await
+                    {
+                        client.prime_ts_projects_for_scan(&scan, &cancel).await;
+                    }
+                }
+            }
             client
                 .wait_for_progress_idle(PROGRESS_WAIT_TIMEOUT, &cancel)
                 .await;
@@ -7068,8 +7941,10 @@ async fn run_lsp_impact_tier1(
         bfs_entries = graph.flatten();
     }
 
-    // 2. Also run `textDocument/references` (excluding declaration) to catch non-call references
-    //    (types, interfaces, fields, re-exports, or servers without call hierarchy).
+    // 2. Also run `textDocument/references` (with `includeDeclaration: true`, filtering out the
+    //    queried declaration site below) so merged value+type declarations (e.g. TypeScript
+    //    `export const Foo = Schema.Struct(...); export type Foo = ...`) and `import` bindings are
+    //    never dropped by servers that treat imports/merged types as declarations.
     let mut ref_locations: Vec<Location> = Vec::new();
     let mut refs_succeeded = false;
     let mut refs_error: Option<String> = None;
@@ -7085,7 +7960,7 @@ async fn run_lsp_impact_tier1(
                 json!({
                     "textDocument": { "uri": uri.as_str() },
                     "position": position,
-                    "context": { "includeDeclaration": false }
+                    "context": { "includeDeclaration": true }
                 }),
                 DEFAULT_REQUEST_TIMEOUT,
                 cancel,
@@ -7257,8 +8132,9 @@ async fn run_impact(
         })
         .or_else(|| extract_symbol_at_position(&target_text, position));
 
-    // Tier 1: Verified LSP callHierarchy + references.
+    // Tier 1: Verified LSP callHierarchy + references (with monorepo TS priming + coverage guard).
     let mut tier1_result: Option<(Vec<ImpactEntry>, Option<String>)> = None;
+    let mut tier1_coverage_notice: Option<String> = None;
     let mut lsp_fallback_reason: Option<String> = None;
 
     match manager
@@ -7266,6 +8142,20 @@ async fn run_impact(
         .await
     {
         Ok((client, language_id)) => {
+            let workspace_scan = if let Some(ref sym) = fallback_symbol_name {
+                if is_bare_identifier(sym) {
+                    let scan =
+                        scan_workspace_symbol_mentions(cwd, client.language_family, sym, cancel)
+                            .await?;
+                    client.prime_ts_projects_for_scan(&scan, cancel).await;
+                    Some(scan)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             match run_lsp_impact_tier1(
                 &client,
                 target_file,
@@ -7279,7 +8169,58 @@ async fn run_impact(
             )
             .await?
             {
-                Ok(verified) => tier1_result = Some(verified),
+                Ok(mut verified) => {
+                    if let Some(ref scan) = workspace_scan {
+                        let impact_covered = |entries: &[ImpactEntry]| -> HashSet<PathBuf> {
+                            let mut set = HashSet::with_capacity(entries.len() + 1);
+                            set.insert(canonicalize_or_normalize(target_file));
+                            for e in entries {
+                                set.insert(canonicalize_or_normalize(&cwd.join(&e.rel_path)));
+                            }
+                            set
+                        };
+                        let mut guard = evaluate_coverage_guard(scan, &impact_covered(&verified.0));
+                        if !guard.unlisted_code.is_empty() {
+                            let opened = client
+                                .open_unlisted_files_for_retry(&guard.unlisted_code, cancel)
+                                .await;
+                            if opened == 0 {
+                                client
+                                    .wait_for_progress_idle(Duration::from_secs(2), cancel)
+                                    .await;
+                                tokio::select! {
+                                    _ = cancel.cancelled() => {
+                                        return Err(RebarError::Cancelled("lsp impact cancelled.".to_string()));
+                                    }
+                                    _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                                }
+                            }
+                            if let Ok(retried) = run_lsp_impact_tier1(
+                                &client,
+                                target_file,
+                                language_id,
+                                &target_text,
+                                position,
+                                cwd,
+                                max_depth,
+                                collect_limit,
+                                cancel,
+                            )
+                            .await?
+                            {
+                                verified = retried;
+                                guard = evaluate_coverage_guard(scan, &impact_covered(&verified.0));
+                            }
+                        }
+                        tier1_coverage_notice = format_coverage_guard_notice(
+                            &guard,
+                            "impact",
+                            &client.server_id,
+                            false,
+                        );
+                    }
+                    tier1_result = Some(verified);
+                }
                 Err(reason) => lsp_fallback_reason = Some(reason),
             }
         }
@@ -7388,7 +8329,7 @@ async fn run_impact(
         None
     };
 
-    let formatted = format_impact_output(
+    let mut formatted = format_impact_output(
         &symbol_label,
         &target_rel_path,
         target_line_1based,
@@ -7399,6 +8340,10 @@ async fn run_impact(
         preview_limit,
         preview_bytes,
     );
+    if let Some(ref notice) = tier1_coverage_notice {
+        let _ = write!(formatted.preview_text, "\n\n{notice}");
+        let _ = write!(formatted.full_text, "\n\n{notice}");
+    }
 
     let stored = if formatted.total > 0 {
         Some((
@@ -7993,8 +8938,7 @@ pub async fn collect_post_edit_diagnostics(
             unchecked.push((rel_path, "diagnostics cancelled".to_string()));
             continue;
         }
-        let root_dir =
-            canonicalize_or_normalize(&find_project_root(&path, cwd, family.root_markers()));
+        let root_dir = canonicalize_or_normalize(&find_project_root_for_family(family, &path, cwd));
         let root_key = (family, root_dir.clone());
         if let Some(reason) = failed_roots.get(&root_key) {
             unchecked.push((rel_path, reason.clone()));
@@ -8306,54 +9250,146 @@ pub async fn run_lsp_rename_detailed(
         .sync_file_from_disk(&target_file, language_id, false)
         .await?;
 
-    let position = resolve_position_in_file(
-        &target_file,
+    let target_text = tokio::fs::read_to_string(&target_file).await?;
+    let position = resolve_position_in_text(
+        &target_text,
         Some(args.line),
         None,
         Some(&args.symbol),
         None,
-    )
-    .await?;
+    )?;
+
+    let query_symbol = resolve_query_symbol_name(&target_text, position, Some(&args.symbol), None);
+    let workspace_scan = if let Some(ref sym) = query_symbol {
+        let scan =
+            scan_workspace_symbol_mentions(cwd, client.language_family, sym, &cancel).await?;
+        client.prime_ts_projects_for_scan(&scan, &cancel).await;
+        Some(scan)
+    } else {
+        None
+    };
 
     client
         .wait_for_progress_idle(PROGRESS_WAIT_TIMEOUT, &cancel)
         .await;
 
-    let val = client
-        .request_raw(
-            "textDocument/rename",
-            json!({
-                "textDocument": { "uri": uri.as_str() },
-                "position": position,
-                "newName": args.new_name
-            }),
-            DEFAULT_REQUEST_TIMEOUT,
-            &cancel,
-        )
-        .await?;
+    let fetch_rename = || async {
+        let val = client
+            .request_raw(
+                "textDocument/rename",
+                json!({
+                    "textDocument": { "uri": uri.as_str() },
+                    "position": position,
+                    "newName": args.new_name
+                }),
+                DEFAULT_REQUEST_TIMEOUT,
+                &cancel,
+            )
+            .await?;
+        if val.is_null() {
+            RebarResult::Ok(None)
+        } else {
+            let edit: WorkspaceEdit = serde_json::from_value(val).map_err(|err| {
+                RebarError::External(format!(
+                    "Failed parsing textDocument/rename response: {err}"
+                ))
+            })?;
+            if extract_workspace_ops(&edit).is_empty() {
+                RebarResult::Ok(None)
+            } else {
+                RebarResult::Ok(Some(edit))
+            }
+        }
+    };
 
-    if val.is_null() {
+    let mut workspace_edit = fetch_rename().await?;
+    let mut coverage_guard = workspace_scan.as_ref().map(|scan| {
+        let covered = workspace_edit
+            .as_ref()
+            .map_or_else(HashSet::new, workspace_edit_covered_files);
+        evaluate_coverage_guard(scan, &covered)
+    });
+
+    if let (Some(ref scan), Some(ref guard)) = (&workspace_scan, &coverage_guard) {
+        if !guard.unlisted_code.is_empty() {
+            let opened = client
+                .open_unlisted_files_for_retry(&guard.unlisted_code, &cancel)
+                .await;
+            if opened == 0 {
+                client
+                    .wait_for_progress_idle(Duration::from_secs(2), &cancel)
+                    .await;
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        return Err(RebarError::Cancelled("lsp_rename cancelled.".to_string()));
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                }
+            }
+            workspace_edit = fetch_rename().await?;
+            let covered = workspace_edit
+                .as_ref()
+                .map_or_else(HashSet::new, workspace_edit_covered_files);
+            coverage_guard = Some(evaluate_coverage_guard(scan, &covered));
+        }
+    }
+
+    let Some(workspace_edit) = workspace_edit else {
+        if args.apply && !args.force {
+            if let Some(ref guard) = coverage_guard {
+                if !guard.unlisted_code.is_empty() {
+                    return Err(RebarError::InvalidInput(format_rename_coverage_refusal(
+                        guard,
+                        &args.new_name,
+                        0,
+                        &client.server_id,
+                    )));
+                }
+            }
+        }
+        let mut msg = "Rename returned no edits.".to_string();
+        if let Some(ref guard) = coverage_guard {
+            if let Some(notice) =
+                format_coverage_guard_notice(guard, "lsp_rename", &client.server_id, !args.apply)
+            {
+                let _ = write!(msg, "\n\n{notice}");
+            }
+        }
         return Ok(LspRenameOutcome {
-            tool_result: ToolResult::text("Rename returned no edits."),
+            tool_result: ToolResult::text(msg),
             mutations: Vec::new(),
             touched_files: Vec::new(),
         });
-    }
-
-    let workspace_edit: WorkspaceEdit = serde_json::from_value(val).map_err(|err| {
-        RebarError::External(format!(
-            "Failed parsing textDocument/rename response: {err}"
-        ))
-    })?;
+    };
 
     if !args.apply {
-        let preview = format_rename_preview(&workspace_edit, cwd).await?;
+        let mut preview = format_rename_preview(&workspace_edit, cwd).await?;
+        if let Some(ref guard) = coverage_guard {
+            if let Some(notice) =
+                format_coverage_guard_notice(guard, "lsp_rename preview", &client.server_id, true)
+            {
+                let _ = write!(preview, "\n\n{notice}");
+            }
+        }
         Ok(LspRenameOutcome {
             tool_result: ToolResult::text(preview),
             mutations: Vec::new(),
             touched_files: Vec::new(),
         })
     } else {
+        if !args.force {
+            if let Some(ref guard) = coverage_guard {
+                if !guard.unlisted_code.is_empty() {
+                    let covered_count = workspace_edit_covered_files(&workspace_edit).len();
+                    return Err(RebarError::InvalidInput(format_rename_coverage_refusal(
+                        guard,
+                        &args.new_name,
+                        covered_count,
+                        &client.server_id,
+                    )));
+                }
+            }
+        }
         let (mut applied, mutations, touched_files) =
             apply_workspace_edit_to_disk(&client, &workspace_edit, cwd).await?;
         if args.diagnostics && !touched_files.is_empty() {
@@ -8362,6 +9398,13 @@ pub async fn run_lsp_rename_detailed(
             {
                 applied.push_str("\n\n");
                 applied.push_str(&diag_block);
+            }
+        }
+        if let Some(ref guard) = coverage_guard {
+            if let Some(notice) =
+                format_coverage_guard_notice(guard, "lsp_rename apply", &client.server_id, false)
+            {
+                let _ = write!(applied, "\n\n{notice}");
             }
         }
         Ok(LspRenameOutcome {
@@ -9522,14 +10565,19 @@ printf "Content-Length: %d\r\n\r\n%s" "${{#resp}}" "$resp"
         let tsrs = make_mock_lsp("tsrs", "7.1.0-beta.tsrs4");
         let tsgo = make_mock_lsp("tsgo", "7.0.0-dev");
 
-        // 1. Default priority: project-local effect-tsgo (tsrs) -> project-local tsrs -> project-local tsgo.
+        // 1. Default priority: project-local effect-tsgo (tsrs) -> project-local tsrs -> (optional PATH tsrs) -> project-local tsgo.
         let ordered =
             discover_typescript_candidates_with_override(dir.path(), dir.path(), None).unwrap();
         assert_eq!(ordered[0].candidate.server_id, "effect-tsgo-tsrs");
         assert_eq!(ordered[0].candidate.args, vec!["tsrs", "--lsp", "--stdio"]);
         assert_eq!(ordered[1].candidate.server_id, "tsrs");
         assert_eq!(ordered[1].candidate.args, vec!["--lsp", "--stdio"]);
-        assert_eq!(ordered[2].candidate.server_id, "tsgo");
+        assert_eq!(ordered[1].origin, "project-local");
+        let tsgo_pos = ordered
+            .iter()
+            .position(|c| c.candidate.server_id == "tsgo" && c.origin == "project-local")
+            .expect("project-local tsgo present");
+        assert!(tsgo_pos >= 2, "tsgo must rank after tsrs candidates");
 
         // 2. Doctor selection resolves effect-tsgo-tsrs by default with clear explanation.
         let default_sel = resolve_typescript_server_for_project(dir.path(), None);
@@ -10533,5 +11581,446 @@ while True:
             canonicalize_or_normalize(&native_bin)
         );
         assert_eq!(by_path[0].candidate.args, vec!["--lsp", "--stdio"]);
+    }
+
+    #[test]
+    fn monorepo_project_root_resolves_ts_pnpm_workspaces_and_cargo_workspaces() {
+        // 1. pnpm monorepo with NO root tsconfig.json and per-package tsconfigs.
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = canonicalize_or_normalize(dir.path());
+        std::fs::write(
+            cwd.join("pnpm-workspace.yaml"),
+            "packages:\n  - packages/*\n  - apps/*\n",
+        )
+        .unwrap();
+        let contracts_file = cwd.join("packages/contracts/src/pullRequest.ts");
+        let server_file = cwd.join("apps/server/src/speech.ts");
+        std::fs::create_dir_all(contracts_file.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(server_file.parent().unwrap()).unwrap();
+        std::fs::write(cwd.join("packages/contracts/tsconfig.json"), "{}").unwrap();
+        std::fs::write(cwd.join("apps/server/tsconfig.json"), "{}").unwrap();
+        std::fs::write(&contracts_file, "export interface PullRequestCheck {}\n").unwrap();
+        std::fs::write(&server_file, "export const x = 1;\n").unwrap();
+
+        assert_eq!(
+            find_project_root_for_family(LanguageFamily::TypeScript, &contracts_file, &cwd),
+            cwd
+        );
+        assert_eq!(
+            find_project_root_for_family(LanguageFamily::TypeScript, &server_file, &cwd),
+            cwd
+        );
+
+        // 2. package.json workspaces monorepo.
+        let dir2 = tempfile::tempdir().unwrap();
+        let cwd2 = canonicalize_or_normalize(dir2.path());
+        std::fs::write(
+            cwd2.join("package.json"),
+            r#"{"name":"mono","workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        let pkg_file = cwd2.join("packages/ui/src/index.ts");
+        std::fs::create_dir_all(pkg_file.parent().unwrap()).unwrap();
+        std::fs::write(cwd2.join("packages/ui/tsconfig.json"), "{}").unwrap();
+        std::fs::write(&pkg_file, "export const y = 2;\n").unwrap();
+        assert_eq!(
+            find_project_root_for_family(LanguageFamily::TypeScript, &pkg_file, &cwd2),
+            cwd2
+        );
+
+        // 3. Standalone subproject without monorepo root stays scoped to its package.
+        let dir3 = tempfile::tempdir().unwrap();
+        let cwd3 = canonicalize_or_normalize(dir3.path());
+        let sub = cwd3.join("sub");
+        let sub_file = sub.join("src/app.ts");
+        std::fs::create_dir_all(sub_file.parent().unwrap()).unwrap();
+        std::fs::write(sub.join("tsconfig.json"), "{}").unwrap();
+        std::fs::write(&sub_file, "export const z = 3;\n").unwrap();
+        assert_eq!(
+            find_project_root_for_family(LanguageFamily::TypeScript, &sub_file, &cwd3),
+            sub
+        );
+
+        // 4. Cargo workspace resolves member crate files to workspace root.
+        let dir4 = tempfile::tempdir().unwrap();
+        let cwd4 = canonicalize_or_normalize(dir4.path());
+        std::fs::write(
+            cwd4.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/a\"]\n",
+        )
+        .unwrap();
+        let member_file = cwd4.join("crates/a/src/lib.rs");
+        std::fs::create_dir_all(member_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            cwd4.join("crates/a/Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(&member_file, "pub fn hi() {}\n").unwrap();
+        assert_eq!(
+            find_project_root_for_family(LanguageFamily::Rust, &member_file, &cwd4),
+            cwd4
+        );
+    }
+
+    #[test]
+    fn classify_file_symbol_mentions_separates_code_jsx_templates_and_text_only() {
+        let path = Path::new("sample.tsx");
+        let src = "\
+import { Widget } from './widget';
+// Widget in comment
+const label = \"Widget in string\";
+const tmpl = `prefix ${Widget} suffix`;
+const tmpl_txt = `just Widget text`;
+export const el = <Widget>Widget</Widget>;
+export const txtOnly = <div>Widget</div>;
+";
+        let (code_lines, text_lines) = classify_file_symbol_mentions(path, src, "Widget");
+        assert_eq!(code_lines, vec![1, 4, 6]);
+        assert_eq!(text_lines, vec![2, 3, 5, 7]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn coverage_guard_primes_ts_packages_retries_warns_and_refuses_partial_rename() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = canonicalize_or_normalize(dir.path());
+        std::fs::write(
+            cwd.join("pnpm-workspace.yaml"),
+            "packages:\n  - packages/*\n",
+        )
+        .unwrap();
+
+        let pkg_a = cwd.join("packages/a");
+        let pkg_b = cwd.join("packages/b");
+        let pkg_c = cwd.join("packages/c");
+        let pkg_d = cwd.join("packages/d");
+        for p in [&pkg_a, &pkg_b, &pkg_c, &pkg_d] {
+            std::fs::create_dir_all(p.join("src")).unwrap();
+            std::fs::write(p.join("tsconfig.json"), "{}").unwrap();
+        }
+
+        let def_file = pkg_a.join("src/def.ts");
+        let consumer_file = pkg_b.join("src/consumer.ts");
+        let missed_file = pkg_c.join("src/missed.ts");
+        let doc_only_file = pkg_d.join("src/doc.ts");
+
+        let def_src = "export interface SharedToken { id: string; }\n";
+        let consumer_src = "import type { SharedToken } from '../../a/src/def';\nexport const t: SharedToken = { id: '1' };\n";
+        let missed_src = "export const orphan: SharedToken = { id: '2' };\n";
+        let doc_only_src = "// Mention of SharedToken only in a comment\nexport const ok = 1;\n";
+
+        std::fs::write(&def_file, def_src).unwrap();
+        std::fs::write(&consumer_file, consumer_src).unwrap();
+        std::fs::write(&missed_file, missed_src).unwrap();
+        std::fs::write(&doc_only_file, doc_only_src).unwrap();
+
+        let def_uri = path_to_url(&def_file).unwrap();
+        let consumer_uri = path_to_url(&consumer_file).unwrap();
+
+        // Mock TS LSP: returns references/rename for pkg_a + pkg_b ONLY once pkg_b has been opened
+        // via didOpen (simulating lazy tsrs/tsgo package loading!), and intentionally never returns
+        // pkg_c/src/missed.ts (simulating an unindexed/excluded file that triggers the guard!).
+        let mock_ts = cwd.join("mock-ts-lsp");
+        let script = format!(
+            r#"#!/bin/sh
+python3 -u -c '
+import sys, json
+
+DEF_URI = {def_uri:?}
+CONSUMER_URI = {consumer_uri:?}
+opened = set()
+
+def read_msg():
+    cl = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line: return None
+        if line in (b"\r\n", b"\n"): break
+        if line.lower().startswith(b"content-length:"):
+            cl = int(line.split(b":", 1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(cl)) if cl else None
+
+def send(obj):
+    b = json.dumps(obj).encode()
+    sys.stdout.buffer.write(f"Content-Length: {{len(b)}}\r\n\r\n".encode() + b)
+    sys.stdout.buffer.flush()
+
+while True:
+    m = read_msg()
+    if m is None: break
+    meth = m.get("method")
+    if meth == "initialize":
+        send({{"jsonrpc":"2.0","id":m["id"],"result":{{"capabilities":{{"referencesProvider":True,"renameProvider":True}}}}}})
+    elif meth == "textDocument/didOpen":
+        opened.add(m["params"]["textDocument"]["uri"])
+    elif meth == "textDocument/references":
+        locs = [{{"uri": DEF_URI, "range": {{"start": {{"line": 0, "character": 17}}, "end": {{"line": 0, "character": 28}}}}}}]
+        if CONSUMER_URI in opened:
+            locs.append({{"uri": CONSUMER_URI, "range": {{"start": {{"line": 0, "character": 14}}, "end": {{"line": 0, "character": 25}}}}}})
+            locs.append({{"uri": CONSUMER_URI, "range": {{"start": {{"line": 1, "character": 16}}, "end": {{"line": 1, "character": 27}}}}}})
+        send({{"jsonrpc":"2.0","id":m["id"],"result": locs}})
+    elif meth == "textDocument/rename":
+        new_name = m["params"]["newName"]
+        changes = {{
+            DEF_URI: [{{"range": {{"start": {{"line": 0, "character": 17}}, "end": {{"line": 0, "character": 28}}}}, "newText": new_name}}]
+        }}
+        if CONSUMER_URI in opened:
+            changes[CONSUMER_URI] = [
+                {{"range": {{"start": {{"line": 0, "character": 14}}, "end": {{"line": 0, "character": 25}}}}, "newText": new_name}},
+                {{"range": {{"start": {{"line": 1, "character": 16}}, "end": {{"line": 1, "character": 27}}}}, "newText": new_name}},
+            ]
+        send({{"jsonrpc":"2.0","id":m["id"],"result": {{"changes": changes}}}})
+    elif meth == "shutdown":
+        send({{"jsonrpc":"2.0","id":m["id"],"result": None}})
+    elif meth == "exit":
+        break
+    elif "id" in m:
+        send({{"jsonrpc":"2.0","id":m["id"],"error":{{"code":-32601,"message":"Method not found"}}}})
+'
+"#,
+            def_uri = def_uri.as_str(),
+            consumer_uri = consumer_uri.as_str(),
+        );
+        std::fs::write(&mock_ts, script).unwrap();
+        let mut perms = std::fs::metadata(&mock_ts).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock_ts, perms).unwrap();
+
+        let manager = LspManager::new();
+        let candidate = ServerCandidate {
+            server_id: "mock-tsrs".to_string(),
+            command: mock_ts,
+            args: vec![],
+            init_options: json!({}),
+            settings: json!({}),
+        };
+        let key = (LanguageFamily::TypeScript.id().to_string(), cwd.clone());
+        let _client = manager
+            .start_from_candidates(
+                key,
+                LanguageFamily::TypeScript,
+                &[candidate],
+                &cwd,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        // 1. `lsp references`: priming opens packages/b (so consumer.ts IS returned!),
+        //    and coverage guard warns about packages/c/src/missed.ts (code) & packages/d/src/doc.ts (comment).
+        let refs_res = run_lsp_detailed_with_budget(
+            &manager,
+            &cwd,
+            LspArgs {
+                action: "references".to_string(),
+                file: Some("packages/a/src/def.ts".to_string()),
+                line: Some(1),
+                column: None,
+                symbol: Some("SharedToken".to_string()),
+                occurrence: None,
+                query: None,
+                limit: None,
+                depth: None,
+                cochange: None,
+            },
+            crate::results::DEFAULT_PREVIEW_BYTES,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let refs_text = refs_res.tool_result.plain_text();
+        assert!(
+            refs_text.contains("packages/b/src/consumer.ts"),
+            "{refs_text}"
+        );
+        assert!(
+            refs_text
+                .contains("Coverage warning (references): 1 other TypeScript/JavaScript file(s)"),
+            "{refs_text}"
+        );
+        assert!(
+            refs_text.contains("packages/c/src/missed.ts (line 1)"),
+            "{refs_text}"
+        );
+        assert!(
+            refs_text.contains("packages/d/src/doc.ts (line 1)"),
+            "{refs_text}"
+        );
+
+        // 2. `lsp impact`: ALSO includes packages/b and emits the coverage warning for packages/c.
+        let impact_res = run_lsp_detailed_with_budget(
+            &manager,
+            &cwd,
+            LspArgs {
+                action: "impact".to_string(),
+                file: Some("packages/a/src/def.ts".to_string()),
+                line: Some(1),
+                column: None,
+                symbol: Some("SharedToken".to_string()),
+                occurrence: None,
+                query: None,
+                limit: None,
+                depth: Some(1),
+                cochange: Some(false),
+            },
+            crate::results::DEFAULT_PREVIEW_BYTES,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let impact_text = impact_res.tool_result.plain_text();
+        assert!(
+            impact_text.contains("packages/b/src/consumer.ts"),
+            "{impact_text}"
+        );
+        assert!(
+            impact_text
+                .contains("Coverage warning (impact): 1 other TypeScript/JavaScript file(s)"),
+            "{impact_text}"
+        );
+        assert!(
+            impact_text.contains("packages/c/src/missed.ts"),
+            "{impact_text}"
+        );
+
+        // 3. `lsp_rename` preview: shows edits for a+b AND warns loudly about packages/c/src/missed.ts.
+        let preview = run_lsp_rename_detailed(
+            &manager,
+            &cwd,
+            LspRenameArgs {
+                file: "packages/a/src/def.ts".to_string(),
+                line: 1,
+                symbol: "SharedToken".to_string(),
+                new_name: "RenamedToken".to_string(),
+                apply: false,
+                diagnostics: false,
+                force: false,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let preview_text = preview.tool_result.plain_text();
+        assert!(
+            preview_text.contains("packages/b/src/consumer.ts"),
+            "{preview_text}"
+        );
+        assert!(
+            preview_text.contains("Coverage warning (lsp_rename preview)"),
+            "{preview_text}"
+        );
+        assert!(
+            preview_text.contains("packages/c/src/missed.ts (line 1)"),
+            "{preview_text}"
+        );
+        assert!(preview_text.contains("force: true"), "{preview_text}");
+
+        // 4. `lsp_rename` apply: true WITHOUT force refuses and touches ZERO files on disk!
+        let refusal = run_lsp_rename_detailed(
+            &manager,
+            &cwd,
+            LspRenameArgs {
+                file: "packages/a/src/def.ts".to_string(),
+                line: 1,
+                symbol: "SharedToken".to_string(),
+                new_name: "RenamedToken".to_string(),
+                apply: true,
+                diagnostics: false,
+                force: false,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        let refusal_msg = refusal.to_string();
+        assert!(
+            refusal_msg.contains("Refused to apply rename"),
+            "{refusal_msg}"
+        );
+        assert!(
+            refusal_msg.contains("packages/c/src/missed.ts"),
+            "{refusal_msg}"
+        );
+        assert_eq!(std::fs::read_to_string(&def_file).unwrap(), def_src);
+        assert_eq!(
+            std::fs::read_to_string(&consumer_file).unwrap(),
+            consumer_src
+        );
+
+        // 5. Removing missed.ts leaves only comment-only doc.ts -> apply: true succeeds WITHOUT force
+        //    and appends the non-blocking comment/string note!
+        std::fs::remove_file(&missed_file).unwrap();
+        let applied_clean = run_lsp_rename_detailed(
+            &manager,
+            &cwd,
+            LspRenameArgs {
+                file: "packages/a/src/def.ts".to_string(),
+                line: 1,
+                symbol: "SharedToken".to_string(),
+                new_name: "RenamedToken".to_string(),
+                apply: true,
+                diagnostics: false,
+                force: false,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let applied_text = applied_clean.tool_result.plain_text();
+        assert!(applied_text.contains("Applied rename:"), "{applied_text}");
+        assert!(
+            applied_text.contains("only in comments/strings"),
+            "{applied_text}"
+        );
+        assert!(
+            applied_text.contains("packages/d/src/doc.ts"),
+            "{applied_text}"
+        );
+        assert!(std::fs::read_to_string(&def_file)
+            .unwrap()
+            .contains("RenamedToken"));
+        assert!(std::fs::read_to_string(&consumer_file)
+            .unwrap()
+            .contains("RenamedToken"));
+
+        // 6. Recreate missed.ts mentioning RenamedToken -> apply: true WITH force: true proceeds!
+        std::fs::write(
+            &missed_file,
+            "export const orphan: RenamedToken = { id: '2' };\n",
+        )
+        .unwrap();
+        let forced = run_lsp_rename_detailed(
+            &manager,
+            &cwd,
+            LspRenameArgs {
+                file: "packages/a/src/def.ts".to_string(),
+                line: 1,
+                symbol: "RenamedToken".to_string(),
+                new_name: "FinalToken".to_string(),
+                apply: true,
+                diagnostics: false,
+                force: true,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let forced_text = forced.tool_result.plain_text();
+        assert!(forced_text.contains("Applied rename:"), "{forced_text}");
+        assert!(
+            forced_text.contains("packages/c/src/missed.ts"),
+            "{forced_text}"
+        );
+        assert!(std::fs::read_to_string(&def_file)
+            .unwrap()
+            .contains("FinalToken"));
+        assert!(std::fs::read_to_string(&consumer_file)
+            .unwrap()
+            .contains("FinalToken"));
+
+        manager.shutdown_all().await;
     }
 }

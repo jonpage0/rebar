@@ -34,7 +34,7 @@ pub const SERVER_INSTRUCTIONS: &str = "\
 Use rebar whenever accuracy depends on language semantics, syntax structure, or safe rollback. Open a workspace once (`open_workspace`, or `snapshot_read` with `root`) and reuse the returned `workspace` handle across turns.\n\
 \n\
 Situation -> required rebar tool:\n\
-- Renaming a symbol (function, type, method, field, variable) -> `lsp_rename` (preview first, then `apply: true` with `diagnostics: true`); never text search-and-replace or regex scripts.\n\
+- Renaming a symbol (function, type, method, field, variable) -> `lsp_rename` (preview first, inspect any coverage-guard warnings for unlisted files, then `apply: true` with `diagnostics: true`; pass `force: true` only after verifying unlisted mentions are unrelated); never blind text search-and-replace or regex scripts.\n\
 - Changing a function/method signature, deleting code, or refactoring a shared symbol -> `lsp` (`action: \"impact\"` or `\"references\"`) first to find all callers, affected tests, and co-change files before editing.\n\
 - Finding where a symbol is defined, implemented, or typed -> `lsp` (`definition`, `type_definition`, `implementation`, `hover`, `symbols`) instead of grepping its spelling.\n\
 - Finding a code pattern (calls to a function, an expression, or a syntax shape, ignoring comments/strings) -> `ast_grep`, not text grep or regex.\n\
@@ -340,7 +340,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
         ),
         McpTool::new(
             "lsp_rename",
-            "Use whenever renaming a symbol (function, type, method, field, variable) across a project — never use text search-and-replace or regex scripts. Targets `file`, 1-based `line`, `symbol` text, and `new_name`. Preview (default) shows all files, locations, and source snippets the language server would edit; pass `apply: true` and `diagnostics: true` to apply and verify.",
+            "Use whenever renaming a symbol (function, type, method, field, variable) across a project — never use blind text search-and-replace or regex scripts. Targets `file`, 1-based `line`, `symbol` text, and `new_name`. Preview (default) shows all files, locations, source snippets, and any workspace coverage-guard warnings for unlisted same-language files mentioning the symbol; `apply: true` refuses if unlisted code mentions exist unless verified and overridden with `force: true`. Pass `diagnostics: true` with `apply: true` to verify touched files.",
             json!({
                 "type": "object",
                 "properties": {
@@ -356,6 +356,10 @@ pub fn builtin_catalog() -> Vec<McpTool> {
                     "diagnostics": {
                         "type": "boolean",
                         "description": "When applying edits, run post-edit LSP diagnostics on touched files and append errors/warnings or unchecked-file reasons in the same response."
+                    },
+                    "force": {
+                        "type": "boolean",
+                        "description": "When true alongside apply: true, proceed even if the workspace coverage guard finds unlisted same-language files containing the symbol in code (use only after confirming those mentions are unrelated same-name symbols)."
                     }
                 },
                 "required": ["workspace", "file", "line", "symbol", "new_name"],

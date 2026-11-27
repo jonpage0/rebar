@@ -4,7 +4,7 @@ Use the `rebar` MCP server (`rebar` in Claude Code, Codex, and direct installs; 
 
 ### Situation -> required tool
 
-- **Renaming a symbol (function, type, method, field, variable):** Use `lsp_rename` — preview first (omit `apply`), inspect the locations, then repeat with `apply: true` and `diagnostics: true`. Never use text search-and-replace or regex scripts to rename symbols.
+- **Renaming a symbol (function, type, method, field, variable):** Use `lsp_rename` — preview first (omit `apply`), inspect the locations and any coverage-guard warnings for unlisted files, then repeat with `apply: true` and `diagnostics: true` (pass `force: true` only after confirming any unlisted mentions are unrelated same-name symbols). Never use blind text search-and-replace or regex scripts to rename symbols.
 - **Changing a function/method signature, deleting code, or refactoring a shared symbol:** Run `lsp` with `action: "impact"` (default 1-hop depth; pass `depth: 2..4` for transitive callers; includes tree-sitter syntactic fallback when no LSP is installed and git co-change partners) or `action: "references"` *before* editing so no callers or tests are missed.
 - **Finding where a symbol is defined, implemented, or typed:** Use `lsp` (`definition`, `type_definition`, `implementation`, `hover`, `symbols`) rather than grepping its spelling. (`lsp` is read-only.)
 - **Finding a code pattern (all calls to a function, an expression, or a syntax shape):** Use `ast_grep` instead of text grep or regex so comments and strings are ignored (`lang` is optional and inferred per file; omit to match both `.ts` and `.tsx`). Use ordinary text search for literal strings, prose, and filenames.
