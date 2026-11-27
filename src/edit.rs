@@ -1598,7 +1598,10 @@ fn is_attribute_or_decorator_kind(kind: &str) -> bool {
 }
 
 fn is_comment_kind(kind: &str) -> bool {
-    matches!(kind, "comment" | "line_comment" | "block_comment")
+    matches!(
+        kind,
+        "comment" | "line_comment" | "block_comment" | "multiline_comment"
+    )
 }
 
 fn resolve_ast_block(lang: SupportLang, lines: &[String], start_line: usize) -> RebarResult<usize> {
@@ -1987,6 +1990,17 @@ fn is_standalone_on_line(
         .all(char::is_whitespace)
 }
 
+fn is_excluded_preamble_comment(lang: SupportLang, sib_start: usize, text: &str) -> bool {
+    let trimmed = text.trim_start();
+    // Never attach Unix shebang (`#!...`) on line 1 to the first declaration.
+    if sib_start == 1 && trimmed.starts_with("#!") {
+        return true;
+    }
+    // Never sweep module-level Rust inner doc comments (`//!`, `/*!`) into the first item;
+    // allow Doxygen `//!` / `/*!` item docs in C/C++.
+    lang == SupportLang::Rust && (trimmed.starts_with("//!") || trimmed.starts_with("/*!"))
+}
+
 fn find_attached_attr_start_line<D: ast_grep_core::Doc>(
     lang: SupportLang,
     source: &str,
@@ -1996,6 +2010,7 @@ fn find_attached_attr_start_line<D: ast_grep_core::Doc>(
     decl_start_line: usize,
 ) -> usize {
     let mut earliest_line = decl_start_line;
+    let mut reached_start = true;
     let mut i = decl_idx;
     while i > 0 {
         i -= 1;
@@ -2004,39 +2019,97 @@ fn find_attached_attr_start_line<D: ast_grep_core::Doc>(
         let sib_range = siblings[i].range();
         let Some((sib_start, sib_end)) = range_to_lines_1(source, line_starts, sib_range.clone())
         else {
+            reached_start = false;
             break;
         };
+
+        let standalone = is_standalone_on_line(source, line_starts, sib_start, sib_range.start);
+        let preceded_same_line_attachable = !standalone && i > 0 && {
+            let pk = siblings[i - 1].kind();
+            let pks = pk.as_ref();
+            (is_outer_attribute_or_decorator_kind(pks) || is_comment_kind(pks))
+                && range_to_lines_1(source, line_starts, siblings[i - 1].range())
+                    .is_some_and(|(_, prev_end)| prev_end == sib_start)
+        };
+
         if is_outer_attribute_or_decorator_kind(kind_str) {
-            if !is_standalone_on_line(source, line_starts, sib_start, sib_range.start) {
-                break;
+            if standalone {
+                earliest_line = sib_start;
+                continue;
             }
-            earliest_line = sib_start;
-            continue;
+            if preceded_same_line_attachable {
+                // Another attribute or comment shares this line before us (e.g. `#[A] #[B]`):
+                // defer moving `earliest_line` until the leftmost sibling on this line passes.
+                continue;
+            }
+            reached_start = false;
+            break;
         }
         if is_comment_kind(kind_str) {
-            // Only attach standalone comments (whitespace-only before the comment on its line),
-            // so a trailing comment on the previous statement (`const A = 1; // note`) NEVER pulls
-            // that preceding statement into this symbol's range.
-            if !is_standalone_on_line(source, line_starts, sib_start, sib_range.start) {
+            if !standalone {
+                if preceded_same_line_attachable {
+                    // Trailing comment on an attribute line (e.g. `#[allow(...)] // reason`) or
+                    // second comment on the same line: keep walking left without moving
+                    // `earliest_line` so an earlier attribute still attaches while a preceding
+                    // code statement (`const A = 1; // note`) still breaks.
+                    continue;
+                }
+                reached_start = false;
                 break;
             }
-            // Never sweep module-level Rust inner doc comments (`//!`, `/*!`) into the first item;
-            // allow Doxygen `//!` / `/*!` item docs in C/C++.
-            if lang == SupportLang::Rust {
-                let trimmed = siblings[i].text();
-                let trimmed = trimmed.trim_start();
-                if trimmed.starts_with("//!") || trimmed.starts_with("/*!") {
-                    break;
-                }
+            if is_excluded_preamble_comment(lang, sib_start, siblings[i].text().as_ref()) {
+                reached_start = false;
+                break;
             }
             if sib_end.saturating_add(1) >= earliest_line {
                 earliest_line = sib_start;
                 continue;
             }
+            reached_start = false;
             break;
         }
+        reached_start = false;
         break;
     }
+
+    // In tree-sitter Python and Ruby, comments immediately before the first member of a class or
+    // module body sit as preceding siblings of the body container (`block` / `body_statement`)
+    // rather than inside it. Continue upward over those contiguous standalone comments.
+    if reached_start && matches!(lang, SupportLang::Python | SupportLang::Ruby) {
+        if let Some(body) = siblings.get(decl_idx).and_then(|n| n.parent()) {
+            if matches!(body.kind().as_ref(), "block" | "body_statement") {
+                let mut cursor = body.prev();
+                while let Some(sib) = cursor {
+                    cursor = sib.prev();
+                    if !sib.is_named() {
+                        continue;
+                    }
+                    let kind = sib.kind();
+                    if !is_comment_kind(kind.as_ref()) {
+                        break;
+                    }
+                    let sib_range = sib.range();
+                    let Some((sib_start, sib_end)) =
+                        range_to_lines_1(source, line_starts, sib_range.clone())
+                    else {
+                        break;
+                    };
+                    if !is_standalone_on_line(source, line_starts, sib_start, sib_range.start) {
+                        break;
+                    }
+                    if is_excluded_preamble_comment(lang, sib_start, sib.text().as_ref()) {
+                        break;
+                    }
+                    if sib_end.saturating_add(1) >= earliest_line {
+                        earliest_line = sib_start;
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
     earliest_line
 }
 
@@ -6674,6 +6747,138 @@ mod tests {
         assert!(
             py_outline.contains("L1-L3 (3 lines) [fn] helper"),
             "{py_outline}"
+        );
+
+        // R3-D1 regression: `#[attr] // reason`, `#[A] #[B]` on one line, and TS `@D() // reason`
+        // or `@A() @B()` keep their attributes and doc comments attached during CUT/PUT sym:.
+        let rs_attr_comment = dir.path().join("attr_comment.rs");
+        tokio::fs::write(
+            &rs_attr_comment,
+            concat!(
+                "/// Doc for one.\n",
+                "#[allow(dead_code)] // used by tests only\n",
+                "fn one() {}\n",
+                "\n",
+                "fn two() {}\n",
+                "\n",
+                "#[derive(Debug)] #[repr(C)]\n",
+                "pub struct Stacked;\n",
+                "\n",
+                "pub struct Plain;\n",
+            ),
+        )
+        .await
+        .unwrap();
+        let rs_ac_outline = read_ok(dir.path(), &store, "attr_comment.rs:outline").await;
+        assert!(
+            rs_ac_outline.contains("L1-L3 (3 lines) [fn] one"),
+            "{rs_ac_outline}"
+        );
+        assert!(
+            rs_ac_outline.contains("L7-L8 (2 lines) [struct] Stacked"),
+            "{rs_ac_outline}"
+        );
+        let rs_ac_tag = extract_header(&read_ok(dir.path(), &store, "attr_comment.rs").await);
+        edit_ok(
+            dir.path(),
+            &store,
+            &format!("{rs_ac_tag}\nCUT sym:one @a\nPUT >sym:Plain @a"),
+        )
+        .await;
+        let rs_ac_after = tokio::fs::read_to_string(&rs_attr_comment).await.unwrap();
+        let two_idx = rs_ac_after.find("fn two()").unwrap();
+        assert!(
+            !rs_ac_after[..two_idx].contains("allow(dead_code)")
+                && !rs_ac_after[..two_idx].contains("Doc for one"),
+            "doc comment and attributed line must move with `one`, not remain above `two`:\n{rs_ac_after}"
+        );
+
+        let ts_dec = dir.path().join("dec.ts");
+        tokio::fs::write(
+            &ts_dec,
+            "class Svc {\n  // doc\n  @D() // why\n  first() {}\n  @A() @B()\n  second() {}\n}\n",
+        )
+        .await
+        .unwrap();
+        let ts_dec_outline = read_ok(dir.path(), &store, "dec.ts:outline").await;
+        assert!(
+            ts_dec_outline.contains("L2-L4 (3 lines) [method] Svc::first"),
+            "{ts_dec_outline}"
+        );
+        assert!(
+            ts_dec_outline.contains("L5-L6 (2 lines) [method] Svc::second"),
+            "{ts_dec_outline}"
+        );
+
+        // R3-D2 regression: first documented method of a Ruby or Python class/module attaches its comment.
+        let rb_cls = dir.path().join("cls.rb");
+        tokio::fs::write(
+            &rb_cls,
+            "class F\n  # doc first\n  def first\n    1\n  end\n\n  # doc second\n  def second\n    2\n  end\nend\n",
+        )
+        .await
+        .unwrap();
+        let rb_cls_outline = read_ok(dir.path(), &store, "cls.rb:outline").await;
+        assert!(
+            rb_cls_outline.contains("L2-L5 (4 lines) [method] F::first"),
+            "{rb_cls_outline}"
+        );
+        let rb_cls_tag = extract_header(&read_ok(dir.path(), &store, "cls.rb").await);
+        edit_ok(
+            dir.path(),
+            &store,
+            &format!("{rb_cls_tag}\nCUT sym:F::first @m\nPUT >sym:F::second @m"),
+        )
+        .await;
+        let rb_cls_after = tokio::fs::read_to_string(&rb_cls).await.unwrap();
+        let rb_second_idx = rb_cls_after.find("# doc second").unwrap();
+        assert!(
+            !rb_cls_after[..rb_second_idx].contains("# doc first"),
+            "Ruby first method doc should move with F::first:\n{rb_cls_after}"
+        );
+
+        let py_cls = dir.path().join("cls.py");
+        tokio::fs::write(
+            &py_cls,
+            "#!/usr/bin/env python3\nclass F:\n    # doc first\n    def first(self):\n        return 1\n\n    # doc second\n    def second(self):\n        return 2\n",
+        )
+        .await
+        .unwrap();
+        let py_cls_outline = read_ok(dir.path(), &store, "cls.py:outline").await;
+        assert!(
+            py_cls_outline.contains("L2-L9 (8 lines) [class] F"),
+            "shebang on L1 must not attach to class F:\n{py_cls_outline}"
+        );
+        assert!(
+            py_cls_outline.contains("L3-L5 (3 lines) [method] F::first"),
+            "Python first method doc must attach to F::first:\n{py_cls_outline}"
+        );
+
+        // R3-D3 regression: Kotlin KDoc (`/** ... */`) and Swift block doc comments attach cleanly.
+        let kt_path = dir.path().join("Doc.kt");
+        tokio::fs::write(
+            &kt_path,
+            "/**\n * KDoc for top.\n */\nfun top(): Int {\n    return 1\n}\n",
+        )
+        .await
+        .unwrap();
+        let kt_outline = read_ok(dir.path(), &store, "Doc.kt:outline").await;
+        assert!(
+            kt_outline.contains("L1-L6 (6 lines) [fn] top"),
+            "{kt_outline}"
+        );
+
+        let swift_path = dir.path().join("Doc.swift");
+        tokio::fs::write(
+            &swift_path,
+            "/** Swift block doc */\npublic func top() -> Int {\n    return 1\n}\n",
+        )
+        .await
+        .unwrap();
+        let swift_outline = read_ok(dir.path(), &store, "Doc.swift:outline").await;
+        assert!(
+            swift_outline.contains("L1-L4 (4 lines) [fn] top"),
+            "{swift_outline}"
         );
     }
 }

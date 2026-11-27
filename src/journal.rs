@@ -1326,8 +1326,8 @@ fn try_persist_transaction(
         }
     }
 
-    // Sync with any newer `tx_<seq>.json` on disk before checking limits so even an oversized
-    // in-memory-only transaction never collides with another session's persisted `tx_N` ID.
+    // Sync with any newer `tx_<seq>.json` on disk before checking limits so an oversized
+    // in-memory-only transaction avoids colliding with already-persisted IDs.
     let disk_max = scan_max_tx_seq_on_disk(&cfg.dir);
     if disk_max >= tx.seq {
         let bumped = disk_max.saturating_add(1);
@@ -1376,16 +1376,8 @@ fn try_persist_transaction(
             })
             .collect();
 
-        // Sync with any newer `tx_<seq>.json` written by sibling sessions or handles, then claim
-        // a globally unique `tx_<seq>.json` via exclusive publication (retrying on AlreadyExists).
-        let disk_max = scan_max_tx_seq_on_disk(&cfg.dir);
-        if disk_max >= tx.seq {
-            let bumped = disk_max.saturating_add(1);
-            tx.seq = bumped;
-            tx.id = format!("tx_{bumped}");
-            inner.next_id = inner.next_id.max(bumped);
-        }
-
+        // Claim a globally unique `tx_<seq>.json` via exclusive publication (retrying on AlreadyExists
+        // if a sibling session or handle wrote a record after the initial disk scan).
         const MAX_CLAIM_ATTEMPTS: usize = 1024;
         let mut published = false;
         for _ in 0..MAX_CLAIM_ATTEMPTS {
