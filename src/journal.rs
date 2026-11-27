@@ -1144,7 +1144,13 @@ fn publish_new_private_atomic(
             let _ = fs::remove_file(&tmp_path);
             Ok(())
         }
-        Err(err) if err.kind() == ErrorKind::Unsupported => {
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(err)
+        }
+        Err(_) => {
+            // Fall back to `create_new` on filesystems that disallow hard links (`Unsupported`,
+            // `PermissionDenied`/`EPERM`, etc.) while still refusing to overwrite existing records.
             let _ = fs::remove_file(&tmp_path);
             let mut opts = OpenOptions::new();
             opts.write(true).create_new(true);
@@ -1158,10 +1164,6 @@ fn publish_new_private_atomic(
             file.flush()?;
             file.sync_data()?;
             Ok(())
-        }
-        Err(err) => {
-            let _ = fs::remove_file(&tmp_path);
-            Err(err)
         }
     }
 }
@@ -1322,6 +1324,16 @@ fn try_persist_transaction(
             BeforePayload::Created => mutation_hashes.push(None),
             BeforePayload::PersistedBlob(hash) => mutation_hashes.push(Some(hash.clone())),
         }
+    }
+
+    // Sync with any newer `tx_<seq>.json` on disk before checking limits so even an oversized
+    // in-memory-only transaction never collides with another session's persisted `tx_N` ID.
+    let disk_max = scan_max_tx_seq_on_disk(&cfg.dir);
+    if disk_max >= tx.seq {
+        let bumped = disk_max.saturating_add(1);
+        tx.seq = bumped;
+        tx.id = format!("tx_{bumped}");
+        inner.next_id = inner.next_id.max(bumped);
     }
 
     let tx_unique_bytes: usize = unique_blobs

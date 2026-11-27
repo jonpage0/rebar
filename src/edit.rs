@@ -1970,7 +1970,25 @@ fn is_outer_attribute_or_decorator_kind(kind: &str) -> bool {
     )
 }
 
+fn is_standalone_on_line(
+    source: &str,
+    line_starts: &[usize],
+    line_1based: usize,
+    byte_start: usize,
+) -> bool {
+    let Some(&line_byte_start) = line_starts.get(line_1based.saturating_sub(1)) else {
+        return false;
+    };
+    if byte_start < line_byte_start || byte_start > source.len() {
+        return false;
+    }
+    source[line_byte_start..byte_start]
+        .chars()
+        .all(char::is_whitespace)
+}
+
 fn find_attached_attr_start_line<D: ast_grep_core::Doc>(
+    lang: SupportLang,
     source: &str,
     line_starts: &[usize],
     siblings: &[ast_grep_core::Node<'_, D>],
@@ -1983,21 +2001,33 @@ fn find_attached_attr_start_line<D: ast_grep_core::Doc>(
         i -= 1;
         let kind = siblings[i].kind();
         let kind_str = kind.as_ref();
-        let Some((sib_start, sib_end)) = range_to_lines_1(source, line_starts, siblings[i].range())
+        let sib_range = siblings[i].range();
+        let Some((sib_start, sib_end)) = range_to_lines_1(source, line_starts, sib_range.clone())
         else {
             break;
         };
         if is_outer_attribute_or_decorator_kind(kind_str) {
+            if !is_standalone_on_line(source, line_starts, sib_start, sib_range.start) {
+                break;
+            }
             earliest_line = sib_start;
             continue;
         }
         if is_comment_kind(kind_str) {
-            // Attach contiguous preceding doc/item comments (no blank-line gap), while never
-            // sweeping module-level Rust inner doc comments (`//!`, `/*!`) into the first item.
-            let trimmed = siblings[i].text();
-            let trimmed = trimmed.trim_start();
-            if trimmed.starts_with("//!") || trimmed.starts_with("/*!") {
+            // Only attach standalone comments (whitespace-only before the comment on its line),
+            // so a trailing comment on the previous statement (`const A = 1; // note`) NEVER pulls
+            // that preceding statement into this symbol's range.
+            if !is_standalone_on_line(source, line_starts, sib_start, sib_range.start) {
                 break;
+            }
+            // Never sweep module-level Rust inner doc comments (`//!`, `/*!`) into the first item;
+            // allow Doxygen `//!` / `/*!` item docs in C/C++.
+            if lang == SupportLang::Rust {
+                let trimmed = siblings[i].text();
+                let trimmed = trimmed.trim_start();
+                if trimmed.starts_with("//!") || trimmed.starts_with("/*!") {
+                    break;
+                }
             }
             if sib_end.saturating_add(1) >= earliest_line {
                 earliest_line = sib_start;
@@ -2227,6 +2257,22 @@ impl<'a> SymbolExtractor<'a> {
         range_to_lines_1(self.source, &self.line_starts, range)
     }
 
+    fn attached_start_line<D: ast_grep_core::Doc>(
+        &self,
+        siblings: &[ast_grep_core::Node<'_, D>],
+        idx: usize,
+        decl_start: usize,
+    ) -> usize {
+        find_attached_attr_start_line(
+            self.lang,
+            self.source,
+            &self.line_starts,
+            siblings,
+            idx,
+            decl_start,
+        )
+    }
+
     fn pick_sig_line(
         &self,
         decl_start: usize,
@@ -2293,13 +2339,13 @@ impl<'a> SymbolExtractor<'a> {
                     self.visit_ts_node(child, &children, idx, None, false, depth);
                 }
                 SupportLang::Python => {
-                    self.visit_python_node(child, depth);
+                    self.visit_python_node(child, &children, idx, depth);
                 }
                 SupportLang::Go => {
-                    self.visit_go_node(child, depth);
+                    self.visit_go_node(child, &children, idx, depth);
                 }
                 SupportLang::C | SupportLang::Cpp => {
-                    self.visit_c_cpp_node(child, None, depth);
+                    self.visit_c_cpp_node(child, &children, idx, None, depth);
                 }
                 SupportLang::Java => {
                     self.visit_java_node(child, &children, idx, depth);
@@ -2308,7 +2354,7 @@ impl<'a> SymbolExtractor<'a> {
                     self.visit_csharp_node(child, &children, idx, depth);
                 }
                 SupportLang::Ruby => {
-                    self.visit_ruby_node(child, depth);
+                    self.visit_ruby_node(child, &children, idx, depth);
                 }
                 SupportLang::Swift => {
                     self.visit_swift_node(child, &children, idx, depth);
@@ -2339,13 +2385,7 @@ impl<'a> SymbolExtractor<'a> {
         let Some((decl_start, block_end)) = self.line_range(node.range()) else {
             return;
         };
-        let block_start = find_attached_attr_start_line(
-            self.source,
-            &self.line_starts,
-            siblings,
-            idx,
-            decl_start,
-        );
+        let block_start = self.attached_start_line(siblings, idx, decl_start);
 
         match kind_str {
             "function_item" | "function_signature_item" => {
@@ -2504,7 +2544,7 @@ impl<'a> SymbolExtractor<'a> {
             return;
         };
         let attached_start = if outer_span.is_none() {
-            find_attached_attr_start_line(self.source, &self.line_starts, siblings, idx, decl_start)
+            self.attached_start_line(siblings, idx, decl_start)
         } else {
             decl_start
         };
@@ -2767,14 +2807,17 @@ impl<'a> SymbolExtractor<'a> {
     fn visit_python_node<D: ast_grep_core::Doc>(
         &mut self,
         node: &ast_grep_core::Node<'_, D>,
+        siblings: &[ast_grep_core::Node<'_, D>],
+        idx: usize,
         depth: usize,
     ) {
         let kind = node.kind();
         match kind.as_ref() {
             "decorated_definition" => {
-                let Some(outer_span) = self.line_range(node.range()) else {
+                let Some((outer_start, outer_end)) = self.line_range(node.range()) else {
                     return;
                 };
+                let block_start = self.attached_start_line(siblings, idx, outer_start);
                 let inner = node.field("definition").or_else(|| {
                     node.named_children().find(|c| {
                         matches!(
@@ -2784,11 +2827,15 @@ impl<'a> SymbolExtractor<'a> {
                     })
                 });
                 if let Some(def) = inner {
-                    self.visit_python_def(&def, Some(outer_span), depth);
+                    self.visit_python_def(&def, Some((block_start, outer_end)), depth);
                 }
             }
             "function_definition" | "class_definition" => {
-                self.visit_python_def(node, None, depth);
+                let Some((decl_start, decl_end)) = self.line_range(node.range()) else {
+                    return;
+                };
+                let block_start = self.attached_start_line(siblings, idx, decl_start);
+                self.visit_python_def(node, Some((block_start, decl_end)), depth);
             }
             _ => {}
         }
@@ -2850,12 +2897,15 @@ impl<'a> SymbolExtractor<'a> {
     fn visit_go_node<D: ast_grep_core::Doc>(
         &mut self,
         node: &ast_grep_core::Node<'_, D>,
+        siblings: &[ast_grep_core::Node<'_, D>],
+        idx: usize,
         depth: usize,
     ) {
         let kind = node.kind();
-        let Some((block_start, block_end)) = self.line_range(node.range()) else {
+        let Some((decl_start, block_end)) = self.line_range(node.range()) else {
             return;
         };
+        let block_start = self.attached_start_line(siblings, idx, decl_start);
         match kind.as_ref() {
             "function_declaration" => {
                 let Some(name) = field_text(node, "name") else {
@@ -2869,7 +2919,7 @@ impl<'a> SymbolExtractor<'a> {
                     qualified,
                     block_start,
                     block_end,
-                    block_start,
+                    decl_start,
                     depth,
                     is_public,
                     true,
@@ -2893,7 +2943,7 @@ impl<'a> SymbolExtractor<'a> {
                     qualified,
                     block_start,
                     block_end,
-                    block_start,
+                    decl_start,
                     depth,
                     is_public,
                     true,
@@ -2909,10 +2959,10 @@ impl<'a> SymbolExtractor<'a> {
                     let Some(name) = field_text(&spec, "name") else {
                         continue;
                     };
-                    let (s_start, s_end) = if single {
-                        (block_start, block_end)
-                    } else if let Some(r) = self.line_range(spec.range()) {
-                        r
+                    let (s_start, s_end, sig_line) = if single {
+                        (block_start, block_end, decl_start)
+                    } else if let Some((st, en)) = self.line_range(spec.range()) {
+                        (st, en, st)
                     } else {
                         continue;
                     };
@@ -2924,7 +2974,7 @@ impl<'a> SymbolExtractor<'a> {
                     let is_public = name.chars().next().is_some_and(char::is_uppercase);
                     let qualified = self.qualify(&name);
                     self.push_symbol(
-                        label, name, qualified, s_start, s_end, s_start, depth, is_public, true,
+                        label, name, qualified, s_start, s_end, sig_line, depth, is_public, true,
                     );
                 }
             }
@@ -2935,6 +2985,8 @@ impl<'a> SymbolExtractor<'a> {
     fn visit_c_cpp_node<D: ast_grep_core::Doc>(
         &mut self,
         node: &ast_grep_core::Node<'_, D>,
+        siblings: &[ast_grep_core::Node<'_, D>],
+        idx: usize,
         outer_span: Option<(usize, usize)>,
         depth: usize,
     ) {
@@ -2942,7 +2994,13 @@ impl<'a> SymbolExtractor<'a> {
         let Some((decl_start, decl_end)) = self.line_range(node.range()) else {
             return;
         };
-        let (block_start, block_end) = outer_span.unwrap_or((decl_start, decl_end));
+        let (block_start, block_end) = match outer_span {
+            Some(span) => span,
+            None => (
+                self.attached_start_line(siblings, idx, decl_start),
+                decl_end,
+            ),
+        };
 
         match kind.as_ref() {
             "template_declaration" => {
@@ -2955,7 +3013,13 @@ impl<'a> SymbolExtractor<'a> {
                             | "declaration"
                     )
                 }) {
-                    self.visit_c_cpp_node(&inner, Some((block_start, block_end)), depth);
+                    self.visit_c_cpp_node(
+                        &inner,
+                        siblings,
+                        idx,
+                        Some((block_start, block_end)),
+                        depth,
+                    );
                 }
             }
             "linkage_specification" => {
@@ -3079,13 +3143,7 @@ impl<'a> SymbolExtractor<'a> {
         let Some((decl_start, block_end)) = self.line_range(node.range()) else {
             return;
         };
-        let block_start = find_attached_attr_start_line(
-            self.source,
-            &self.line_starts,
-            siblings,
-            idx,
-            decl_start,
-        );
+        let block_start = self.attached_start_line(siblings, idx, decl_start);
         let name_line = node
             .field("name")
             .and_then(|n| self.line_range(n.range()))
@@ -3158,13 +3216,7 @@ impl<'a> SymbolExtractor<'a> {
         let Some((decl_start, block_end)) = self.line_range(node.range()) else {
             return;
         };
-        let block_start = find_attached_attr_start_line(
-            self.source,
-            &self.line_starts,
-            siblings,
-            idx,
-            decl_start,
-        );
+        let block_start = self.attached_start_line(siblings, idx, decl_start);
         let name_line = node
             .field("name")
             .and_then(|n| self.line_range(n.range()))
@@ -3252,12 +3304,15 @@ impl<'a> SymbolExtractor<'a> {
     fn visit_ruby_node<D: ast_grep_core::Doc>(
         &mut self,
         node: &ast_grep_core::Node<'_, D>,
+        siblings: &[ast_grep_core::Node<'_, D>],
+        idx: usize,
         depth: usize,
     ) {
         let kind = node.kind();
-        let Some((block_start, block_end)) = self.line_range(node.range()) else {
+        let Some((decl_start, block_end)) = self.line_range(node.range()) else {
             return;
         };
+        let block_start = self.attached_start_line(siblings, idx, decl_start);
         match kind.as_ref() {
             "module" | "class" => {
                 let Some(name) = field_text(node, "name") else {
@@ -3275,7 +3330,7 @@ impl<'a> SymbolExtractor<'a> {
                     qualified,
                     block_start,
                     block_end,
-                    block_start,
+                    decl_start,
                     depth,
                     true,
                     true,
@@ -3302,7 +3357,7 @@ impl<'a> SymbolExtractor<'a> {
                     qualified,
                     block_start,
                     block_end,
-                    block_start,
+                    decl_start,
                     depth,
                     true,
                     true,
@@ -3323,13 +3378,7 @@ impl<'a> SymbolExtractor<'a> {
         let Some((decl_start, block_end)) = self.line_range(node.range()) else {
             return;
         };
-        let block_start = find_attached_attr_start_line(
-            self.source,
-            &self.line_starts,
-            siblings,
-            idx,
-            decl_start,
-        );
+        let block_start = self.attached_start_line(siblings, idx, decl_start);
         match kind.as_ref() {
             "class_declaration" | "protocol_declaration" => {
                 let Some(name) = field_text(node, "name")
@@ -3420,13 +3469,7 @@ impl<'a> SymbolExtractor<'a> {
         let Some((decl_start, block_end)) = self.line_range(node.range()) else {
             return;
         };
-        let block_start = find_attached_attr_start_line(
-            self.source,
-            &self.line_starts,
-            siblings,
-            idx,
-            decl_start,
-        );
+        let block_start = self.attached_start_line(siblings, idx, decl_start);
         match kind.as_ref() {
             "class_declaration" | "object_declaration" => {
                 let Some(name) = field_text(node, "name").or_else(|| {
@@ -3514,13 +3557,7 @@ impl<'a> SymbolExtractor<'a> {
         let Some((decl_start, block_end)) = self.line_range(node.range()) else {
             return;
         };
-        let block_start = find_attached_attr_start_line(
-            self.source,
-            &self.line_starts,
-            siblings,
-            idx,
-            decl_start,
-        );
+        let block_start = self.attached_start_line(siblings, idx, decl_start);
         match kind.as_ref() {
             "namespace_definition" => {
                 if let Some(name) = field_text(node, "name") {
@@ -3613,13 +3650,7 @@ impl<'a> SymbolExtractor<'a> {
         let Some((decl_start, block_end)) = self.line_range(node.range()) else {
             return;
         };
-        let block_start = find_attached_attr_start_line(
-            self.source,
-            &self.line_starts,
-            siblings,
-            idx,
-            decl_start,
-        );
+        let block_start = self.attached_start_line(siblings, idx, decl_start);
         let label = match kind.as_ref() {
             "function_declaration" | "function_definition" | "function_item" => Some("fn"),
             "method_declaration" | "method_definition" => Some("method"),
@@ -6522,5 +6553,127 @@ mod tests {
             "must not suggest already-ambiguous qualified name: {err}"
         );
         assert!(err.contains("Use a line anchor (PUT "), "{err}");
+    }
+
+    #[tokio::test]
+    async fn trailing_comments_never_pull_preceding_decl_and_go_c_ruby_python_attach_docs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EditStore::new();
+
+        // R2-D1 regression (TS): trailing comment on line 1 must NOT be pulled into `afterTrailing`.
+        let ts_path = dir.path().join("trailing.ts");
+        tokio::fs::write(
+            &ts_path,
+            "export const A = 1; // trailing note\nexport function afterTrailing() {\n  return A;\n}\n",
+        )
+        .await
+        .unwrap();
+        let ts_outline = read_ok(dir.path(), &store, "trailing.ts:outline").await;
+        assert!(ts_outline.contains("L2-L4"), "{ts_outline}");
+        let ts_tag = extract_header(&read_ok(dir.path(), &store, "trailing.ts").await);
+        edit_ok(
+            dir.path(),
+            &store,
+            &format!("{ts_tag}\nPUT sym:afterTrailing:\n+export function afterTrailing() {{\n+  return A + 1;\n+}}"),
+        )
+        .await;
+        let ts_after = tokio::fs::read_to_string(&ts_path).await.unwrap();
+        assert!(
+            ts_after.contains("export const A = 1; // trailing note\n"),
+            "trailing comment must not cause preceding decl to be deleted:\n{ts_after}"
+        );
+        assert!(ts_after.contains("return A + 1;"), "{ts_after}");
+
+        // R2-D1 regression (Rust): trailing comment on `pub const A` must NOT be pulled into `after_trailing`.
+        let rs_path = dir.path().join("trailing.rs");
+        tokio::fs::write(
+            &rs_path,
+            "pub const A: u8 = 1; // note\npub fn after_trailing() -> u8 {\n    A\n}\n",
+        )
+        .await
+        .unwrap();
+        let rs_tag = extract_header(&read_ok(dir.path(), &store, "trailing.rs").await);
+        edit_ok(
+            dir.path(),
+            &store,
+            &format!("{rs_tag}\nPUT sym:after_trailing:\n+pub fn after_trailing() -> u8 {{\n+    A + 1\n+}}"),
+        )
+        .await;
+        let rs_after = tokio::fs::read_to_string(&rs_path).await.unwrap();
+        assert!(
+            rs_after.contains("pub const A: u8 = 1; // note\n"),
+            "{rs_after}"
+        );
+
+        // R2-D1 regression (Java): trailing comment on field must NOT be pulled into method.
+        let java_path = dir.path().join("Trailing.java");
+        tokio::fs::write(
+            &java_path,
+            "public class Trailing {\n    int a = 1; // field note\n    public int afterTrailing() {\n        return a;\n    }\n}\n",
+        )
+        .await
+        .unwrap();
+        let java_outline = read_ok(dir.path(), &store, "Trailing.java:outline").await;
+        assert!(
+            java_outline.contains("L3-L5 (3 lines) [method] Trailing::afterTrailing"),
+            "{java_outline}"
+        );
+
+        // R2-D3 regression (Go): `CUT sym:First` -> `PUT >sym:Second` moves contiguous doc comment with `First`.
+        let go_path = dir.path().join("ops.go");
+        tokio::fs::write(
+            &go_path,
+            "package ops\n\n// First does one.\nfunc First() int {\n\treturn 1\n}\n\n// Second does two.\nfunc Second() int {\n\treturn 2\n}\n",
+        )
+        .await
+        .unwrap();
+        let go_tag = extract_header(&read_ok(dir.path(), &store, "ops.go").await);
+        edit_ok(
+            dir.path(),
+            &store,
+            &format!("{go_tag}\nCUT sym:First @g\nPUT >sym:Second @g"),
+        )
+        .await;
+        let go_after = tokio::fs::read_to_string(&go_path).await.unwrap();
+        let second_idx = go_after.find("// Second does two.").unwrap();
+        let first_doc_idx = go_after.find("// First does one.").unwrap();
+        assert!(
+            first_doc_idx > second_idx,
+            "Go doc comment should move with First:\n{go_after}"
+        );
+
+        // R2-D3 regression (C Doxygen `//!`, Ruby `#`, Python `#`): doc comments included in outline range.
+        let c_path = dir.path().join("math.c");
+        tokio::fs::write(
+            &c_path,
+            "//! Doxygen item doc\nint first(void) {\n    return 1;\n}\n",
+        )
+        .await
+        .unwrap();
+        let c_outline = read_ok(dir.path(), &store, "math.c:outline").await;
+        assert!(
+            c_outline.contains("L1-L4 (4 lines) [fn] first"),
+            "{c_outline}"
+        );
+
+        let rb_path = dir.path().join("ops.rb");
+        tokio::fs::write(&rb_path, "# Greets user.\ndef greet\n  'hi'\nend\n")
+            .await
+            .unwrap();
+        let rb_outline = read_ok(dir.path(), &store, "ops.rb:outline").await;
+        assert!(
+            rb_outline.contains("L1-L4 (4 lines) [fn] greet"),
+            "{rb_outline}"
+        );
+
+        let py_path = dir.path().join("ops.py");
+        tokio::fs::write(&py_path, "# Helper doc.\ndef helper():\n    return 1\n")
+            .await
+            .unwrap();
+        let py_outline = read_ok(dir.path(), &store, "ops.py:outline").await;
+        assert!(
+            py_outline.contains("L1-L3 (3 lines) [fn] helper"),
+            "{py_outline}"
+        );
     }
 }

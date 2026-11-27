@@ -452,19 +452,27 @@ fn prefix_fallback(full_text: &str, max_bytes: usize) -> HeadTailPreview {
             head_lines: 0,
         };
     }
-    let text = if max_bytes >= 3 {
+    let (cut, text) = if max_bytes >= 3 {
         let cut = floor_char_boundary(full_text, max_bytes - 3);
-        format!("{}...", &full_text[..cut])
+        (cut, format!("{}...", &full_text[..cut]))
     } else {
         let cut = floor_char_boundary(full_text, max_bytes);
-        full_text[..cut].to_string()
+        (cut, full_text[..cut].to_string())
     };
-    let shown_lines = text.lines().count();
+    let prefix = &full_text[..cut];
+    let at_line_end = cut == full_text.len()
+        || full_text.as_bytes()[cut] == b'\n'
+        || full_text[cut..].starts_with("\r\n");
+    let complete_lines = if at_line_end {
+        prefix.lines().count()
+    } else {
+        prefix.lines().count().saturating_sub(1)
+    };
     HeadTailPreview {
         text,
         truncated: true,
-        shown_lines,
-        head_lines: shown_lines,
+        shown_lines: complete_lines,
+        head_lines: complete_lines,
     }
 }
 
@@ -551,8 +559,23 @@ fn format_head_tail_preview_inner(full_text: &str, max_bytes: usize) -> HeadTail
         return prefix_fallback(full_text, max_bytes);
     }
 
-    let head_lines = head.lines().count();
-    let shown_lines = head_lines + tail.lines().count();
+    // Count only completely shown lines so a mid-line cut on giant single lines never causes
+    // the continuation `offset` to skip the truncated remainder of the head line.
+    let head_at_line_end = head_end == full_text.len()
+        || full_text.as_bytes()[head_end] == b'\n'
+        || full_text[head_end..].starts_with("\r\n");
+    let head_lines = if head_at_line_end {
+        head.lines().count()
+    } else {
+        head.lines().count().saturating_sub(1)
+    };
+    let tail_at_line_start = tail_start == 0 || full_text.as_bytes()[tail_start - 1] == b'\n';
+    let tail_lines = if tail_at_line_start {
+        tail.lines().count()
+    } else {
+        tail.lines().count().saturating_sub(1)
+    };
+    let shown_lines = head_lines + tail_lines;
     HeadTailPreview {
         text: preview,
         truncated: true,
@@ -1315,5 +1338,43 @@ mod tests {
         assert_eq!(subset["matched"], 1);
         assert_eq!(subset["returned"], 1);
         assert_eq!(subset["items"][0]["index"], 999);
+    }
+
+    #[test]
+    fn save_eval_output_midline_cut_offset_does_not_skip_truncated_head_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ResultStore::new(dir.path().to_path_buf());
+
+        // R2-D4 regression: 4 multi-kilobyte lines (~6 KiB each) under 8 KiB budget cut mid-line
+        // inside line 1 and inside line 4; `shown` must count only completely shown lines (0),
+        // `next_offset` must be 0, and `limit` must cover all 4 lines so nothing is skipped!
+        let big_lines: Vec<String> = (1..=4)
+            .map(|i| format!("ROW_{i}_START:{}", "x".repeat(6_000)))
+            .collect();
+        let full = big_lines.join("\n");
+        let (preview, meta_opt) = store
+            .save_eval_output("py", &full, ANTIGRAVITY_PREVIEW_BYTES)
+            .unwrap();
+        let meta = meta_opt.expect("must spill");
+        assert_eq!(meta.total, 4);
+        assert_eq!(meta.shown, 0);
+        assert_eq!(meta.next_offset, Some(0));
+        assert!(
+            preview.contains("offset=0, limit=4"),
+            "expected offset=0, limit=4 in footer:\n{preview}"
+        );
+
+        let page = store
+            .query_json(&ResultQueryArgs {
+                id: Some(meta.id),
+                query: None,
+                regex: false,
+                offset: 0,
+                limit: Some(4),
+            })
+            .unwrap();
+        assert_eq!(page["items"].as_array().unwrap().len(), 4);
+        assert_eq!(page["items"][0]["line"], 1);
+        assert_eq!(page["items"][3]["line"], 4);
     }
 }

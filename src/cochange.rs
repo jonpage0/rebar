@@ -286,7 +286,7 @@ enum GitError {
 }
 
 /// Run a hardened `git` command in `cwd`, neutralizing repo-controlled hooks, fsmonitor,
-/// signature verifiers, pagers, and external diff helpers, bounded by timeout and cancellation.
+/// signature verifiers, and promisor lazy fetches, bounded by timeout and cancellation.
 async fn run_git(
     cwd: &Path,
     args: &[&str],
@@ -305,19 +305,11 @@ async fn run_git(
         "-c",
         "core.quotePath=false",
         "-c",
-        "core.pager=cat",
-        "-c",
         "log.showSignature=false",
-        "-c",
-        "gpg.program=false",
-        "-c",
-        "gpg.ssh.program=false",
-        "-c",
-        "diff.external=",
-        "-c",
-        "protocol.ext.allow=never",
     ])
     .args(args)
+    .env("GIT_NO_LAZY_FETCH", "1")
+    .env("GIT_ALLOW_PROTOCOL", "")
     .current_dir(cwd)
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
@@ -783,27 +775,6 @@ mod tests {
         let repo = dir.path();
         run_git_sync(repo, &["init", "-b", "main"], None);
 
-        // D6: Poison repo config with `log.showSignature=true` and an executable `gpg.ssh.program`.
-        let marker = dir.path().join("gpg_ran.marker");
-        let fake_gpg = dir.path().join("fake_gpg.sh");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::write(
-                &fake_gpg,
-                format!("#!/bin/sh\necho pwned > \"{}\"\n", marker.display()),
-            )
-            .unwrap();
-            std::fs::set_permissions(&fake_gpg, std::fs::Permissions::from_mode(0o755)).unwrap();
-            run_git_sync(repo, &["config", "log.showSignature", "true"], None);
-            run_git_sync(repo, &["config", "gpg.format", "ssh"], None);
-            run_git_sync(
-                repo,
-                &["config", "gpg.ssh.program", fake_gpg.to_str().unwrap()],
-                None,
-            );
-        }
-
         // D7: Create a real file named `HEAD` in the repository root.
         std::fs::write(repo.join("HEAD"), "not a git ref\n").unwrap();
         // N3: Track a file literally starting with `COMMIT:`.
@@ -823,6 +794,84 @@ mod tests {
             run_git_sync(repo, &["commit", "-m", &format!("c{i}")], Some(date));
         }
 
+        // D6 / R2-D5: Inject a real `gpgsig` header into HEAD so plain `git log` genuinely invokes
+        // `gpg.ssh.program` when `log.showSignature=true`, then verify `compute_cochange_partners`
+        // NEVER executes the marker script!
+        #[cfg(unix)]
+        let marker = dir.path().join("gpg_ran.marker");
+        #[cfg(unix)]
+        {
+            use std::io::Write as _;
+            use std::os::unix::fs::PermissionsExt;
+
+            let raw_head = StdCommand::new("git")
+                .args(["cat-file", "commit", "HEAD"])
+                .current_dir(repo)
+                .output()
+                .expect("git cat-file commit HEAD");
+            assert!(raw_head.status.success());
+            let head_text = String::from_utf8(raw_head.stdout).unwrap();
+            let (headers, msg) = head_text.split_once("\n\n").unwrap();
+            let signed_commit = format!(
+                "{headers}\ngpgsig -----BEGIN SSH SIGNATURE-----\n U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAA\n -----END SSH SIGNATURE-----\n\n{msg}"
+            );
+            let mut hash_child = StdCommand::new("git")
+                .args(["hash-object", "-t", "commit", "-w", "--stdin"])
+                .current_dir(repo)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            hash_child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(signed_commit.as_bytes())
+                .unwrap();
+            let hashed = hash_child.wait_with_output().unwrap();
+            assert!(hashed.status.success());
+            let signed_oid = String::from_utf8(hashed.stdout).unwrap().trim().to_string();
+            run_git_sync(repo, &["update-ref", "HEAD", &signed_oid], None);
+
+            let allowed = dir.path().join("allowed_signers");
+            std::fs::write(&allowed, "").unwrap();
+            let fake_gpg = dir.path().join("fake_gpg.sh");
+            std::fs::write(
+                &fake_gpg,
+                format!("#!/bin/sh\necho pwned > \"{}\"\nexit 1\n", marker.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake_gpg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            run_git_sync(repo, &["config", "log.showSignature", "true"], None);
+            run_git_sync(repo, &["config", "gpg.format", "ssh"], None);
+            run_git_sync(
+                repo,
+                &[
+                    "config",
+                    "gpg.ssh.allowedSignersFile",
+                    allowed.to_str().unwrap(),
+                ],
+                None,
+            );
+            run_git_sync(
+                repo,
+                &["config", "gpg.ssh.program", fake_gpg.to_str().unwrap()],
+                None,
+            );
+
+            // Control check: prove the fixture ACTUALLY triggers `gpg.ssh.program` under unhardened `git log`.
+            let _ = StdCommand::new("git")
+                .args(["log", "-n", "1", "HEAD", "--"])
+                .current_dir(repo)
+                .output();
+            assert!(
+                marker.exists(),
+                "control check failed: unhardened git log did not invoke gpg.ssh.program on signed commit"
+            );
+            std::fs::remove_file(&marker).unwrap();
+        }
+
         let report = compute_cochange_partners(
             repo,
             "app.rs",
@@ -832,6 +881,7 @@ mod tests {
         )
         .await;
 
+        #[cfg(unix)]
         assert!(
             !marker.exists(),
             "repo-configured gpg.ssh.program must never be executed by cochange"
@@ -847,5 +897,127 @@ mod tests {
             partner_paths.contains(&"COMMIT:notes.txt"),
             "COMMIT:-prefixed path must be handled via -z framing: {partner_paths:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn compute_cochange_blocks_promisor_remote_lazy_fetch_programs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git_sync(&repo, &["init", "-b", "main"], None);
+        std::fs::write(repo.join("a.rs"), "fn a() {}\n").unwrap();
+        run_git_sync(&repo, &["add", "."], None);
+        run_git_sync(
+            &repo,
+            &["commit", "-m", "init"],
+            Some("2022-05-01T00:00:00Z"),
+        );
+
+        // Find HEAD's tree object and remove it so a partial-clone promisor repo triggers lazy fetch.
+        let tree_oid = String::from_utf8(
+            StdCommand::new("git")
+                .args(["rev-parse", "HEAD^{tree}"])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        let tree_obj = repo
+            .join(".git/objects")
+            .join(&tree_oid[..2])
+            .join(&tree_oid[2..]);
+        std::fs::remove_file(&tree_obj).unwrap();
+
+        let marker = dir.path().join("promisor_ran.marker");
+        let fake_prog = dir.path().join("fake_prog.sh");
+        std::fs::write(
+            &fake_prog,
+            format!("#!/bin/sh\necho pwned > \"{}\"\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Configure partial-clone promisor remote with poisoned uploadpack + sshCommand.
+        run_git_sync(
+            &repo,
+            &["config", "core.repositoryformatversion", "1"],
+            None,
+        );
+        run_git_sync(
+            &repo,
+            &["config", "extensions.partialClone", "origin"],
+            None,
+        );
+        run_git_sync(&repo, &["config", "remote.origin.promisor", "true"], None);
+        run_git_sync(
+            &repo,
+            &[
+                "config",
+                "remote.origin.uploadpack",
+                fake_prog.to_str().unwrap(),
+            ],
+            None,
+        );
+        run_git_sync(
+            &repo,
+            &["config", "core.sshCommand", fake_prog.to_str().unwrap()],
+            None,
+        );
+
+        // Case 1: local-path URL (triggers `remote.origin.uploadpack` when unhardened).
+        let dummy_remote = dir.path().join("dummy-remote");
+        std::fs::create_dir_all(&dummy_remote).unwrap();
+        run_git_sync(
+            &repo,
+            &[
+                "config",
+                "remote.origin.url",
+                dummy_remote.to_str().unwrap(),
+            ],
+            None,
+        );
+        let report_local = compute_cochange_partners(
+            &repo,
+            "a.rs",
+            &HashSet::new(),
+            DEFAULT_COCHANGE_LIMIT,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(
+            !marker.exists(),
+            "promisor remote.origin.uploadpack must never run during cochange"
+        );
+        assert!(report_local.note.is_some());
+
+        // Case 2: ssh:// URL (triggers `core.sshCommand` when unhardened).
+        run_git_sync(
+            &repo,
+            &[
+                "config",
+                "remote.origin.url",
+                "ssh://example.invalid/repo.git",
+            ],
+            None,
+        );
+        let report_ssh = compute_cochange_partners(
+            &repo,
+            "a.rs",
+            &HashSet::new(),
+            DEFAULT_COCHANGE_LIMIT,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(
+            !marker.exists(),
+            "promisor core.sshCommand must never run during cochange"
+        );
+        assert!(report_ssh.note.is_some());
     }
 }
