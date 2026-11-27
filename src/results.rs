@@ -5,10 +5,12 @@
 //! while Python/JS `eval` cells inspect, filter, or group the complete dataset via
 //! `tool.result(...)` and `tool.results()`.
 
+use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
+use regex::RegexBuilder;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -20,6 +22,39 @@ pub const DEFAULT_PREVIEW_ITEMS: usize = 50;
 
 /// Default maximum byte budget for an inline tool preview.
 pub const DEFAULT_PREVIEW_BYTES: usize = 12_288;
+
+/// Maximum inline preview byte budget for Google Antigravity clients, staying safely
+/// below Antigravity's ~10 KiB tool-output spill threshold.
+pub const ANTIGRAVITY_PREVIEW_BYTES: usize = 8_192;
+
+/// Regex compilation memory limit (1 MiB) for user-supplied `ResultQueryArgs::query` patterns.
+const QUERY_REGEX_SIZE_LIMIT: usize = 1 << 20;
+
+/// Okapi BM25 term-frequency saturation parameter for multi-term ranked result search.
+const BM25_K1: f64 = 1.2;
+
+/// Okapi BM25 document-length normalization parameter for multi-term ranked result search.
+const BM25_B: f64 = 0.75;
+
+/// Additive score bonus when the full lowercased query phrase appears verbatim in an item.
+const BM25_PHRASE_BONUS: f64 = 0.5;
+
+/// Bytes reserved for the trailing handle footer when spilling oversized `eval` output.
+const EVAL_FOOTER_RESERVE_BYTES: usize = 240;
+
+/// Return the inline preview byte budget tailored for an MCP client.
+///
+/// Clients whose name contains `"antigravity"` (ASCII case-insensitive) use
+/// [`ANTIGRAVITY_PREVIEW_BYTES`] (`8_192`); all other clients use [`DEFAULT_PREVIEW_BYTES`].
+#[must_use]
+pub fn preview_bytes_for_client(client_name: Option<&str>) -> usize {
+    match client_name {
+        Some(name) if name.to_ascii_lowercase().contains("antigravity") => {
+            ANTIGRAVITY_PREVIEW_BYTES
+        }
+        _ => DEFAULT_PREVIEW_BYTES,
+    }
+}
 
 /// Maximum serialized JSON file size (256 KiB) inlined directly in an unfiltered
 /// [`ResultStore::query_json`] envelope; larger payloads omit inline `items` so eval
@@ -56,9 +91,18 @@ pub struct ResultQueryArgs {
     /// Result handle ID (`"res_1"`, `"latest"`, or `None` for the most recent result).
     #[serde(default)]
     pub id: Option<String>,
-    /// Optional case-insensitive substring filter applied to each serialized item.
+    /// Optional search query applied to each serialized item.
+    ///
+    /// - When `regex` is `true`, compiled as a case-insensitive regular expression.
+    /// - When `regex` is `false` and the query has one token, performs case-insensitive
+    ///   substring matching in original order.
+    /// - When `regex` is `false` and the query has multiple whitespace-separated tokens,
+    ///   requires all tokens (case-insensitive AND) and ranks matches via BM25 scoring.
     #[serde(default)]
     pub query: Option<String>,
+    /// Interpret `query` as a case-insensitive regular expression instead of substring / BM25 search.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub regex: bool,
     /// Starting item offset for pagination (defaults to `0`).
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub offset: usize,
@@ -182,14 +226,19 @@ impl ResultStore {
 
     /// Query a stored result and return a JSON envelope suitable for the eval bridge (`tool.result`).
     ///
-    /// - When no `query`, `offset`, or `limit` is provided, returns metadata plus `path` and
-    ///   `text_path`, inlining `items` only when the JSON file is at most 256 KiB.
-    /// - When `query`, `offset`, or `limit` is provided, filters `items` case-insensitively
-    ///   and slices `[offset..offset + limit]`.
+    /// - When no `query`, `regex`, `offset`, or `limit` is provided, returns metadata plus `path`
+    ///   and `text_path`, inlining `items` only when the JSON file is at most 256 KiB.
+    /// - When `query` is provided with `regex: true`, filters `items` using a case-insensitive
+    ///   regular expression (returning [`RebarError::InvalidInput`] on invalid patterns).
+    /// - When `query` is provided with `regex: false`:
+    ///   - A single-token query filters by case-insensitive substring in original order.
+    ///   - A multi-token query requires all whitespace-separated tokens (case-insensitive AND)
+    ///     and ranks matches via BM25 scoring with deterministic index tie-breaking.
+    /// - Slices results to `[offset..offset + limit]`.
     pub fn query_json(&self, args: &ResultQueryArgs) -> RebarResult<Value> {
         let meta = self.get(args.id.as_deref())?;
 
-        if args.query.is_none() && args.offset == 0 && args.limit.is_none() {
+        if args.query.is_none() && !args.regex && args.offset == 0 && args.limit.is_none() {
             let file_len = fs::metadata(&meta.json_path)?.len();
             let mut obj = Map::new();
             obj.insert("id".to_string(), json!(meta.id));
@@ -221,22 +270,8 @@ impl ResultStore {
         };
 
         let filtered: Vec<Value> = match args.query.as_deref() {
-            Some(q) if !q.is_empty() => {
-                let needle = q.to_lowercase();
-                let mut out = Vec::new();
-                for item in all_items {
-                    let matches = match &item {
-                        Value::String(s) => s.to_lowercase().contains(&needle),
-                        other => serde_json::to_string(other)?
-                            .to_lowercase()
-                            .contains(&needle),
-                    };
-                    if matches {
-                        out.push(item);
-                    }
-                }
-                out
-            }
+            Some(q) if !q.is_empty() && args.regex => filter_items_regex(all_items, q)?,
+            Some(q) if !q.is_empty() => filter_items_text(all_items, q)?,
             _ => all_items,
         };
 
@@ -265,12 +300,73 @@ impl ResultStore {
         }))
     }
 
+    /// Spill oversized `eval` cell output into the workspace result store as line items and
+    /// return a head+tail preview with a continuation footer.
+    ///
+    /// When `full_text.len() <= preview_bytes`, returns `(full_text.to_string(), None)` without
+    /// writing any files to disk.
+    pub fn save_eval_output(
+        &self,
+        language: &str,
+        full_text: &str,
+        preview_bytes: usize,
+    ) -> RebarResult<(String, Option<ResultMeta>)> {
+        if full_text.len() <= preview_bytes {
+            return Ok((full_text.to_string(), None));
+        }
+
+        let items: Vec<Value> = full_text
+            .lines()
+            .enumerate()
+            .map(|(idx, line)| json!({ "line": idx + 1, "text": line }))
+            .collect();
+        let total_lines = items.len();
+
+        let body_budget = preview_bytes.saturating_sub(EVAL_FOOTER_RESERVE_BYTES);
+        let mut preview = format_head_tail_preview_inner(full_text, body_budget);
+        let shown_lines = preview.shown_lines.min(total_lines);
+
+        let meta = self.save(
+            "eval",
+            format!(
+                "{language} eval output ({} bytes, {} lines)",
+                full_text.len(),
+                total_lines
+            ),
+            total_lines,
+            shown_lines,
+            true,
+            full_text,
+            Value::Array(items),
+        )?;
+
+        let footer = format_eval_footer(&meta);
+        if preview_bytes > footer.len() + 1 && preview.text.len() + 1 + footer.len() > preview_bytes
+        {
+            preview = format_head_tail_preview_inner(full_text, preview_bytes - footer.len() - 1);
+        }
+
+        let preview_with_footer = if preview.text.is_empty() {
+            footer
+        } else if preview.text.ends_with('\n') {
+            format!("{}{footer}", preview.text)
+        } else {
+            format!("{}\n{footer}", preview.text)
+        };
+
+        Ok((preview_with_footer, Some(meta)))
+    }
+
     /// Format the trailing handle hint appended to tool output.
     pub fn format_footer(meta: &ResultMeta) -> String {
         if meta.truncated {
+            let next_limit = meta
+                .total
+                .saturating_sub(meta.shown)
+                .clamp(1, DEFAULT_PREVIEW_ITEMS);
             format!(
-                "[Full result saved as {} ({} total, showing {}). Inspect all items in eval via `await tool.result(\"{}\")`]",
-                meta.id, meta.total, meta.shown, meta.id
+                "[Full result saved as {} ({} total, showing {}). Inspect all via `await tool.result(\"{}\")`, next page via `await tool.result(\"{}\", {{ offset: {}, limit: {} }})`, or filter with `{{ query: \"...\", regex: true }}`]",
+                meta.id, meta.total, meta.shown, meta.id, meta.id, meta.shown, next_limit
             )
         } else {
             format!(
@@ -279,6 +375,300 @@ impl ResultStore {
             )
         }
     }
+}
+
+/// Format a UTF-8 safe head (~65%) + omission banner + tail (~35%) preview bounded to `max_bytes`.
+///
+/// Returns `(preview, truncated)`. When `full_text.len() <= max_bytes`, returns the original text
+/// unchanged with `truncated = false`.
+#[must_use]
+pub fn format_head_tail_preview(full_text: &str, max_bytes: usize) -> (String, bool) {
+    let preview = format_head_tail_preview_inner(full_text, max_bytes);
+    (preview.text, preview.truncated)
+}
+
+struct HeadTailPreview {
+    text: String,
+    truncated: bool,
+    shown_lines: usize,
+}
+
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+fn prefix_fallback(full_text: &str, max_bytes: usize) -> HeadTailPreview {
+    if max_bytes == 0 {
+        return HeadTailPreview {
+            text: String::new(),
+            truncated: true,
+            shown_lines: 0,
+        };
+    }
+    let text = if max_bytes >= 3 {
+        let cut = floor_char_boundary(full_text, max_bytes - 3);
+        format!("{}...", &full_text[..cut])
+    } else {
+        let cut = floor_char_boundary(full_text, max_bytes);
+        full_text[..cut].to_string()
+    };
+    let shown_lines = text.lines().count();
+    HeadTailPreview {
+        text,
+        truncated: true,
+        shown_lines,
+    }
+}
+
+fn format_head_tail_preview_inner(full_text: &str, max_bytes: usize) -> HeadTailPreview {
+    if full_text.len() <= max_bytes {
+        return HeadTailPreview {
+            text: full_text.to_string(),
+            truncated: false,
+            shown_lines: full_text.lines().count(),
+        };
+    }
+    if max_bytes == 0 {
+        return HeadTailPreview {
+            text: String::new(),
+            truncated: true,
+            shown_lines: 0,
+        };
+    }
+
+    let max_lines = full_text.bytes().filter(|&b| b == b'\n').count() + 1;
+    let worst_sep_len = format!(
+        "\n... [omitted {} bytes / {} lines] ...\n",
+        full_text.len(),
+        max_lines
+    )
+    .len();
+    let available = max_bytes.saturating_sub(worst_sep_len);
+    if available < 2 {
+        return prefix_fallback(full_text, max_bytes);
+    }
+
+    let head_budget = ((available * 65) / 100).max(1);
+    let tail_budget = available.saturating_sub(head_budget);
+
+    let mut head_end = floor_char_boundary(full_text, head_budget);
+    if head_end > 0 {
+        if let Some(nl) = full_text[..head_end].rfind('\n') {
+            if nl > 0 && nl >= head_end / 2 {
+                head_end = nl;
+            }
+        }
+    }
+
+    let tail_target = full_text.len().saturating_sub(tail_budget).max(head_end);
+    let mut tail_start = ceil_char_boundary(full_text, tail_target);
+    if tail_start < full_text.len() {
+        if let Some(rel_nl) = full_text[tail_start..].find('\n') {
+            let candidate = tail_start + rel_nl + 1;
+            let orig_tail = full_text.len().saturating_sub(tail_start);
+            let snapped_tail = full_text.len().saturating_sub(candidate);
+            if snapped_tail > 0 && snapped_tail >= orig_tail / 2 {
+                tail_start = candidate;
+            }
+        }
+    }
+
+    if tail_start <= head_end || (head_end == 0 && tail_start == full_text.len()) {
+        return prefix_fallback(full_text, max_bytes);
+    }
+
+    let head = &full_text[..head_end];
+    let omitted = &full_text[head_end..tail_start];
+    let tail = &full_text[tail_start..];
+
+    let omitted_bytes = omitted.len();
+    let omitted_lines = omitted
+        .strip_prefix("\r\n")
+        .or_else(|| omitted.strip_prefix('\n'))
+        .unwrap_or(omitted)
+        .lines()
+        .count()
+        .max(usize::from(omitted_bytes > 0));
+
+    let sep = format!("\n... [omitted {omitted_bytes} bytes / {omitted_lines} lines] ...\n");
+    let mut preview = String::with_capacity(head.len() + sep.len() + tail.len());
+    preview.push_str(head);
+    preview.push_str(&sep);
+    preview.push_str(tail);
+
+    if preview.len() > max_bytes {
+        return prefix_fallback(full_text, max_bytes);
+    }
+
+    let shown_lines = head.lines().count() + tail.lines().count();
+    HeadTailPreview {
+        text: preview,
+        truncated: true,
+        shown_lines,
+    }
+}
+
+fn format_eval_footer(meta: &ResultMeta) -> String {
+    let next_limit = meta
+        .total
+        .saturating_sub(meta.shown)
+        .clamp(1, DEFAULT_PREVIEW_ITEMS);
+    format!(
+        "[Full result saved as {} ({} total, showing {}). Filter with `await tool.result(\"{}\", {{ query: \"...\", regex: true }})`, paginate with `{{ offset: {}, limit: {} }}`, or read `.text`]",
+        meta.id, meta.total, meta.shown, meta.id, meta.shown, next_limit
+    )
+}
+
+fn item_search_text(item: &Value) -> RebarResult<Cow<'_, str>> {
+    match item {
+        Value::String(s) => Ok(Cow::Borrowed(s.as_str())),
+        other => Ok(Cow::Owned(serde_json::to_string(other)?)),
+    }
+}
+
+fn item_matches_regex(item: &Value, re: &regex::Regex) -> RebarResult<bool> {
+    if let Value::Object(map) = item {
+        if map
+            .values()
+            .any(|v| v.as_str().is_some_and(|s| re.is_match(s)))
+        {
+            return Ok(true);
+        }
+    }
+    let text = item_search_text(item)?;
+    Ok(re.is_match(text.as_ref()))
+}
+
+fn filter_items_regex(all_items: Vec<Value>, pattern: &str) -> RebarResult<Vec<Value>> {
+    let re = RegexBuilder::new(pattern)
+        .case_insensitive(true)
+        .size_limit(QUERY_REGEX_SIZE_LIMIT)
+        .build()
+        .map_err(|err| {
+            RebarError::InvalidInput(format!("Invalid regex query {pattern:?}: {err}"))
+        })?;
+    let mut out = Vec::new();
+    for item in all_items {
+        if item_matches_regex(&item, &re)? {
+            out.push(item);
+        }
+    }
+    Ok(out)
+}
+
+fn filter_items_text(all_items: Vec<Value>, query: &str) -> RebarResult<Vec<Value>> {
+    let tokens: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    if tokens.len() <= 1 {
+        let needle = query.to_lowercase();
+        let mut out = Vec::new();
+        for item in all_items {
+            let text = item_search_text(&item)?;
+            if text.to_lowercase().contains(&needle) {
+                out.push(item);
+            }
+        }
+        return Ok(out);
+    }
+
+    if all_items.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Deduplicate query terms in first-seen order so repeated words do not skew BM25 weights.
+    let mut unique_tokens: Vec<String> = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        if !unique_tokens.contains(&token) {
+            unique_tokens.push(token);
+        }
+    }
+
+    let full_phrase = query.to_lowercase();
+    let corpus_len = all_items.len();
+    let mut doc_freq = vec![0usize; unique_tokens.len()];
+    let mut total_doc_len: usize = 0;
+
+    struct MatchedDoc {
+        orig_idx: usize,
+        item: Value,
+        doc_len: usize,
+        term_freqs: Vec<usize>,
+        has_phrase: bool,
+    }
+
+    let mut matched_docs: Vec<MatchedDoc> = Vec::new();
+    for (orig_idx, item) in all_items.into_iter().enumerate() {
+        let lower = item_search_text(&item)?.to_lowercase();
+        let doc_len = lower.len().max(1);
+        total_doc_len = total_doc_len.saturating_add(doc_len);
+
+        let mut term_freqs = Vec::with_capacity(unique_tokens.len());
+        let mut all_present = true;
+        for (t_idx, token) in unique_tokens.iter().enumerate() {
+            let tf = lower.matches(token.as_str()).count();
+            if tf > 0 {
+                doc_freq[t_idx] += 1;
+            } else {
+                all_present = false;
+            }
+            term_freqs.push(tf);
+        }
+
+        if all_present {
+            let has_phrase = lower.contains(&full_phrase);
+            matched_docs.push(MatchedDoc {
+                orig_idx,
+                item,
+                doc_len,
+                term_freqs,
+                has_phrase,
+            });
+        }
+    }
+
+    if matched_docs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let n = corpus_len as f64;
+    let avg_dl = (total_doc_len as f64) / n;
+    let idf: Vec<f64> = doc_freq
+        .iter()
+        .map(|&df| {
+            let df_f = df as f64;
+            (((n - df_f + 0.5) / (df_f + 0.5)) + 1.0).ln()
+        })
+        .collect();
+
+    let mut scored: Vec<(f64, usize, Value)> = matched_docs
+        .into_iter()
+        .map(|doc| {
+            let norm = 1.0 - BM25_B + BM25_B * ((doc.doc_len as f64) / avg_dl);
+            let mut score = 0.0_f64;
+            for (t_idx, &tf_count) in doc.term_freqs.iter().enumerate() {
+                let tf = tf_count as f64;
+                score += idf[t_idx] * (tf * (BM25_K1 + 1.0)) / (tf + BM25_K1 * norm);
+            }
+            if doc.has_phrase {
+                score += BM25_PHRASE_BONUS;
+            }
+            (score, doc.orig_idx, doc.item)
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(scored.into_iter().map(|(_, _, item)| item).collect())
 }
 
 fn write_atomic(target: &Path, bytes: &[u8]) -> RebarResult<()> {
@@ -316,6 +706,32 @@ mod tests {
         assert_send_sync::<ResultStore>();
         assert_eq!(DEFAULT_PREVIEW_ITEMS, 50);
         assert_eq!(DEFAULT_PREVIEW_BYTES, 12_288);
+        assert_eq!(ANTIGRAVITY_PREVIEW_BYTES, 8_192);
+    }
+
+    #[test]
+    fn preview_bytes_for_client_adapts_for_antigravity() {
+        assert_eq!(preview_bytes_for_client(None), DEFAULT_PREVIEW_BYTES);
+        assert_eq!(
+            preview_bytes_for_client(Some("claude-code")),
+            DEFAULT_PREVIEW_BYTES
+        );
+        assert_eq!(
+            preview_bytes_for_client(Some("codex")),
+            DEFAULT_PREVIEW_BYTES
+        );
+        assert_eq!(
+            preview_bytes_for_client(Some("antigravity-acp")),
+            ANTIGRAVITY_PREVIEW_BYTES
+        );
+        assert_eq!(
+            preview_bytes_for_client(Some("Google Antigravity IDE")),
+            ANTIGRAVITY_PREVIEW_BYTES
+        );
+        assert_eq!(
+            preview_bytes_for_client(Some("ANTIGRAVITY")),
+            ANTIGRAVITY_PREVIEW_BYTES
+        );
     }
 
     #[test]
@@ -374,20 +790,37 @@ mod tests {
             )
             .unwrap();
         assert_eq!(m2.id, "res_2");
-        assert_eq!(
-            ResultStore::format_footer(&m2),
-            "[Full result saved as res_2 (120 total, showing 50). Inspect all items in eval via `await tool.result(\"res_2\")`]"
-        );
+        let footer2 = ResultStore::format_footer(&m2);
+        assert!(footer2.contains("[Full result saved as res_2 (120 total, showing 50)."));
+        assert!(footer2.contains("await tool.result(\"res_2\", { offset: 50, limit: 50 })"));
+        assert!(footer2.contains("regex: true"));
+
+        // When fewer than DEFAULT_PREVIEW_ITEMS remain, next limit reflects exact remaining count.
+        let m3 = store
+            .save(
+                "ast_grep",
+                "65 matches",
+                65,
+                50,
+                true,
+                "full text",
+                json!([{"path": "x.ts", "line": 1}]),
+            )
+            .unwrap();
+        let footer3 = ResultStore::format_footer(&m3);
+        assert!(footer3.contains("[Full result saved as res_3 (65 total, showing 50)."));
+        assert!(footer3.contains("await tool.result(\"res_3\", { offset: 50, limit: 15 })"));
 
         // List is newest-first.
         let listed = store.list();
-        assert_eq!(listed.len(), 2);
-        assert_eq!(listed[0].id, "res_2");
-        assert_eq!(listed[1].id, "res_1");
+        assert_eq!(listed.len(), 3);
+        assert_eq!(listed[0].id, "res_3");
+        assert_eq!(listed[1].id, "res_2");
+        assert_eq!(listed[2].id, "res_1");
 
-        // `get(None)` and `get(Some("latest"))` resolve to res_2.
-        assert_eq!(store.get(None).unwrap().id, "res_2");
-        assert_eq!(store.get(Some("latest")).unwrap().id, "res_2");
+        // `get(None)` and `get(Some("latest"))` resolve to res_3.
+        assert_eq!(store.get(None).unwrap().id, "res_3");
+        assert_eq!(store.get(Some("latest")).unwrap().id, "res_3");
         assert_eq!(store.get(Some("res_1")).unwrap().id, "res_1");
 
         // Serialized ResultMeta uses `"path"` key matching eval runner contract,
@@ -441,6 +874,7 @@ mod tests {
             .query_json(&ResultQueryArgs {
                 id: Some("res_1".to_string()),
                 query: Some("FOO".to_string()),
+                regex: false,
                 offset: 1,
                 limit: Some(1),
             })
@@ -458,6 +892,7 @@ mod tests {
             .query_json(&ResultQueryArgs {
                 id: Some("latest".to_string()),
                 query: None,
+                regex: false,
                 offset: usize::MAX,
                 limit: Some(10),
             })
@@ -466,13 +901,253 @@ mod tests {
         assert_eq!(empty_page["returned"], 0);
         assert!(empty_page["items"].as_array().unwrap().is_empty());
 
-        // ResultQueryArgs accepts explicit null offset.
+        // ResultQueryArgs accepts explicit null offset and regex.
         let parsed: ResultQueryArgs = serde_json::from_str(
-            r#"{"id": "res_1", "query": null, "offset": null, "limit": null}"#,
+            r#"{"id": "res_1", "query": null, "regex": null, "offset": null, "limit": null}"#,
         )
         .unwrap();
         assert_eq!(parsed.offset, 0);
+        assert!(!parsed.regex);
         assert!(parsed.limit.is_none());
+    }
+
+    #[test]
+    fn query_json_supports_regex_filtering_and_rejects_invalid_patterns() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ResultStore::new(dir.path().to_path_buf());
+
+        store
+            .save(
+                "eval",
+                "5 lines",
+                5,
+                5,
+                false,
+                "lines",
+                json!([
+                    {"line": 1, "text": "INFO startup complete"},
+                    {"line": 2, "text": "ERR_404 not found"},
+                    {"line": 3, "text": "err_500 internal error"},
+                    {"line": 4, "text": "WARN retrying request"},
+                    {"line": 5, "text": "ERR_abc ignored"}
+                ]),
+            )
+            .unwrap();
+
+        let matched = store
+            .query_json(&ResultQueryArgs {
+                id: Some("res_1".to_string()),
+                query: Some(r"err_\d{3}".to_string()),
+                regex: true,
+                offset: 0,
+                limit: None,
+            })
+            .unwrap();
+        assert_eq!(matched["matched"], 2);
+        let items = matched["items"].as_array().unwrap();
+        assert_eq!(items[0]["line"], 2);
+        assert_eq!(items[1]["line"], 3);
+
+        // Invalid regex returns InvalidInput cleanly.
+        let err = store
+            .query_json(&ResultQueryArgs {
+                id: Some("res_1".to_string()),
+                query: Some("[unclosed(".to_string()),
+                regex: true,
+                offset: 0,
+                limit: None,
+            })
+            .unwrap_err();
+        assert!(matches!(err, RebarError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn query_json_multi_term_and_bm25_ranking_is_relevant_and_deterministic() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ResultStore::new(dir.path().to_path_buf());
+
+        let filler = "unrelated_padding_text ".repeat(20);
+        store
+            .save(
+                "lsp",
+                "6 items",
+                6,
+                6,
+                false,
+                "items",
+                json!([
+                    // Only contains one of the two query terms -> excluded by AND.
+                    {"id": "only_auth", "text": "auth middleware check"},
+                    // Long doc mentioning both terms once, separated.
+                    {"id": "long_both", "text": format!("auth {filler} token")},
+                    // Concise doc with high TF + exact phrase match -> should rank #1.
+                    {"id": "dense_phrase", "text": "auth token auth token verify token"},
+                    // Tie-breaker test pair: identical content, different original index.
+                    {"id": "tie_first", "text": "verify auth and token"},
+                    {"id": "tie_second", "text": "verify auth and token"},
+                    // Concise exact phrase match with TF=1.
+                    {"id": "short_phrase", "text": "auth token check"}
+                ]),
+            )
+            .unwrap();
+
+        let ranked = store
+            .query_json(&ResultQueryArgs {
+                id: Some("res_1".to_string()),
+                query: Some("auth token".to_string()),
+                regex: false,
+                offset: 0,
+                limit: None,
+            })
+            .unwrap();
+        assert_eq!(ranked["matched"], 5);
+        let ids: Vec<&str> = ranked["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["id"].as_str().unwrap())
+            .collect();
+
+        // Exact phrase + high TF ranks ahead of long separated doc; only_auth excluded.
+        assert!(!ids.contains(&"only_auth"));
+        assert_eq!(ids[0], "dense_phrase");
+        assert_eq!(ids[1], "short_phrase");
+        assert_eq!(*ids.last().unwrap(), "long_both");
+
+        // Equal-score ties preserve original item index order deterministically.
+        let pos_first = ids.iter().position(|&id| id == "tie_first").unwrap();
+        let pos_second = ids.iter().position(|&id| id == "tie_second").unwrap();
+        assert!(pos_first < pos_second);
+
+        // Repeat query yields byte-for-byte identical order.
+        let ranked_again = store
+            .query_json(&ResultQueryArgs {
+                id: Some("res_1".to_string()),
+                query: Some("AUTH TOKEN".to_string()),
+                regex: false,
+                offset: 0,
+                limit: None,
+            })
+            .unwrap();
+        assert_eq!(ranked["items"], ranked_again["items"]);
+    }
+
+    #[test]
+    fn format_head_tail_preview_handles_utf8_newlines_and_tiny_budgets() {
+        // Fits within budget -> unchanged, truncated = false.
+        let short = "hello\nworld";
+        let (preview, truncated) = format_head_tail_preview(short, short.len());
+        assert_eq!(preview, short);
+        assert!(!truncated);
+
+        // Multi-line text produces head (~65%) + omission banner + tail (~35%) within budget.
+        let lines: Vec<String> = (1..=200)
+            .map(|i| format!("line_{i:03}: payload value for row {i}"))
+            .collect();
+        let full = lines.join("\n");
+        let (preview, truncated) = format_head_tail_preview(&full, 600);
+        assert!(truncated);
+        assert!(preview.len() <= 600, "len={}", preview.len());
+        assert!(preview.starts_with("line_001:"));
+        assert!(preview.contains("... [omitted "));
+        assert!(preview.contains("bytes / "));
+        assert!(preview.contains("lines] ..."));
+        assert!(preview.ends_with("row 200"));
+
+        // Multibyte UTF-8 (emoji + CJK) never panics or splits code points across any budget.
+        let utf8_lines: Vec<String> = (1..=60)
+            .map(|i| format!("行{i:02}: 🦀 café 日本語 — テスト"))
+            .collect();
+        let utf8_full = utf8_lines.join("\n");
+        for budget in [0, 1, 2, 3, 4, 10, 40, 80, 120, 250, 500] {
+            let (out, trunc) = format_head_tail_preview(&utf8_full, budget);
+            assert!(trunc, "expected truncated for budget={budget}");
+            assert!(
+                out.len() <= budget,
+                "preview len {} exceeded budget {budget}",
+                out.len()
+            );
+        }
+
+        // Single huge minified line with multibyte chars also stays within budget.
+        let minified = "🦀中".repeat(200);
+        let (out, trunc) = format_head_tail_preview(&minified, 150);
+        assert!(trunc);
+        assert!(out.len() <= 150);
+        assert!(out.contains("... [omitted "));
+    }
+
+    #[test]
+    fn save_eval_output_spills_oversized_text_and_supports_result_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ResultStore::new(dir.path().to_path_buf());
+
+        // Small output returns verbatim with no spill.
+        let (inline, meta_none) = store.save_eval_output("py", "short output", 512).unwrap();
+        assert_eq!(inline, "short output");
+        assert!(meta_none.is_none());
+        assert!(store.list().is_empty());
+
+        // Oversized output with empty lines spills cleanly, stays under budget, and is queryable.
+        let mut lines = Vec::new();
+        for i in 1..=300 {
+            if i == 150 {
+                lines.push(String::new());
+            } else if i == 151 {
+                lines.push("TARGET_NEEDLE_42: auth token failure in worker".to_string());
+            } else {
+                lines.push(format!("log line {i:03}: routine output entry number {i}"));
+            }
+        }
+        let full_output = lines.join("\n");
+        assert!(full_output.len() > ANTIGRAVITY_PREVIEW_BYTES);
+
+        let (preview, meta_opt) = store
+            .save_eval_output("py", &full_output, ANTIGRAVITY_PREVIEW_BYTES)
+            .unwrap();
+        let meta = meta_opt.expect("expected spilled ResultMeta");
+        assert_eq!(meta.id, "res_1");
+        assert_eq!(meta.tool, "eval");
+        assert_eq!(meta.total, 300);
+        assert!(meta.truncated);
+        assert!(meta.shown > 0 && meta.shown < meta.total);
+        assert!(
+            preview.len() <= ANTIGRAVITY_PREVIEW_BYTES,
+            "preview len {} exceeded budget {}",
+            preview.len(),
+            ANTIGRAVITY_PREVIEW_BYTES
+        );
+        assert!(preview.contains("[Full result saved as res_1 (300 total, showing "));
+        assert!(preview.contains("await tool.result(\"res_1\""));
+        assert!(preview.contains("regex: true"));
+        assert!(preview.contains(".text"));
+        assert_eq!(fs::read_to_string(&meta.text_path).unwrap(), full_output);
+
+        // Query spilled lines via regex and verify empty line preserved at line 150.
+        let needle = store
+            .query_json(&ResultQueryArgs {
+                id: Some("res_1".to_string()),
+                query: Some(r"target_needle_\d+".to_string()),
+                regex: true,
+                offset: 0,
+                limit: Some(5),
+            })
+            .unwrap();
+        assert_eq!(needle["matched"], 1);
+        assert_eq!(needle["items"][0]["line"], 151);
+
+        let blank_slice = store
+            .query_json(&ResultQueryArgs {
+                id: Some("res_1".to_string()),
+                query: None,
+                regex: false,
+                offset: 149,
+                limit: Some(2),
+            })
+            .unwrap();
+        assert_eq!(blank_slice["items"][0]["line"], 150);
+        assert_eq!(blank_slice["items"][0]["text"], "");
+        assert_eq!(blank_slice["items"][1]["line"], 151);
     }
 
     #[test]
@@ -521,8 +1196,7 @@ mod tests {
         assert_eq!(envelope["text_path"], json!(meta.text_path));
 
         // Reading directly from `path` yields all 1,200 items intact.
-        let on_disk: Value =
-            serde_json::from_slice(&fs::read(&meta.json_path).unwrap()).unwrap();
+        let on_disk: Value = serde_json::from_slice(&fs::read(&meta.json_path).unwrap()).unwrap();
         assert_eq!(on_disk["items"].as_array().unwrap().len(), 1_200);
 
         // Filtered query against the large file still works and returns matching slice.
@@ -530,6 +1204,7 @@ mod tests {
             .query_json(&ResultQueryArgs {
                 id: Some("res_1".to_string()),
                 query: Some("file_999.rs".to_string()),
+                regex: false,
                 offset: 0,
                 limit: Some(5),
             })

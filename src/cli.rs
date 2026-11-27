@@ -8,7 +8,8 @@ use crate::install::{
     format_install_report, format_uninstall_report, inspect_profiles, run_install, run_uninstall,
     DiscoveryRoots, InstallOptions, ProfileStatus, TargetFilter, UninstallOptions,
 };
-use crate::mcp::McpServer;
+use crate::journal::{default_journal_dir, EditJournal, UndoArgs};
+use crate::mcp::{schema_footprint, McpServer, SchemaFootprint};
 use crate::stats::{
     clear_stats, default_stats_file_path, format_stats_report, parse_since_duration,
     summarize_stats, unix_timestamp_secs, CATALOG_TOOLS,
@@ -95,6 +96,27 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// List, preview, or reverse persisted edit transactions for a workspace (offline crash recovery).
+    Undo {
+        /// Workspace directory (defaults to current working directory).
+        #[arg(long, value_name = "DIR")]
+        workspace: Option<PathBuf>,
+        /// Specific transaction ID to revert (e.g. tx_1). Defaults to the latest non-reverted transaction.
+        #[arg(long, value_name = "TX_ID")]
+        tx_id: Option<String>,
+        /// List recorded transactions without modifying files.
+        #[arg(long)]
+        list: bool,
+        /// Validate SHA-256 conflicts and preview planned reversal without modifying disk.
+        #[arg(long)]
+        dry_run: bool,
+        /// Overwrite newer conflicting changes on disk.
+        #[arg(long)]
+        force: bool,
+        /// Output machine-readable JSON instead of human-readable text.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -113,6 +135,7 @@ pub struct DoctorReport {
     pub eval_runtimes: Vec<BinaryCheck>,
     pub language_servers: Vec<BinaryCheck>,
     pub profiles: Vec<ProfileStatus>,
+    pub schema_footprint: SchemaFootprint,
 }
 
 struct CheckSpec {
@@ -220,6 +243,7 @@ pub fn run_doctor() -> DoctorReport {
         eval_runtimes: EVAL_CHECKS.iter().map(probe_spec).collect(),
         language_servers: LSP_CHECKS.iter().map(probe_spec).collect(),
         profiles: inspect_profiles(&roots),
+        schema_footprint: schema_footprint(),
     }
 }
 
@@ -265,7 +289,10 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
     }
 
     let _ = writeln!(out);
-    let _ = writeln!(out, "Coding-agent profiles (Antigravity / T3 Code / Claude Code / Codex):");
+    let _ = writeln!(
+        out,
+        "Coding-agent profiles (Antigravity / T3 Code / Claude Code / Codex):"
+    );
     if report.profiles.is_empty() {
         let _ = writeln!(
             out,
@@ -311,7 +338,57 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
         }
     }
 
+    let sf = &report.schema_footprint;
+    let _ = writeln!(out);
+    let _ = writeln!(out, "MCP schema footprint (estimated tokens ≈ bytes / 4):");
+    let _ = writeln!(
+        out,
+        "  tools/list ({} tools):    {:>7} B (~{} est. tokens)",
+        sf.tool_count, sf.tools_list_bytes, sf.tools_list_est_tokens
+    );
+    let _ = writeln!(
+        out,
+        "  server instructions:     {:>7} B (~{} est. tokens)",
+        sf.instructions_bytes, sf.instructions_est_tokens
+    );
+    let _ = writeln!(
+        out,
+        "  total startup overhead:  {:>7} B (~{} est. tokens)",
+        sf.total_bytes, sf.total_est_tokens
+    );
+
     out
+}
+
+/// Run an offline `rebar undo` command against a workspace's persisted [`EditJournal`].
+pub fn run_cli_undo(
+    workspace: Option<PathBuf>,
+    args: &UndoArgs,
+) -> RebarResult<(PathBuf, crate::journal::UndoOutcome)> {
+    let raw_cwd = match workspace {
+        Some(path) => path,
+        None => std::env::current_dir()?,
+    };
+    let cwd = std::fs::canonicalize(&raw_cwd).map_err(|err| {
+        RebarError::NotFound(format!(
+            "Cannot open workspace '{}': {err}",
+            raw_cwd.display()
+        ))
+    })?;
+    if !cwd.is_dir() {
+        return Err(RebarError::InvalidInput(format!(
+            "Workspace '{}' is not a directory.",
+            cwd.display()
+        )));
+    }
+    let journal_dir = default_journal_dir(&cwd).ok_or_else(|| {
+        RebarError::Unavailable(
+            "Persisted edit journal is disabled (REBAR_JOURNAL=0) or unavailable.".to_string(),
+        )
+    })?;
+    let journal = EditJournal::with_persistence(journal_dir)?;
+    let outcome = journal.undo(&cwd, args)?;
+    Ok((cwd, outcome))
 }
 
 /// CLI entrypoint called from `main()`.
@@ -428,6 +505,49 @@ pub async fn run() -> RebarResult<()> {
             }
             Ok(())
         }
+        Command::Undo {
+            workspace,
+            tx_id,
+            list,
+            dry_run,
+            force,
+            json,
+        } => {
+            let args = UndoArgs {
+                tx_id,
+                list,
+                dry_run,
+                force,
+            };
+            let (cwd, outcome) = run_cli_undo(workspace, &args)?;
+            if json {
+                let restored: Vec<String> = outcome
+                    .restored_paths
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect();
+                let deleted: Vec<String> = outcome
+                    .deleted_paths
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "workspace": cwd.display().to_string(),
+                        "tx_id": outcome.tx_id,
+                        "summary": outcome.summary,
+                        "dry_run": outcome.dry_run,
+                        "restored_paths": restored,
+                        "deleted_paths": deleted,
+                        "text": outcome.text,
+                    }))?
+                );
+            } else {
+                println!("{}", outcome.text);
+            }
+            Ok(())
+        }
     }
 }
 
@@ -520,6 +640,29 @@ mod tests {
                 json: true,
             })
         );
+
+        let undo_cli = Cli::parse_from([
+            "rebar",
+            "undo",
+            "--workspace",
+            "/tmp/repo",
+            "--tx-id",
+            "tx_3",
+            "--dry-run",
+            "--force",
+            "--json",
+        ]);
+        assert_eq!(
+            undo_cli.command,
+            Some(Command::Undo {
+                workspace: Some(PathBuf::from("/tmp/repo")),
+                tx_id: Some("tx_3".to_string()),
+                list: false,
+                dry_run: true,
+                force: true,
+                json: true,
+            })
+        );
     }
 
     #[test]
@@ -556,12 +699,19 @@ mod tests {
         let rendered = format_doctor_report(&report);
         assert!(rendered.contains("Eval runtimes:"));
         assert!(rendered.contains("Language servers:"));
+        assert!(rendered.contains("MCP schema footprint"));
+        assert!(rendered.contains("est. tokens"));
         assert!(rendered.contains("rust-analyzer"));
         assert!(rendered.contains("python3"));
         assert!(rendered.contains("bun"));
         assert!(rendered.contains("node"));
 
+        assert_eq!(report.schema_footprint.tool_count, 10);
+        assert!(report.schema_footprint.tools_list_bytes > 1000);
+        assert!(report.schema_footprint.total_est_tokens > 250);
+
         let json_val = serde_json::to_value(&report).unwrap();
         assert_eq!(json_val["language_servers"].as_array().unwrap().len(), 9);
+        assert_eq!(json_val["schema_footprint"]["tool_count"], 10);
     }
 }

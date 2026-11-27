@@ -17,14 +17,13 @@ Your agent harness keeps its own loop and permissions. The server runs as your O
 - `snapshot_read`, `block_edit` — verified `[path#TAG]` range/tail reads and stale-safe edits for large line ranges (`PUT N.=M:`), whole AST/Markdown blocks (`PUT N*:`), multi-file batches, and cross-file cut-and-move (`CUT N* @reg` → `PUT <M @reg`) without re-emitting large target blocks
 - `undo` — list, dry-run, and conflict-checked rollback of committed `tx_N` transactions from `block_edit`, `ast_edit`, and `lsp_rename` without `git checkout`
 
-### Highlights (v0.3.0)
+### Highlights (v0.4.0)
 
-- **Multi-harness auto-install:** `rebar install` auto-detects and installs into **Antigravity** (`~/.gemini/config`), **T3 Code** (`~/.t3/userdata/providers/antigravity/*/config`), **Claude Code** (`~/.claude.json` + `~/.claude-*/.claude.json`), and **Codex** (`~/.codex/config.toml`).
-- **Blast-radius impact:** Run `lsp` with `action: "impact"` before refactoring shared symbols to inspect a bounded caller/reference tree along with affected test files.
-- **Instant post-edit diagnostics:** Pass `diagnostics: true` on `block_edit`, `ast_edit` (`apply: true`), or `lsp_rename` (`apply: true`) to receive LSP errors and warnings on touched files in the same tool call.
-- **Transactional `undo`:** Every committed `block_edit`, `ast_edit`, and `lsp_rename` records a `tx_N` transaction; reverse multi-file edits safely in dirty worktrees using `undo` (`list: true`, `dry_run: true`, `tx_id`, `force`).
-- **Searchable result handles (`res_N`):** Large `ast_grep` and `lsp` queries return a concise preview plus a `res_N` handle so `eval` cells can inspect, filter, or group the complete dataset via `await tool.result("res_N")` and `await tool.results()` without rerunning or flooding context.
-- **Personal usage stats & optional OpenTelemetry:** Unified local NDJSON usage ledger (`rebar stats --by-client`) tracks every tool call across Antigravity, T3 Code, Claude Code, and Codex — surfacing latencies, error rates, and unused tools (`0 calls`), plus dormant OTLP/HTTP JSON trace export when `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
+- **Client-aware preview budgets & `eval` auto-spill:** Adapts inline preview byte budgets per MCP `clientInfo` (8 KiB for Antigravity, 12 KiB default) across `eval`, `ast_grep`, `ast_edit`, and `lsp`. Oversized `eval` output automatically spills into searchable `res_N` line handles with head+tail previews and exact next-call pagination hints; `tool.result("res_N", { query, regex, offset, limit })` supports both regex filtering and multi-term BM25 ranking.
+- **AST/Markdown `:outline` folding, session dedup & `sym:` block edits:** Read large files as folded signatures with `snapshot_read(path: "file.rs:outline")` or `:outline:budget=N` (ranking public/top-level declarations and disclosing `omitted=K`), auto-deduplicate unchanged already-read ranges (`:full` to bypass), and edit declarations by symbol name (`PUT sym:Type::method:`, `CUT sym:Name @reg`, `PUT >sym:Name:`).
+- **Three-tier honest `lsp impact`:** Defaults to 1-hop callers (`depth: 1`, opt-in `2..=4`) labelled `lsp (verified)`, degrades cleanly to a tree-sitter syntactic scan (`tree-sitter (syntactic heuristic)`) when no LSP server is installed, and surfaces HEAD-anchored git co-change partners absent from static callers (`cochange: false` to omit) with tail-first heuristic shedding under byte budgets.
+- **Durable `undo` across restarts & offline CLI recovery:** Workspace edit transactions (`block_edit`, `ast_edit`, `lsp_rename`) persist atomically under `<data_local_dir>/rebar/journals/` with content-addressed blobs and SHA-256 conflict checks — reversible both in MCP (`undo`) and offline via `rebar undo --list|--dry-run|--tx-id <tx_N>`.
+- **Multi-harness auto-install, schema footprint & W3C trace propagation:** `rebar install` auto-detects and installs into **Antigravity**, **T3 Code**, **Claude Code**, and **Codex**; `rebar doctor` reports `tools/list` + instructions byte/token footprint; `tools/call` propagates W3C `_meta.traceparent` into optional OTLP/HTTP JSON trace spans; `rebar stats --by-client` tracks local personal usage telemetry.
 
 ## Install
 
@@ -121,7 +120,17 @@ Optionally include [rules/rebar.md](rules/rebar.md) in your agent rules (`AGENTS
    rebar doctor
    ```
 
-   `rebar doctor` checks for installed language servers (`tsgo`, `tsc`, `typescript-language-server`, `basedpyright-langserver`, `pyright-langserver`, `rust-analyzer`, `gopls`, `clangd`, `zls`), optional `eval` runtimes (`python3`, `bun`, `node`), and all detected Antigravity, T3 Code, Claude Code, and Codex profiles.
+   `rebar doctor` checks for installed language servers (`tsgo`, `tsc`, `typescript-language-server`, `basedpyright-langserver`, `pyright-langserver`, `rust-analyzer`, `gopls`, `clangd`, `zls`), optional `eval` runtimes (`python3`, `bun`, `node`), all detected Antigravity, T3 Code, Claude Code, and Codex profiles, and Rebar's `tools/list` + server instructions byte/estimated-token footprint.
+
+   To inspect or reverse persisted edit transactions offline after a crash or server restart:
+
+   ```sh
+   rebar undo --list
+   rebar undo --dry-run
+   rebar undo --tx-id tx_1
+   ```
+
+   Set `REBAR_JOURNAL=0` (`false`/`off`/`no`) to disable disk persistence or `REBAR_JOURNAL_DIR=/path` to override the journal root.
    - `snapshot_read`, `block_edit`, `undo`, `ast_grep`, `ast_edit`, and workspace management work out of the box with no external runtime.
    - `eval` uses local `python3` for `py` cells and `bun` (or `node`) for `js` cells.
    - `lsp` and `lsp_rename` use whichever compatible language server is installed for your project's language.

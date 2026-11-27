@@ -33,6 +33,7 @@ function buildServerEnv(overrides?: Record<string, string>): Record<string, stri
     }
   }
   env.REBAR_STATS = '0';
+  env.REBAR_JOURNAL = '0';
   if (overrides) {
     Object.assign(env, overrides);
   }
@@ -41,10 +42,11 @@ function buildServerEnv(overrides?: Record<string, string>): Record<string, stri
 
 async function withServer(
   run: (ctx: Harness) => Promise<void>,
-  options?: { env?: Record<string, string> },
+  options?: { env?: Record<string, string>; clientName?: string; existingCwd?: string },
 ) {
-  const cwd = await mkdtemp(join(tmpdir(), 'rebar-e2e-'));
-  const client = new Client({ name: 'rebar-e2e', version: '1' });
+  const ownsCwd = !options?.existingCwd;
+  const cwd = options?.existingCwd ?? (await mkdtemp(join(tmpdir(), 'rebar-e2e-')));
+  const client = new Client({ name: options?.clientName ?? 'rebar-e2e', version: '1' });
   try {
     // Do not inject node_modules/.bin into PATH: verifies the Rust binary discovers
     // the repo's TypeScript 7 `tsc --lsp` automatically via bundled node_modules lookup.
@@ -69,7 +71,9 @@ async function withServer(
     await run({ client, call, callRaw, cwd });
   } finally {
     await client.close();
-    await rm(cwd, { recursive: true, force: true });
+    if (ownsCwd) {
+      await rm(cwd, { recursive: true, force: true });
+    }
   }
 }
 
@@ -130,6 +134,12 @@ test('listTools exposes exactly the 10 complementary tools with no legacy or con
     expect(lspProps.depth?.type).toBe('integer');
     expect(lspProps.depth?.minimum).toBe(1);
     expect(lspProps.depth?.maximum).toBe(4);
+    expect(lspProps.cochange?.type).toBe('boolean');
+
+    const openWsTool = tools.find(t => t.name === 'open_workspace') as
+      | (typeof tools[number] & { outputSchema?: { required?: string[] } })
+      | undefined;
+    expect(openWsTool?.outputSchema?.required).toEqual(['workspace']);
 
     for (const editToolName of ['block_edit', 'ast_edit', 'lsp_rename']) {
       const editTool = tools.find(t => t.name === editToolName)!;
@@ -870,3 +880,289 @@ test('records local usage.jsonl telemetry and reports unused tools via rebar sta
     await rm(statsDir, { recursive: true, force: true });
   }
 }, 20_000);
+
+test('Antigravity client caps eval output <= 8 KiB, spills to res_N, and supports regex + BM25 search', async () => {
+  await withServer(
+    async ({ call, callRaw, cwd }) => {
+      const workspace = await openWorkspace(callRaw, cwd);
+
+      const spilled = await call('eval', {
+        workspace,
+        language: 'py',
+        code: [
+          'for i in range(400):',
+          '    if i == 120:',
+          '        print(f"line_{i:03d}: billing invoice payment retry timeout")',
+          '    elif i == 240:',
+          '        print(f"line_{i:03d}: billing retry billing retry billing invoice payment")',
+          '    else:',
+          '        print(f"line_{i:03d}: routine log entry payload " + "x" * 24)',
+        ].join('\n'),
+      });
+      expect(Buffer.byteLength(spilled, 'utf8')).toBeLessThanOrEqual(8192);
+      expect(spilled).toContain('[Full result saved as res_1');
+
+      // Python regex + multi-term BM25 ranking over spilled eval output.
+      const pyQuery = await call('eval', {
+        workspace,
+        language: 'py',
+        code: [
+          'import json',
+          'rx = await tool.result("res_1", query=r"line_120:.*timeout$", regex=True)',
+          'bm = await tool.result("res_1", query="billing retry")',
+          'print(json.dumps({',
+          '    "rx_count": len(rx.items),',
+          '    "rx_line": rx.items[0]["line"],',
+          '    "bm_count": len(bm.items),',
+          '    "bm_top_line": bm.items[0]["line"],',
+          '}))',
+        ].join('\n'),
+      });
+      expect(JSON.parse(pyQuery)).toEqual({
+        rx_count: 1,
+        rx_line: 121,
+        bm_count: 2,
+        bm_top_line: 241,
+      });
+
+      // JS regex search over the same handle.
+      const jsQuery = await call('eval', {
+        workspace,
+        language: 'js',
+        code: [
+          'const rx = await tool.result("res_1", { query: "line_240:.*invoice", regex: true });',
+          'print(JSON.stringify({ count: rx.items.length, line: rx.items[0]?.line }));',
+        ].join('\n'),
+      });
+      expect(JSON.parse(jsQuery)).toEqual({ count: 1, line: 241 });
+    },
+    { clientName: 'antigravity-e2e' },
+  );
+}, 30_000);
+
+test('snapshot_read :outline, session dedup + :full bypass, and block_edit sym: addressing', async () => {
+  await withServer(async ({ call, callRaw, cwd }) => {
+    const file = join(cwd, 'service.ts');
+    await writeFile(
+      file,
+      [
+        'export class Worker {',
+        '  run(x: number): number {',
+        '    return x + 1;',
+        '  }',
+        '}',
+        '',
+        'export class Runner {',
+        '  run(x: number): number {',
+        '    return x + 2;',
+        '  }',
+        '}',
+        '',
+        'export function helper(n: number): number {',
+        '  return n * 3;',
+        '}',
+        '',
+      ].join('\n'),
+    );
+
+    const workspace = await openWorkspace(callRaw, cwd);
+
+    // 1. Folded AST outline + budgeted outline with explicit omission disclosure.
+    const outline = await call('snapshot_read', { workspace, path: 'service.ts:outline' });
+    expect(outline).toContain('[service.ts#');
+    expect(outline).toContain('Worker::run');
+    expect(outline).toContain('Runner::run');
+    expect(outline).toContain('helper');
+
+    const budgeted = await call('snapshot_read', { workspace, path: 'service.ts:outline:budget=260' });
+    expect(budgeted).toContain('omitted=');
+
+    // 2. Full read followed by unchanged repeat triggers compact 1-line session dedup; :full re-emits.
+    const full1 = await call('snapshot_read', { workspace, path: 'service.ts' });
+    const tag1 = full1.match(/\[service\.ts#[A-F0-9]{4}\]/i)![0];
+    expect(full1).toContain('return n * 3;');
+
+    const deduped = await call('snapshot_read', { workspace, path: 'service.ts' });
+    expect(deduped).toContain('unchanged since earlier read in this session');
+    expect(deduped).not.toContain('return n * 3;');
+
+    const forced = await call('snapshot_read', { workspace, path: 'service.ts:full' });
+    expect(forced).toContain('return n * 3;');
+
+    // 3. Ambiguous unqualified `sym:run` fails loudly listing both candidates.
+    const ambigErr = await call(
+      'block_edit',
+      {
+        workspace,
+        input: `${tag1}\nPUT sym:run:\n+  run(x: number): number {\n+    return x;\n+  }`,
+      },
+      true,
+    );
+    expect(ambigErr).toContain('Worker::run');
+    expect(ambigErr).toContain('Runner::run');
+
+    // 4. Qualified `sym:Worker::run` replaces exact method cleanly.
+    await call('block_edit', {
+      workspace,
+      input: [
+        tag1,
+        'PUT sym:Worker::run:',
+        '+  run(x: number): number {',
+        '+    return x + 100;',
+        '+  }',
+      ].join('\n'),
+    });
+    const updated = await readFile(file, 'utf8');
+    expect(updated).toContain('return x + 100;');
+    expect(updated).toContain('return x + 2;');
+  });
+}, 30_000);
+
+test('lsp impact degrades cleanly to tree-sitter fallback and surfaces HEAD-anchored git co-change partners', async () => {
+  await withServer(async ({ call, callRaw, cwd }) => {
+    const runGit = (args: string[], date?: string) => {
+      const env = buildServerEnv({
+        GIT_AUTHOR_NAME: 'Rebar E2E',
+        GIT_AUTHOR_EMAIL: 'e2e@rebar.fm',
+        GIT_COMMITTER_NAME: 'Rebar E2E',
+        GIT_COMMITTER_EMAIL: 'e2e@rebar.fm',
+        ...(date ? { GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date } : {}),
+      });
+      const proc = Bun.spawnSync(
+        ['git', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', ...args],
+        { cwd, env, stdout: 'pipe', stderr: 'pipe' },
+      );
+      expect(proc.exitCode).toBe(0);
+    };
+
+    runGit(['init', '-b', 'main']);
+
+    // Use Ruby (.rb) so no LSP server is configured -> exercises Tier 2 tree-sitter fallback + Tier 3 git co-change.
+    const dates = [
+      '2021-06-01T00:00:00Z',
+      '2021-06-03T00:00:00Z',
+      '2021-06-05T00:00:00Z',
+      '2021-06-07T00:00:00Z',
+    ];
+    for (let i = 0; i < dates.length; i++) {
+      await writeFile(join(cwd, 'pricing.rb'), `def calc_total(n)\n  n * ${i + 2}\nend\n`);
+      await writeFile(
+        join(cwd, 'checkout.rb'),
+        `def finish(n)\n  # calc_total(0)\n  calc_total(n)\nend\n`,
+      );
+      await writeFile(join(cwd, 'pricing_test.rb'), `def test_calc\n  calc_total(5)\nend\n`);
+      await writeFile(join(cwd, 'schema.sql'), `-- version ${i + 1}\n`);
+      runGit(['add', '.']);
+      runGit(['commit', '-m', `rev ${i + 1}`], dates[i]);
+    }
+
+    const workspace = await openWorkspace(callRaw, cwd);
+    const impact = await call('lsp', {
+      workspace,
+      action: 'impact',
+      file: 'pricing.rb',
+      line: 1,
+      symbol: 'calc_total',
+    });
+    expect(impact).toContain('tree-sitter (syntactic heuristic');
+    expect(impact).toContain('checkout.rb');
+    expect(impact).toContain('Affected test files:');
+    expect(impact).toContain('pricing_test.rb');
+    expect(impact).toContain('Co-change partners (git heuristic');
+    expect(impact).toContain('schema.sql');
+
+    // cochange: false suppresses git co-change section.
+    const noCochange = await call('lsp', {
+      workspace,
+      action: 'impact',
+      file: 'pricing.rb',
+      line: 1,
+      symbol: 'calc_total',
+      cochange: false,
+    });
+    expect(noCochange).not.toContain('Co-change partners');
+    expect(noCochange).not.toContain('schema.sql');
+  });
+}, 30_000);
+
+test('durable edit journal survives MCP server restart, supports offline rebar undo, and doctor prints schema footprint', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'rebar-journal-ws-'));
+  const journalDir = await mkdtemp(join(tmpdir(), 'rebar-journal-store-'));
+  const target = join(cwd, 'config.txt');
+  const original = 'mode=alpha\nport=8080\n';
+  const modified = 'mode=beta\nport=8080\n';
+
+  try {
+    await writeFile(target, original);
+    const env = { REBAR_JOURNAL: '1', REBAR_JOURNAL_DIR: journalDir };
+
+    // Session 1: commit a block_edit, then exit the MCP server completely.
+    await withServer(
+      async ({ call, callRaw }) => {
+        const workspace = await openWorkspace(callRaw, cwd);
+        const snap = await call('snapshot_read', { workspace, path: 'config.txt' });
+        const tag = snap.match(/\[config\.txt#[A-F0-9]{4}\]/i)![0];
+        const editOut = await call('block_edit', {
+          workspace,
+          input: `${tag}\nPUT 1.=1:\n+mode=beta`,
+        });
+        expect(editOut).toContain('Transaction: tx_1');
+        expect(await readFile(target, 'utf8')).toBe(modified);
+      },
+      { env, existingCwd: cwd },
+    );
+
+    // Session 2 (fresh MCP server process): undo list sees tx_1 from disk!
+    await withServer(
+      async ({ call, callRaw }) => {
+        const workspace = await openWorkspace(callRaw, cwd);
+        const listed = await call('undo', { workspace, list: true });
+        expect(listed).toContain('tx_1');
+        expect(listed).toContain('config.txt');
+      },
+      { env, existingCwd: cwd },
+    );
+
+    // Offline CLI `rebar undo`: --list, --dry-run, and apply recover original file cleanly!
+    const cliEnv = buildServerEnv(env);
+    const dryProc = Bun.spawnSync(
+      [BIN, 'undo', '--workspace', cwd, '--dry-run', '--json'],
+      { cwd: REPO_ROOT, env: cliEnv, stdout: 'pipe', stderr: 'pipe' },
+    );
+    expect(dryProc.exitCode).toBe(0);
+    const dryJson = JSON.parse(dryProc.stdout.toString()) as { tx_id: string; dry_run: boolean };
+    expect(dryJson.tx_id).toBe('tx_1');
+    expect(dryJson.dry_run).toBe(true);
+    expect(await readFile(target, 'utf8')).toBe(modified);
+
+    const undoProc = Bun.spawnSync([BIN, 'undo', '--workspace', cwd, '--tx-id', 'tx_1'], {
+      cwd: REPO_ROOT,
+      env: cliEnv,
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    expect(undoProc.exitCode).toBe(0);
+    expect(undoProc.stdout.toString()).toContain('Undid tx_1');
+    expect(await readFile(target, 'utf8')).toBe(original);
+
+    // rebar doctor --json reports schema_footprint alongside binaries and profiles.
+    const docProc = Bun.spawnSync([BIN, 'doctor', '--json'], {
+      cwd: REPO_ROOT,
+      env: cliEnv,
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    expect(docProc.exitCode).toBe(0);
+    const docJson = JSON.parse(docProc.stdout.toString()) as {
+      version: string;
+      schema_footprint: { tool_count: number; tools_list_bytes: number; total_est_tokens: number };
+    };
+    expect(docJson.version).toBe('0.4.0');
+    expect(docJson.schema_footprint.tool_count).toBe(10);
+    expect(docJson.schema_footprint.tools_list_bytes).toBeGreaterThan(2000);
+    expect(docJson.schema_footprint.total_est_tokens).toBeGreaterThan(500);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+    await rm(journalDir, { recursive: true, force: true });
+  }
+}, 30_000);

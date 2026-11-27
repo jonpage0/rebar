@@ -684,6 +684,47 @@ except RuntimeError as exc:
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test('forwards regex option on tool.result and tool.last_result', async () => {
+    await withWorker('python3', [PY_RUNNER], async (client) => {
+      const seenCalls: Array<Record<string, unknown>> = [];
+      const res = await client.eval(
+        `
+r1 = await tool.result("res_1", query="foo.*bar", regex=True, offset=2, limit=5)
+r2 = await tool.last_result(query="^error\\\\d+", regex=True)
+r3 = await tool.result("res_1", query="plain", regex=False)
+r4 = await tool.last_result(query="default_mode")
+print(r1.id, r2.id, r3.id, r4.id)
+`,
+        {
+          onToolCall: (call) => {
+            expect(call.name).toBe('result');
+            seenCalls.push(call.args);
+            return {
+              text: JSON.stringify({
+                id: call.args.id ?? 'res_1',
+                tool: 'eval',
+                summary: 'matched',
+                total: 1,
+                shown: 1,
+                truncated: false,
+                items: [{ line: 1, text: 'foo_bar' }],
+              }),
+              isError: false,
+            };
+          },
+        },
+      );
+      expect(res.ok).toBe(true);
+      expect(seenCalls).toEqual([
+        { id: 'res_1', query: 'foo.*bar', regex: true, offset: 2, limit: 5 },
+        { id: 'latest', query: '^error\\d+', regex: true },
+        { id: 'res_1', query: 'plain', regex: false },
+        { id: 'latest', query: 'default_mode' },
+      ]);
+      expect(res.stdout).toBe('res_1 latest res_1 latest\n');
+    });
+  });
 });
 
 function runJsSuite(runtimeName: string, command: string) {
@@ -1216,6 +1257,47 @@ try {
       } finally {
         await rm(dir, { recursive: true, force: true });
       }
+    });
+
+    test('forwards regex option on tool.result and tool.last_result', async () => {
+      await withWorker(command, [JS_RUNNER], async (client) => {
+        const seenCalls: Array<Record<string, unknown>> = [];
+        const res = await client.eval(
+          `
+const r1 = await tool.result('res_1', { query: 'foo.*bar', regex: true, offset: 2, limit: 5 });
+const r2 = await tool.result({ id: 'res_1', query: 'alpha|beta', regex: true });
+const r3 = await tool.last_result({ query: '^error\\\\d+', regex: true });
+const r4 = await tool.last_result({ query: 'plain', regex: false });
+print(r1.id, r2.id, r3.id, r4.id);
+`,
+          {
+            onToolCall: (call) => {
+              expect(call.name).toBe('result');
+              seenCalls.push(call.args);
+              return {
+                text: JSON.stringify({
+                  id: call.args.id ?? 'res_1',
+                  tool: 'eval',
+                  summary: 'matched',
+                  total: 1,
+                  shown: 1,
+                  truncated: false,
+                  items: [{ line: 1, text: 'foo_bar' }],
+                }),
+                isError: false,
+              };
+            },
+          },
+        );
+        expect(res.ok).toBe(true);
+        expect(seenCalls).toEqual([
+          { id: 'res_1', query: 'foo.*bar', regex: true, offset: 2, limit: 5 },
+          { id: 'res_1', query: 'alpha|beta', regex: true },
+          { id: 'latest', query: '^error\\d+', regex: true },
+          { id: 'latest', query: 'plain', regex: false },
+        ]);
+        expect(res.stdout).toBe('res_1 res_1 latest latest\n');
+      });
     });
   });
 }

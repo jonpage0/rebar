@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "rebar",
   "displayName": "Rebar",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Structural Rust reinforcement for AI coding agents: persistent Python and JavaScript kernels, snapshot-verified block edits with transactional undo, LSP navigation and blast-radius impact analysis, AST search, and previewable refactors.",
   "logo": "assets/logo.svg",
   "author": {

@@ -322,7 +322,10 @@ fn discover_runtime(language: EvalLanguage, cwd: &Path) -> RebarResult<PathBuf> 
 }
 
 /// Materialize the embedded runner script once into `artifacts_dir` and return its path.
-async fn ensure_runner_script(language: EvalLanguage, artifacts_dir: &Path) -> RebarResult<PathBuf> {
+async fn ensure_runner_script(
+    language: EvalLanguage,
+    artifacts_dir: &Path,
+) -> RebarResult<PathBuf> {
     tokio::fs::create_dir_all(artifacts_dir).await?;
     let (filename, contents) = match language {
         EvalLanguage::Py => ("runner.py", PYTHON_RUNNER),
@@ -339,7 +342,10 @@ async fn ensure_runner_script(language: EvalLanguage, artifacts_dir: &Path) -> R
     Ok(path)
 }
 
-fn spawn_stderr_drain(mut stderr: ChildStderr, buf: Arc<std::sync::Mutex<String>>) -> JoinHandle<()> {
+fn spawn_stderr_drain(
+    mut stderr: ChildStderr,
+    buf: Arc<std::sync::Mutex<String>>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut chunk = [0u8; 4096];
         loop {
@@ -498,7 +504,9 @@ impl WorkerSession {
 
         let mut cmd = Command::new(&runtime);
         if language == EvalLanguage::Py {
-            cmd.arg("-u");
+            cmd.arg("-u")
+                .env("PYTHONUTF8", "1")
+                .env("PYTHONIOENCODING", "utf-8");
         }
         cmd.arg(&script_path)
             .current_dir(cwd)
@@ -515,15 +523,18 @@ impl WorkerSession {
             ))
         })?;
 
-        let stdin = child.stdin.take().ok_or_else(|| {
-            RebarError::Internal("Eval worker missing piped stdin.".to_string())
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            RebarError::Internal("Eval worker missing piped stdout.".to_string())
-        })?;
-        let stderr = child.stderr.take().ok_or_else(|| {
-            RebarError::Internal("Eval worker missing piped stderr.".to_string())
-        })?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| RebarError::Internal("Eval worker missing piped stdin.".to_string()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| RebarError::Internal("Eval worker missing piped stdout.".to_string()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| RebarError::Internal("Eval worker missing piped stderr.".to_string()))?;
 
         let stderr_buf = Arc::new(std::sync::Mutex::new(String::new()));
         let stderr_task = spawn_stderr_drain(stderr, Arc::clone(&stderr_buf));
@@ -961,7 +972,8 @@ impl WorkerSession {
                         "Evaluation timed out after {secs}s (kernel did not respond to SIGINT and was restarted)."
                     )
                 };
-                let rendered = format_eval_output(&stdout, &stderr, None, Some(&timeout_msg), false);
+                let rendered =
+                    format_eval_output(&stdout, &stderr, None, Some(&timeout_msg), false);
                 let res = Ok(ToolResult::error(rendered));
                 if worker_alive {
                     CellExecution::Complete(res)
@@ -1691,6 +1703,61 @@ print(miss.isError, a.text + '|' + b.text);
             assert!(!survived.is_error);
             assert_eq!(survived.plain_text(), "78");
         }
+
+        manager.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn python_worker_sets_utf8_env_and_handles_non_ascii_output() {
+        let cwd_dir = tempfile::tempdir().unwrap();
+        let art_dir = tempfile::tempdir().unwrap();
+        if discover_runtime(EvalLanguage::Py, cwd_dir.path()).is_err() {
+            return;
+        }
+
+        let manager = EvalManager::new();
+        let bridge = NoopBridge;
+        let cell = TestCell {
+            manager: &manager,
+            cwd: cwd_dir.path(),
+            artifacts_dir: art_dir.path(),
+            bridge: &bridge,
+        };
+
+        let env_check = cell
+            .eval(
+                EvalLanguage::Py,
+                r#"
+import os
+print(os.environ.get("PYTHONUTF8"), os.environ.get("PYTHONIOENCODING"))
+"#,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!env_check.is_error, "py error: {}", env_check.plain_text());
+        assert_eq!(env_check.plain_text(), "1 utf-8");
+
+        let utf8_check = cell
+            .eval(
+                EvalLanguage::Py,
+                r#"
+import sys
+print("café 日本語 🦀")
+_ = sys.stdout.buffer.write("αβγ—δ\n".encode("utf-8"))
+"#,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !utf8_check.is_error,
+            "py error: {}",
+            utf8_check.plain_text()
+        );
+        assert_eq!(utf8_check.plain_text(), "café 日本語 🦀\nαβγ—δ");
 
         manager.dispose().await;
     }

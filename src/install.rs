@@ -493,8 +493,8 @@ pub fn inspect_profiles(roots: &DiscoveryRoots) -> Vec<ProfileStatus> {
                 let plugin_disabled_in_config = is_plugin_disabled_in_config(&target.config_dir);
                 let legacy_plugins = find_legacy_plugin_dirs(&target.config_dir);
                 let legacy_mcp_entry = has_legacy_mcp_entry(&target.config_dir);
-                let legacy_agents_symlink = find_legacy_agents_symlink(&target.config_dir)
-                    .map(|p| p.display().to_string());
+                let legacy_agents_symlink =
+                    find_legacy_agents_symlink(&target.config_dir).map(|p| p.display().to_string());
                 ProfileStatus {
                     kind: target.kind,
                     label: target.label,
@@ -525,8 +525,7 @@ pub fn inspect_profiles(roots: &DiscoveryRoots) -> Vec<ProfileStatus> {
             TargetKind::Codex => {
                 let content = fs::read_to_string(&target.plugin_dir).unwrap_or_default();
                 let plugin_installed = has_codex_mcp_server(&content, PLUGIN_NAME);
-                let plugin_disabled_in_config =
-                    is_codex_mcp_server_disabled(&content, PLUGIN_NAME);
+                let plugin_disabled_in_config = is_codex_mcp_server_disabled(&content, PLUGIN_NAME);
                 let legacy_mcp_entry = LEGACY_PLUGIN_NAMES
                     .iter()
                     .any(|legacy| has_codex_mcp_server(&content, legacy));
@@ -573,9 +572,9 @@ fn create_binary_symlink(source: &Path, dest: &Path) -> RebarResult<()> {
 }
 
 fn write_atomic_text(path: &Path, contents: &str) -> RebarResult<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| RebarError::InvalidInput(format!("Invalid file path: {}", path.display())))?;
+    let parent = path.parent().ok_or_else(|| {
+        RebarError::InvalidInput(format!("Invalid file path: {}", path.display()))
+    })?;
     fs::create_dir_all(parent)?;
     let tmp = parent.join(format!(".rebar-tmp-{}", Uuid::new_v4().simple()));
     let existing_perms = fs::metadata(path).ok().map(|m| m.permissions());
@@ -1194,8 +1193,7 @@ fn install_antigravity_target(
     }
 
     let backup_dir = if existed {
-        let backup =
-            plugins_dir.join(format!(".{PLUGIN_NAME}-backup-{}", Uuid::new_v4().simple()));
+        let backup = plugins_dir.join(format!(".{PLUGIN_NAME}-backup-{}", Uuid::new_v4().simple()));
         if let Err(err) = fs::rename(&target.plugin_dir, &backup) {
             let _ = fs::remove_dir_all(&stage_dir);
             return Err(err.into());
@@ -1475,7 +1473,8 @@ pub fn run_install(
             )
         })?;
         let dest_bin = bin_dir.join(BINARY_FILENAME);
-        let path = install_shared_binary(source_binary, &dest_bin, options.symlink, options.dry_run)?;
+        let path =
+            install_shared_binary(source_binary, &dest_bin, options.symlink, options.dry_run)?;
         Some(path)
     } else {
         None
@@ -2033,8 +2032,7 @@ command = "other"
 
         // Chain: t3/AGENTS.md -> ~/.gemini/AGENTS.md -> .../agy-devkit/rules/devkit.md
         std::os::unix::fs::symlink(&fake_repo_rule, gemini.join("AGENTS.md")).unwrap();
-        std::os::unix::fs::symlink(gemini.join("AGENTS.md"), t3_profile.join("AGENTS.md"))
-            .unwrap();
+        std::os::unix::fs::symlink(gemini.join("AGENTS.md"), t3_profile.join("AGENTS.md")).unwrap();
 
         let roots = DiscoveryRoots {
             home_dir: None,

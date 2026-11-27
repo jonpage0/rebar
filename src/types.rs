@@ -98,6 +98,12 @@ pub struct McpTool {
     pub description: Option<String>,
     #[serde(rename = "inputSchema")]
     pub input_schema: Value,
+    #[serde(
+        rename = "outputSchema",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub output_schema: Option<Value>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -112,8 +118,15 @@ impl McpTool {
             name: name.into(),
             description: Some(description.into()),
             input_schema,
+            output_schema: None,
             extra: Map::new(),
         }
+    }
+
+    /// Attach a JSON Schema describing the tool's guaranteed non-error `structuredContent`.
+    pub fn with_output_schema(mut self, output_schema: Value) -> Self {
+        self.output_schema = Some(output_schema);
+        self
     }
 }
 

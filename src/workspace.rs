@@ -9,11 +9,29 @@ use uuid::Uuid;
 
 use crate::ast::{self, AstEditArgs, AstGrepArgs};
 use crate::edit::{self, EditArgs, EditStore, ReadArgs};
-use crate::eval::{self, BridgeFuture, EvalArgs, EvalManager, ToolBridge};
-use crate::journal::{EditJournal, FileMutation, UndoArgs};
+use crate::eval::{self, BridgeFuture, EvalArgs, EvalLanguage, EvalManager, ToolBridge};
+use crate::journal::{self, EditJournal, FileMutation, UndoArgs};
 use crate::lsp::{self, LspArgs, LspManager, LspRenameArgs};
-use crate::results::{ResultQueryArgs, ResultStore};
+use crate::results::{ResultQueryArgs, ResultStore, DEFAULT_PREVIEW_BYTES};
 use crate::types::{ContentItem, RebarError, RebarResult, ToolResult};
+
+/// Configuration options when opening a [`WorkspaceScope`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkspaceOptions {
+    /// Maximum inline preview byte budget for large tool outputs (`ast_grep`, `ast_edit`, `lsp`, `eval`).
+    pub preview_bytes: usize,
+    /// When `true`, persist the workspace [`EditJournal`] to disk under [`journal::default_journal_dir`].
+    pub persist_journal: bool,
+}
+
+impl Default for WorkspaceOptions {
+    fn default() -> Self {
+        Self {
+            preview_bytes: DEFAULT_PREVIEW_BYTES,
+            persist_journal: false,
+        }
+    }
+}
 
 /// Shared per-workspace state accessible both to serialized tool calls and to
 /// in-cell `eval` bridge invocations (`tool.snapshot_read` / `tool.read`,
@@ -22,6 +40,7 @@ pub struct WorkspaceState {
     pub id: String,
     pub cwd: PathBuf,
     pub artifacts_dir: PathBuf,
+    pub preview_bytes: usize,
     next_artifact: AtomicU64,
     pub edit_store: EditStore,
     pub eval_manager: EvalManager,
@@ -71,8 +90,18 @@ pub struct WorkspaceScope {
 }
 
 impl WorkspaceScope {
-    /// Open a new workspace handle for an absolute directory path.
+    /// Open a new workspace handle for an absolute directory path using default options
+    /// (in-memory journal and [`DEFAULT_PREVIEW_BYTES`]).
     pub async fn open(path: &str, lsp_manager: Arc<LspManager>) -> RebarResult<Self> {
+        Self::open_with_options(path, lsp_manager, WorkspaceOptions::default()).await
+    }
+
+    /// Open a new workspace handle with explicit preview byte budget and journal persistence options.
+    pub async fn open_with_options(
+        path: &str,
+        lsp_manager: Arc<LspManager>,
+        options: WorkspaceOptions,
+    ) -> RebarResult<Self> {
         let raw_path = Path::new(path);
         if !raw_path.is_absolute() {
             return Err(RebarError::InvalidInput(
@@ -94,16 +123,35 @@ impl WorkspaceScope {
         let artifacts_dir = std::env::temp_dir().join(format!("rebar-{id}"));
         tokio::fs::create_dir_all(&artifacts_dir).await?;
 
+        let journal = if options.persist_journal {
+            match journal::default_journal_dir(&cwd) {
+                Some(journal_dir) => match EditJournal::with_persistence(journal_dir.clone()) {
+                    Ok(persistent) => persistent,
+                    Err(err) => {
+                        eprintln!(
+                            "rebar: failed to open persisted journal at {}: {err}; falling back to in-memory journal",
+                            journal_dir.display()
+                        );
+                        EditJournal::new()
+                    }
+                },
+                None => EditJournal::new(),
+            }
+        } else {
+            EditJournal::new()
+        };
+
         let results = ResultStore::new(artifacts_dir.clone());
         let state = Arc::new(WorkspaceState {
             id,
             cwd,
             artifacts_dir,
+            preview_bytes: options.preview_bytes,
             next_artifact: AtomicU64::new(0),
             edit_store: EditStore::new(),
             eval_manager: EvalManager::new(),
             lsp_manager,
-            journal: EditJournal::new(),
+            journal,
             results,
             cancel: CancellationToken::new(),
         });
@@ -228,7 +276,13 @@ async fn dispatch_bridge_tool(
             let parsed: AstGrepArgs = serde_json::from_value(args).map_err(|e| {
                 RebarError::InvalidInput(format!("Invalid ast_grep arguments: {e}"))
             })?;
-            let mut outcome = ast::run_ast_grep_detailed(&state.cwd, parsed, cancel).await?;
+            let mut outcome = ast::run_ast_grep_detailed_with_budget(
+                &state.cwd,
+                parsed,
+                state.preview_bytes,
+                cancel,
+            )
+            .await?;
             if outcome.total > 0 {
                 let meta = state.results.save(
                     "ast_grep",
@@ -255,8 +309,14 @@ async fn dispatch_bridge_tool(
             }
             let parsed: LspArgs = serde_json::from_value(args)
                 .map_err(|e| RebarError::InvalidInput(format!("Invalid lsp arguments: {e}")))?;
-            let mut detailed =
-                lsp::run_lsp_detailed(&state.lsp_manager, &state.cwd, parsed, cancel).await?;
+            let mut detailed = lsp::run_lsp_detailed_with_budget(
+                &state.lsp_manager,
+                &state.cwd,
+                parsed,
+                state.preview_bytes,
+                cancel,
+            )
+            .await?;
             if let Some((summary, total, shown, truncated, full_text, items)) = detailed
                 .stored
                 .filter(|(_, total, _, _, _, _)| *total > 0)
@@ -334,10 +394,9 @@ async fn dispatch_tool(
             } else {
                 format!("edit {file_count} files")
             };
-            if let Some(tx_id) =
-                state
-                    .journal
-                    .record("block_edit", tx_summary, outcome.mutations)
+            if let Some(tx_id) = state
+                .journal
+                .record("block_edit", tx_summary, outcome.mutations)
             {
                 append_footer(
                     &mut outcome.tool_result,
@@ -369,29 +428,26 @@ async fn dispatch_tool(
                 compact_summary_fragment(&parsed.pat, 40),
                 compact_summary_fragment(&parsed.out, 40),
             );
-            let mut outcome =
-                ast::run_ast_edit_detailed(&state.cwd, parsed, cancel.clone()).await?;
+            let mut outcome = ast::run_ast_edit_detailed_with_budget(
+                &state.cwd,
+                parsed,
+                state.preview_bytes,
+                cancel.clone(),
+            )
+            .await?;
             if !apply {
-                if let Some((summary, total, shown, truncated, full_text, items)) = outcome
-                    .stored
-                    .filter(|(_, total, _, _, _, _)| *total > 0)
+                if let Some((summary, total, shown, truncated, full_text, items)) =
+                    outcome.stored.filter(|(_, total, _, _, _, _)| *total > 0)
                 {
                     let meta = state.results.save(
-                        "ast_edit",
-                        summary,
-                        total,
-                        shown,
-                        truncated,
-                        &full_text,
-                        items,
+                        "ast_edit", summary, total, shown, truncated, &full_text, items,
                     )?;
                     append_footer(&mut outcome.tool_result, ResultStore::format_footer(&meta));
                 }
             } else {
-                if let Some(tx_id) =
-                    state
-                        .journal
-                        .record("ast_edit", tx_summary, outcome.mutations)
+                if let Some(tx_id) = state
+                    .journal
+                    .record("ast_edit", tx_summary, outcome.mutations)
                 {
                     append_footer(
                         &mut outcome.tool_result,
@@ -451,15 +507,13 @@ async fn dispatch_tool(
             let parsed: UndoArgs = if args.is_null() {
                 UndoArgs::default()
             } else {
-                serde_json::from_value(args).map_err(|e| {
-                    RebarError::InvalidInput(format!("Invalid undo arguments: {e}"))
-                })?
+                serde_json::from_value(args)
+                    .map_err(|e| RebarError::InvalidInput(format!("Invalid undo arguments: {e}")))?
             };
             let outcome = state.journal.undo(&state.cwd, &parsed)?;
             if !outcome.dry_run {
-                let mut all_paths = Vec::with_capacity(
-                    outcome.restored_paths.len() + outcome.deleted_paths.len(),
-                );
+                let mut all_paths =
+                    Vec::with_capacity(outcome.restored_paths.len() + outcome.deleted_paths.len());
                 all_paths.extend(outcome.restored_paths.iter().cloned());
                 all_paths.extend(outcome.deleted_paths.iter().cloned());
                 state.edit_store.invalidate_paths(&all_paths);
@@ -476,10 +530,14 @@ async fn dispatch_tool(
         "eval" => {
             let parsed: EvalArgs = serde_json::from_value(args)
                 .map_err(|e| RebarError::InvalidInput(format!("Invalid eval arguments: {e}")))?;
+            let lang_label = match parsed.language {
+                EvalLanguage::Py => "py",
+                EvalLanguage::Js => "js",
+            };
             let bridge = WorkspaceToolBridge {
                 state: Arc::clone(state),
             };
-            eval::run_eval(
+            let mut res = eval::run_eval(
                 &state.eval_manager,
                 &state.cwd,
                 &state.artifacts_dir,
@@ -487,7 +545,18 @@ async fn dispatch_tool(
                 &bridge,
                 cancel,
             )
-            .await
+            .await?;
+            let full_text = res.plain_text();
+            if full_text.len() > state.preview_bytes {
+                if let Ok((preview, Some(_meta))) =
+                    state
+                        .results
+                        .save_eval_output(lang_label, &full_text, state.preview_bytes)
+                {
+                    res.content = vec![ContentItem::text(preview)];
+                }
+            }
+            Ok(res)
         }
         _ => Err(RebarError::InvalidInput(format!("Unknown tool: {name}"))),
     }

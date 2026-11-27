@@ -19,8 +19,11 @@ use serde::{Deserialize, Deserializer, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::journal::{sha256_hex, FileMutation};
-use crate::results::DEFAULT_PREVIEW_ITEMS;
+use crate::results::{DEFAULT_PREVIEW_BYTES, DEFAULT_PREVIEW_ITEMS};
 use crate::types::{RebarError, RebarResult, ToolResult};
+
+/// Bytes reserved for trailing truncation/handle footers when capping inline AST previews.
+const AST_PREVIEW_FOOTER_RESERVE: usize = 260;
 
 /// Maximum number of candidate files scanned in a single `ast_edit` pass.
 const MAX_FILES: usize = 1000;
@@ -116,6 +119,16 @@ pub async fn run_ast_grep_detailed(
     args: AstGrepArgs,
     cancel: CancellationToken,
 ) -> RebarResult<AstGrepOutcome> {
+    run_ast_grep_detailed_with_budget(cwd, args, DEFAULT_PREVIEW_BYTES, cancel).await
+}
+
+/// Search files under `cwd` by AST syntax pattern, capping the inline preview by `preview_bytes`.
+pub async fn run_ast_grep_detailed_with_budget(
+    cwd: &Path,
+    args: AstGrepArgs,
+    preview_bytes: usize,
+    cancel: CancellationToken,
+) -> RebarResult<AstGrepOutcome> {
     if cancel.is_cancelled() {
         return Err(RebarError::Cancelled("ast_grep cancelled.".to_string()));
     }
@@ -141,7 +154,14 @@ pub async fn run_ast_grep_detailed(
 
     let cwd = cwd.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        execute_ast_grep(&cwd, &args, explicit_lang, glob_filter.as_ref(), &cancel)
+        execute_ast_grep(
+            &cwd,
+            &args,
+            explicit_lang,
+            glob_filter.as_ref(),
+            preview_bytes,
+            &cancel,
+        )
     })
     .await
     .map_err(|err| RebarError::Internal(format!("ast_grep worker failed: {err}")))?
@@ -163,6 +183,16 @@ pub async fn run_ast_grep(
 pub async fn run_ast_edit_detailed(
     cwd: &Path,
     args: AstEditArgs,
+    cancel: CancellationToken,
+) -> RebarResult<AstEditOutcome> {
+    run_ast_edit_detailed_with_budget(cwd, args, DEFAULT_PREVIEW_BYTES, cancel).await
+}
+
+/// Rewrite syntax matches under `cwd`, capping dry-run inline previews by `preview_bytes`.
+pub async fn run_ast_edit_detailed_with_budget(
+    cwd: &Path,
+    args: AstEditArgs,
+    preview_bytes: usize,
     cancel: CancellationToken,
 ) -> RebarResult<AstEditOutcome> {
     if cancel.is_cancelled() {
@@ -190,7 +220,14 @@ pub async fn run_ast_edit_detailed(
 
     let cwd = cwd.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        execute_ast_edit(&cwd, &args, explicit_lang, glob_filter.as_ref(), &cancel)
+        execute_ast_edit(
+            &cwd,
+            &args,
+            explicit_lang,
+            glob_filter.as_ref(),
+            preview_bytes,
+            &cancel,
+        )
     })
     .await
     .map_err(|err| RebarError::Internal(format!("ast_edit worker failed: {err}")))?
@@ -367,7 +404,10 @@ fn format_grep_match(m: &GrepMatch, context: usize) -> String {
                 m.rel_path, m.start_line, m.start_col, m.end_line, m.end_col
             )
         } else {
-            format!("{}:{}:{}: {}", m.rel_path, m.start_line, m.start_col, m.text)
+            format!(
+                "{}:{}:{}: {}",
+                m.rel_path, m.start_line, m.start_col, m.text
+            )
         };
         for (ln, line_text, is_match_line) in &m.context_lines {
             let marker = if *is_match_line { '>' } else { ' ' };
@@ -385,7 +425,10 @@ fn format_grep_match(m: &GrepMatch, context: usize) -> String {
         }
         block
     } else {
-        format!("{}:{}:{}: {}", m.rel_path, m.start_line, m.start_col, m.text)
+        format!(
+            "{}:{}:{}: {}",
+            m.rel_path, m.start_line, m.start_col, m.text
+        )
     }
 }
 
@@ -394,6 +437,7 @@ fn execute_ast_grep(
     args: &AstGrepArgs,
     explicit_lang: Option<SupportLang>,
     glob_filter: Option<&CompiledGlob>,
+    preview_bytes: usize,
     cancel: &CancellationToken,
 ) -> RebarResult<AstGrepOutcome> {
     check_cancelled(cancel, "ast_grep")?;
@@ -550,8 +594,6 @@ fn execute_ast_grep(
         .len();
     let total = matches.len();
     let preview_cap = args.limit.unwrap_or(DEFAULT_PREVIEW_ITEMS);
-    let shown = total.min(preview_cap);
-    let truncated = total > shown || hit_collect_cap;
 
     let match_word = if total == 1 { "match" } else { "matches" };
     let file_word = if file_count == 1 { "file" } else { "files" };
@@ -590,10 +632,33 @@ fn execute_ast_grep(
         all_formatted.join("\n")
     };
 
-    let mut preview_lines: Vec<String> = all_formatted.into_iter().take(shown).collect();
+    let body_byte_budget = preview_bytes.saturating_sub(AST_PREVIEW_FOOTER_RESERVE);
+    let mut preview_lines: Vec<String> = Vec::with_capacity(total.min(preview_cap) + 1);
+    let mut used_bytes: usize = 0;
+    let mut byte_capped = false;
+    for row in all_formatted.into_iter().take(preview_cap) {
+        let added = if preview_lines.is_empty() {
+            row.len()
+        } else {
+            row.len() + 1
+        };
+        if !preview_lines.is_empty() && used_bytes.saturating_add(added) > body_byte_budget {
+            byte_capped = true;
+            break;
+        }
+        used_bytes = used_bytes.saturating_add(added);
+        preview_lines.push(row);
+    }
+    let shown = preview_lines.len();
+    let truncated = total > shown || hit_collect_cap;
+
     if truncated {
         if total > shown {
-            if let Some(limit) = args.limit {
+            if byte_capped {
+                preview_lines.push(format!(
+                    "... (showing {shown} of {total} matches; preview capped at {preview_bytes} bytes)"
+                ));
+            } else if let Some(limit) = args.limit {
                 preview_lines.push(format!(
                     "... (truncated at limit {limit}; showing {shown} of {total} matches)"
                 ));
@@ -625,6 +690,7 @@ fn execute_ast_edit(
     args: &AstEditArgs,
     explicit_lang: Option<SupportLang>,
     glob_filter: Option<&CompiledGlob>,
+    preview_bytes: usize,
     cancel: &CancellationToken,
 ) -> RebarResult<AstEditOutcome> {
     check_cancelled(cancel, "ast_edit")?;
@@ -693,7 +759,9 @@ fn execute_ast_edit(
             let edit = node_match.make_edit(pattern, &replacer);
             let start = edit.position;
             let end = start.saturating_add(edit.deleted_length);
-            if end > source.len() || !source.is_char_boundary(start) || !source.is_char_boundary(end)
+            if end > source.len()
+                || !source.is_char_boundary(start)
+                || !source.is_char_boundary(end)
             {
                 return Err(RebarError::Internal(format!(
                     "Invalid edit byte range {start}..{end} in '{}'.",
@@ -805,7 +873,19 @@ fn execute_ast_edit(
         }
 
         let preview_cap = DEFAULT_PREVIEW_ITEMS;
-        let shown = total_replacements.min(preview_cap);
+        let body_byte_budget = preview_bytes.saturating_sub(AST_PREVIEW_FOOTER_RESERVE);
+        let mut selected_rows: Vec<String> =
+            Vec::with_capacity(total_replacements.min(preview_cap));
+        let mut used_bytes = header.len();
+        for row in all_rows.iter().take(preview_cap) {
+            let added = row.len() + 1;
+            if !selected_rows.is_empty() && used_bytes.saturating_add(added) > body_byte_budget {
+                break;
+            }
+            used_bytes = used_bytes.saturating_add(added);
+            selected_rows.push(row.clone());
+        }
+        let shown = selected_rows.len();
         let truncated = total_replacements > shown;
 
         let stored = if !args.apply && total_replacements > 0 {
@@ -831,7 +911,7 @@ fn execute_ast_edit(
 
         let mut preview_lines = Vec::with_capacity(shown + 2);
         preview_lines.push(header);
-        preview_lines.extend(all_rows.into_iter().take(shown));
+        preview_lines.extend(selected_rows);
         if truncated {
             preview_lines.push(format!(
                 "... (showing {shown} of {total_replacements} planned replacements)"
@@ -948,9 +1028,8 @@ fn check_cancelled(cancel: &CancellationToken, tool: &str) -> RebarResult<()> {
 }
 
 fn compile_pattern(pat: &str, lang: SupportLang) -> RebarResult<Pattern> {
-    Pattern::try_new(pat, lang).map_err(|err| {
-        RebarError::InvalidInput(format!("Invalid AST pattern for {lang:?}: {err}"))
-    })
+    Pattern::try_new(pat, lang)
+        .map_err(|err| RebarError::InvalidInput(format!("Invalid AST pattern for {lang:?}: {err}")))
 }
 
 fn get_or_compile_pattern<'a>(
@@ -1374,7 +1453,10 @@ mod tests {
         let text = res.plain_text();
         assert!(text.contains("usage.ts:2:"), "unexpected output: {text}");
         assert!(text.contains("count(41)"), "unexpected output: {text}");
-        assert!(!text.contains("count(123)"), "string literal matched: {text}");
+        assert!(
+            !text.contains("count(123)"),
+            "string literal matched: {text}"
+        );
         assert!(!text.contains("count(999)"), "comment matched: {text}");
     }
 
@@ -1770,7 +1852,10 @@ mod tests {
         ];
 
         let err = commit_planned_edits(&planned, &CancellationToken::new()).unwrap_err();
-        assert!(err.to_string().contains("rolled back 1 earlier file"), "{err}");
+        assert!(
+            err.to_string().contains("rolled back 1 earlier file"),
+            "{err}"
+        );
         assert_eq!(fs::read_to_string(&first_path).unwrap(), original);
     }
 
@@ -1804,7 +1889,11 @@ mod tests {
         assert_eq!(outcome.total, 75);
         assert_eq!(outcome.shown, DEFAULT_PREVIEW_ITEMS);
         assert!(outcome.truncated);
-        assert!(outcome.summary.contains("75 matches"), "{}", outcome.summary);
+        assert!(
+            outcome.summary.contains("75 matches"),
+            "{}",
+            outcome.summary
+        );
         assert!(outcome.summary.contains("3 files"), "{}", outcome.summary);
 
         let items = outcome
@@ -1945,7 +2034,10 @@ mod tests {
 
         let canon_many = fs::canonicalize(&many_path).unwrap();
         let canon_other = fs::canonicalize(&other_path).unwrap();
-        assert_eq!(applied.touched_files, vec![canon_many.clone(), canon_other.clone()]);
+        assert_eq!(
+            applied.touched_files,
+            vec![canon_many.clone(), canon_other.clone()]
+        );
 
         let m_many = &applied.mutations[0];
         assert_eq!(m_many.original_path, canon_many);

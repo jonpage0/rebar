@@ -22,14 +22,48 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::lsp::{LspManager, LSP_READONLY_ACTIONS};
+use crate::results;
 use crate::stats::{self, StatsRecorder, UsageEvent};
-use crate::types::{ContentItem, RebarError, RebarResult, McpTool, ToolResult};
-use crate::workspace::WorkspaceScope;
+use crate::types::{ContentItem, McpTool, RebarError, RebarResult, ToolResult};
+use crate::workspace::{WorkspaceOptions, WorkspaceScope};
 
 pub const SERVER_NAME: &str = "rebar";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
-pub const SERVER_INSTRUCTIONS: &str = "Use native read_file/edit_file for routine reads and small edits. Use rebar for LSP navigation/impact/renames, AST search/rewrites, persistent Python/JS eval (with await tool.result(\"res_N\") for large saved results), and large/block/multi-file edits via snapshot_read + block_edit. Pass diagnostics: true on edits for instant post-edit LSP checks, and use undo to safely reverse committed multi-file edits. Pass root to snapshot_read for a one-step open+read, or call open_workspace first. Reuse your workspace handle across turns.";
+pub const SERVER_INSTRUCTIONS: &str = "Use native read_file/edit_file for routine reads and small edits. Use rebar for LSP navigation/impact/renames (with tree-sitter fallback and git co-change partners), AST search/rewrites, persistent Python/JS eval (oversized output spills to res_N; inspect via await tool.result(\"res_N\", { query, regex, offset, limit })), and large/block/multi-file edits via snapshot_read (:outline, :full) + block_edit (PUT N*:, PUT sym:Name:). Pass diagnostics: true on edits for instant post-edit LSP checks, and use undo (persisted across restarts) to safely reverse multi-file edits. Pass root to snapshot_read for one-step open+read, or call open_workspace first.";
+
+/// Measured byte size and estimated token footprint of Rebar's MCP startup metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SchemaFootprint {
+    pub tool_count: usize,
+    pub tools_list_bytes: usize,
+    pub tools_list_est_tokens: usize,
+    pub instructions_bytes: usize,
+    pub instructions_est_tokens: usize,
+    pub total_bytes: usize,
+    pub total_est_tokens: usize,
+}
+
+/// Compute the serialized byte footprint and estimated token count (`ceil(bytes / 4)`)
+/// of `tools/list` plus `SERVER_INSTRUCTIONS`.
+#[must_use]
+pub fn schema_footprint() -> SchemaFootprint {
+    let catalog = builtin_catalog();
+    let tool_count = catalog.len();
+    let tools_list_bytes =
+        serde_json::to_vec(&json!({ "tools": catalog })).map_or(0, |bytes| bytes.len());
+    let instructions_bytes = SERVER_INSTRUCTIONS.len();
+    let total_bytes = tools_list_bytes.saturating_add(instructions_bytes);
+    SchemaFootprint {
+        tool_count,
+        tools_list_bytes,
+        tools_list_est_tokens: tools_list_bytes.div_ceil(4),
+        instructions_bytes,
+        instructions_est_tokens: instructions_bytes.div_ceil(4),
+        total_bytes,
+        total_est_tokens: total_bytes.div_ceil(4),
+    }
+}
 
 const HANDLE_DESCRIPTION: &str =
     "Handle returned by the first snapshot_read or open_workspace in this conversation.";
@@ -61,10 +95,18 @@ pub fn builtin_catalog() -> Vec<McpTool> {
                 "required": ["path"],
                 "additionalProperties": false
             }),
-        ),
+        )
+        .with_output_schema(json!({
+            "type": "object",
+            "properties": {
+                "workspace": { "type": "string" }
+            },
+            "required": ["workspace"],
+            "additionalProperties": false
+        })),
         McpTool::new(
             "eval",
-            "Execute one persistent Python or Bun/JS cell. Variables survive calls on this handle. Reset affects only the chosen language. Print results with print or console.log. From either language, await tool.lsp, tool.ast_grep, or tool.snapshot_read (alias tool.read) with the native tool arguments (no workspace handle inside a cell), or inspect full saved ast_grep/lsp results without flooding the conversation via await tool.result(\"res_N\"), await tool.last_result(), and await tool.results().",
+            "Execute one persistent Python or Bun/JS cell. Variables survive calls on this handle. Reset affects only the chosen language. Print results with print or console.log. Oversized output auto-spills to res_N. From either language, await tool.lsp, tool.ast_grep, or tool.snapshot_read (alias tool.read) with native tool args (no workspace handle inside a cell), or inspect/search saved results via await tool.result(\"res_N\", { query, regex, offset, limit }), await tool.last_result(), and await tool.results().",
             json!({
                 "type": "object",
                 "properties": {
@@ -93,7 +135,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
         ),
         McpTool::new(
             "lsp",
-            "Navigate project language servers: definitions, references, hover, symbols, diagnostics, call hierarchy, and bounded blast-radius impact analysis (action: \"impact\", returning callers/references and affected test files). For action: \"symbols\", pass file: \"<path>\" to list file symbols, or file: \"*\" and a nonempty query to search the workspace. For position lookups use file, 1-based line, and symbol text.",
+            "Navigate project language servers: definitions, references, hover, symbols, diagnostics, call hierarchy, and bounded blast-radius impact analysis (action: \"impact\", defaulting to depth 1 with tree-sitter syntactic fallback when no LSP is available plus git co-change partners). For action: \"symbols\", pass file: \"<path>\" to list file symbols, or file: \"*\" and a nonempty query to search the workspace. For position lookups use file, 1-based line, and symbol text.",
             json!({
                 "type": "object",
                 "properties": {
@@ -138,7 +180,11 @@ pub fn builtin_catalog() -> Vec<McpTool> {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 4,
-                        "description": "Max caller hop depth for action: \"impact\" (default 2, max 4)."
+                        "description": "Max caller hop depth for action: \"impact\" (default 1, max 4)."
+                    },
+                    "cochange": {
+                        "type": "boolean",
+                        "description": "Include git co-change partners for action: \"impact\" (default true)."
                     }
                 },
                 "required": ["workspace", "action"],
@@ -187,7 +233,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
         ),
         McpTool::new(
             "snapshot_read",
-            "Read file lines with a verified content snapshot tag (`[path#TAG]`) and flexible range/tail selectors (`path:1-50`, `path:1-20,80-100`, `path:-30`, `path:1-50:raw`). Pass `root` (absolute project directory) on an initial call to open a workspace and read together. Required before `block_edit`.",
+            "Read file lines with a verified content snapshot tag (`[path#TAG]`), AST/Markdown outline folding (`path:outline`, `path:outline:budget=N`), and range/tail selectors (`path:1-50`, `path:1-20,80-100`, `path:-30`, `path:1-50:raw`). Unchanged already-read ranges auto-deduplicate to a 1-line ref (pass `:full` or `:raw` to re-emit). Pass `root` on an initial call to open a workspace and read together. Required before `block_edit`.",
             json!({
                 "type": "object",
                 "properties": {
@@ -199,7 +245,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
                     "path": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "File path (relative to workspace or absolute), optionally with :N, :N-M, :N+K, :N-, :-N, comma-separated ranges, or :raw selector."
+                        "description": "File path (relative to workspace or absolute), optionally with :outline[:budget=N], :N, :N-M, :N+K, :N-, :-N, comma-separated ranges, :full, or :raw selector."
                     },
                     "offset": {
                         "type": "integer",
@@ -218,7 +264,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
         ),
         McpTool::new(
             "block_edit",
-            "Apply line-addressed (`PUT N.=M:`), AST/Markdown block (`PUT N*:`), multi-file, or cut-and-move (`CUT N* @reg` -> `PUT <M @reg`) edits against a `snapshot_read` tag without re-emitting large target blocks. Use native `edit_file` for small single-block edits and `write_file` for new files. Ops after `[path#TAG]`: `PUT N.=M:` / `PUT N*:` (replace), `PUT <N:` / `PUT >N:` / `PUT >N*:` (insert before/after; `<1` BOF, `>$` EOF) with `+line` body; `CUT N.=M [@reg]` / `CUT N* [@reg]` and register paste `PUT <N [@reg]` / `PUT >N [@reg]` / `PUT >N* [@reg]` / `PUT N.=M @reg` / `PUT N* @reg`; `REM` (delete file); `MV DEST` (rename/move).",
+            "Apply line-addressed (`PUT N.=M:`), AST/Markdown block (`PUT N*:`), symbol-named (`PUT sym:Name:` / `PUT sym:Type::method:`), multi-file, or cut-and-move (`CUT N* @reg` / `CUT sym:Name @reg` -> `PUT <M @reg`) edits against a `snapshot_read` tag without re-emitting large target blocks. Use native `edit_file` for small single-block edits and `write_file` for new files. Ops after `[path#TAG]`: `PUT N.=M:` / `PUT N*:` / `PUT sym:Name:` (replace), `PUT <N:` / `PUT >N:` / `PUT >N*:` / `PUT <sym:Name:` / `PUT >sym:Name:` (insert before/after; `<1` BOF, `>$` EOF) with `+line` body; `CUT` and register paste `@reg`; `REM` (delete file); `MV DEST` (rename/move).",
             json!({
                 "type": "object",
                 "properties": {
@@ -304,7 +350,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
         ),
         McpTool::new(
             "undo",
-            "List, dry-run, or safely reverse committed multi-file edit transactions (`tx_N`) recorded by `block_edit`, `ast_edit(apply: true)`, and `lsp_rename(apply: true)`. Verifies SHA-256 hashes before writing and refuses on external conflicts unless `force: true`.",
+            "List, dry-run, or safely reverse committed multi-file edit transactions (`tx_N`) recorded by `block_edit`, `ast_edit(apply: true)`, and `lsp_rename(apply: true)`. Persisted per workspace across restarts (also accessible offline via `rebar undo`). Verifies SHA-256 hashes before writing and refuses on external conflicts unless `force: true`.",
             json!({
                 "type": "object",
                 "properties": {
@@ -425,16 +471,24 @@ pub struct McpServer {
     session_id: String,
     client_info: RwLock<Option<(String, Option<String>)>>,
     stats: StatsRecorder,
+    persist_journals: bool,
 }
 
 impl McpServer {
-    /// Construct a new MCP server instance configured from environment variables.
+    /// Construct a new MCP server instance configured from environment variables
+    /// (with durable per-workspace edit journals enabled unless disabled via `REBAR_JOURNAL=0`).
     pub fn new() -> Arc<Self> {
-        Self::new_with_stats(StatsRecorder::from_env())
+        Self::new_with_options(StatsRecorder::from_env(), true)
     }
 
-    /// Construct a new MCP server instance with an explicit [`StatsRecorder`].
+    /// Construct a new MCP server instance with an explicit [`StatsRecorder`]
+    /// and in-memory edit journals (isolated for tests).
     pub fn new_with_stats(stats: StatsRecorder) -> Arc<Self> {
+        Self::new_with_options(stats, false)
+    }
+
+    /// Construct a new MCP server instance with explicit telemetry and journal persistence settings.
+    pub fn new_with_options(stats: StatsRecorder, persist_journals: bool) -> Arc<Self> {
         Arc::new(Self {
             catalog: builtin_catalog(),
             scopes: Arc::new(RwLock::new(HashMap::new())),
@@ -447,6 +501,7 @@ impl McpServer {
             session_id: Uuid::new_v4().to_string(),
             client_info: RwLock::new(None),
             stats,
+            persist_journals,
         })
     }
 
@@ -534,9 +589,7 @@ impl McpServer {
 
                     tokio::spawn(async move {
                         let _guard = active_guard;
-                        let response = server
-                            .handle_request(id, &method, params, req_token)
-                            .await;
+                        let response = server.handle_request(id, &method, params, req_token).await;
                         server.in_flight.lock().await.remove(&req_key);
                         if !server.stopping.load(Ordering::SeqCst) {
                             if let Err(err) = write_response(&out, &response).await {
@@ -677,16 +730,13 @@ impl McpServer {
                     );
                 };
                 let Some(name) = params_obj.get("name").and_then(Value::as_str) else {
-                    return JsonRpcResponse::err(
-                        id,
-                        -32602,
-                        "Invalid params: missing tool name",
-                    );
+                    return JsonRpcResponse::err(id, -32602, "Invalid params: missing tool name");
                 };
                 let arguments = params_obj
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| Value::Object(Map::new()));
+                let trace_ctx = extract_trace_context(&params_obj);
 
                 let started = Instant::now();
                 let ts = stats::unix_timestamp_secs();
@@ -727,20 +777,23 @@ impl McpServer {
                     None => (None, None),
                 };
 
-                self.stats.record_with_otlp(UsageEvent {
-                    ts,
-                    session_id: self.session_id.clone(),
-                    client_name,
-                    client_version,
-                    workspace,
-                    tool: name.to_string(),
-                    sub_action,
-                    ok,
-                    error_kind,
-                    duration_ms,
-                    bytes_out,
-                    truncated,
-                });
+                self.stats.record_with_otlp_trace(
+                    UsageEvent {
+                        ts,
+                        session_id: self.session_id.clone(),
+                        client_name,
+                        client_version,
+                        workspace,
+                        tool: name.to_string(),
+                        sub_action,
+                        ok,
+                        error_kind,
+                        duration_ms,
+                        bytes_out,
+                        truncated,
+                    },
+                    trace_ctx,
+                );
 
                 match serde_json::to_value(tool_result) {
                     Ok(val) => JsonRpcResponse::ok(id, val),
@@ -824,8 +877,20 @@ impl McpServer {
                 ));
             };
 
+            let preview_bytes = {
+                let info = self.client_info.read().await;
+                results::preview_bytes_for_client(info.as_ref().map(|(n, _)| n.as_str()))
+            };
             let scope = Arc::new(
-                WorkspaceScope::open(directory, Arc::clone(&self.lsp_manager)).await?,
+                WorkspaceScope::open_with_options(
+                    directory,
+                    Arc::clone(&self.lsp_manager),
+                    WorkspaceOptions {
+                        preview_bytes,
+                        persist_journal: self.persist_journals,
+                    },
+                )
+                .await?,
             );
 
             let read_result = if first_read {
@@ -916,15 +981,21 @@ impl McpServer {
     }
 }
 
+fn extract_trace_context(params: &Map<String, Value>) -> Option<stats::TraceContext> {
+    params
+        .get("_meta")
+        .and_then(|meta| meta.get("traceparent"))
+        .and_then(Value::as_str)
+        .and_then(stats::parse_traceparent)
+}
+
 fn inspect_tool_output(result: &ToolResult) -> (usize, bool) {
     let mut bytes_out = 0usize;
     let mut truncated = false;
     for item in &result.content {
         if let Some(text) = item.as_text() {
             bytes_out = bytes_out.saturating_add(text.len());
-            if text.contains("[Full result saved as ")
-                || text.contains("Full output saved to ")
-            {
+            if text.contains("[Full result saved as ") || text.contains("Full output saved to ") {
                 truncated = true;
             }
         }
@@ -1037,7 +1108,10 @@ mod tests {
             assert_eq!(init["id"], req_id);
             assert_eq!(init["result"]["protocolVersion"], expected);
             assert_eq!(init["result"]["serverInfo"]["name"], "rebar");
-            assert_eq!(init["result"]["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
+            assert_eq!(
+                init["result"]["serverInfo"]["version"],
+                env!("CARGO_PKG_VERSION")
+            );
             assert_eq!(init["result"]["instructions"], SERVER_INSTRUCTIONS);
             let instructions = init["result"]["instructions"].as_str().unwrap();
             assert!(instructions.contains("snapshot_read"));
@@ -1073,10 +1147,7 @@ mod tests {
         )
         .await;
         let tools = listed["result"]["tools"].as_array().unwrap();
-        let names: Vec<&str> = tools
-            .iter()
-            .map(|t| t["name"].as_str().unwrap())
-            .collect();
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(
             names,
             vec![
@@ -1092,7 +1163,21 @@ mod tests {
                 "close_workspace"
             ]
         );
-        // Verify lsp schema excludes rename, exposes read-only enum including impact, and has depth
+        // Verify open_workspace publishes spec-compliant outputSchema matching structuredContent.
+        let open_ws_tool = tools
+            .iter()
+            .find(|t| t["name"] == "open_workspace")
+            .unwrap();
+        assert_eq!(
+            open_ws_tool["outputSchema"]["required"],
+            json!(["workspace"])
+        );
+        assert_eq!(
+            open_ws_tool["outputSchema"]["properties"]["workspace"]["type"],
+            "string"
+        );
+
+        // Verify lsp schema excludes rename, exposes read-only enum including impact, depth (default 1), and cochange
         let lsp_tool = tools.iter().find(|t| t["name"] == "lsp").unwrap();
         let lsp_actions = lsp_tool["inputSchema"]["properties"]["action"]["enum"]
             .as_array()
@@ -1100,23 +1185,27 @@ mod tests {
         assert!(!lsp_actions.iter().any(|v| v == "rename"));
         assert!(lsp_actions.iter().any(|v| v == "references"));
         assert!(lsp_actions.iter().any(|v| v == "impact"));
-        assert!(lsp_tool["inputSchema"]["properties"].get("new_name").is_none());
+        assert!(lsp_tool["inputSchema"]["properties"]
+            .get("new_name")
+            .is_none());
         let lsp_depth = lsp_tool["inputSchema"]["properties"]
             .get("depth")
             .expect("lsp schema must expose depth");
         assert_eq!(lsp_depth["type"], "integer");
         assert_eq!(lsp_depth["minimum"], 1);
         assert_eq!(lsp_depth["maximum"], 4);
-        assert!(lsp_tool["description"]
+        assert!(lsp_depth["description"]
             .as_str()
             .unwrap()
-            .contains("impact"));
+            .contains("default 1"));
+        assert_eq!(
+            lsp_tool["inputSchema"]["properties"]["cochange"]["type"],
+            "boolean"
+        );
+        assert!(lsp_tool["description"].as_str().unwrap().contains("impact"));
 
-        // Verify complementary descriptions and v0.3.0 properties
-        let snapshot_read_tool = tools
-            .iter()
-            .find(|t| t["name"] == "snapshot_read")
-            .unwrap();
+        // Verify complementary descriptions and v0.4.0 properties
+        let snapshot_read_tool = tools.iter().find(|t| t["name"] == "snapshot_read").unwrap();
         assert!(snapshot_read_tool["description"]
             .as_str()
             .unwrap()
@@ -1126,13 +1215,9 @@ mod tests {
             .is_some());
 
         for edit_tool_name in ["block_edit", "ast_edit", "lsp_rename"] {
-            let edit_tool = tools
-                .iter()
-                .find(|t| t["name"] == edit_tool_name)
-                .unwrap();
+            let edit_tool = tools.iter().find(|t| t["name"] == edit_tool_name).unwrap();
             assert_eq!(
-                edit_tool["inputSchema"]["properties"]["diagnostics"]["type"],
-                "boolean",
+                edit_tool["inputSchema"]["properties"]["diagnostics"]["type"], "boolean",
                 "{edit_tool_name} must expose boolean diagnostics property"
             );
         }
@@ -1508,5 +1593,161 @@ mod tests {
         assert_eq!(report.workspaces[0].calls, 3);
         assert!(report.unused_tools.contains(&"undo".to_string()));
         assert!(!report.unused_tools.contains(&"open_workspace".to_string()));
+    }
+
+    #[test]
+    fn schema_footprint_and_traceparent_extraction_work() {
+        let sf = schema_footprint();
+        assert_eq!(sf.tool_count, 10);
+        assert!(sf.tools_list_bytes > 2_000);
+        assert_eq!(sf.instructions_bytes, SERVER_INSTRUCTIONS.len());
+        assert_eq!(sf.total_bytes, sf.tools_list_bytes + sf.instructions_bytes);
+        assert_eq!(sf.total_est_tokens, sf.total_bytes.div_ceil(4));
+
+        let valid_params: Map<String, Value> = serde_json::from_value(json!({
+            "name": "eval",
+            "arguments": {},
+            "_meta": {
+                "traceparent": "00-4BF92F3577B34DA6A3CE929D0E0E4736-00F067AA0BA902B7-01"
+            }
+        }))
+        .unwrap();
+        let ctx = extract_trace_context(&valid_params).expect("valid traceparent");
+        assert_eq!(ctx.trace_id, "4bf92f3577b34da6a3ce929d0e0e4736");
+        assert_eq!(ctx.parent_span_id, "00f067aa0ba902b7");
+
+        let invalid_params: Map<String, Value> = serde_json::from_value(json!({
+            "name": "eval",
+            "_meta": { "traceparent": "ff-00000000000000000000000000000000-0000000000000000-00" }
+        }))
+        .unwrap();
+        assert!(extract_trace_context(&invalid_params).is_none());
+    }
+
+    #[tokio::test]
+    async fn antigravity_client_enforces_8kib_eval_spill_into_searchable_res_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server_in, mut client_write) = duplex(64 * 1024);
+        let (client_in, server_out) = duplex(64 * 1024);
+        let mut client_read = BufReader::new(client_in);
+
+        let server = McpServer::new_with_stats(StatsRecorder::with_path(None));
+        let server_task = tokio::spawn({
+            let server = Arc::clone(&server);
+            async move {
+                server
+                    .run_io(BufReader::new(server_in), server_out)
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let _ = send_and_recv(
+            &mut client_write,
+            &mut client_read,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": { "name": "antigravity-acp", "version": "2.0" }
+                }
+            }),
+        )
+        .await;
+
+        let opened = send_and_recv(
+            &mut client_write,
+            &mut client_read,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "open_workspace",
+                    "arguments": { "path": dir.path().to_str().unwrap() }
+                }
+            }),
+        )
+        .await;
+        let ws_id = opened["result"]["structuredContent"]["workspace"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Emit ~14 KiB of Python stdout (> 8,192 B Antigravity ceiling, > 12,288 B default).
+        let big_eval = send_and_recv(
+            &mut client_write,
+            &mut client_read,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "eval",
+                    "arguments": {
+                        "workspace": ws_id,
+                        "language": "py",
+                        "code": "for i in range(400):\n    tag = 'NEEDLE_MATCH' if i == 250 else 'noise'\n    print(f'line_{i:03d}: {tag} ' + ('x' * 25))"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert!(big_eval["result"].get("isError").is_none());
+        let text = big_eval["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.len() <= results::ANTIGRAVITY_PREVIEW_BYTES,
+            "expected <= {} bytes for antigravity, got {}",
+            results::ANTIGRAVITY_PREVIEW_BYTES,
+            text.len()
+        );
+        assert!(text.contains("[Full result saved as res_1"));
+
+        // Inspect spilled eval output via regex search in a follow-up Python cell.
+        let search_eval = send_and_recv(
+            &mut client_write,
+            &mut client_read,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "eval",
+                    "arguments": {
+                        "workspace": ws_id,
+                        "language": "py",
+                        "code": "r = await tool.result('res_1', query=r'needle_\\w+', regex=True)\nprint(len(r.items), r.items[0]['line'])"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            search_eval["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+            "1 251"
+        );
+
+        let _ = send_and_recv(
+            &mut client_write,
+            &mut client_read,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "close_workspace",
+                    "arguments": { "workspace": ws_id }
+                }
+            }),
+        )
+        .await;
+
+        drop(client_write);
+        server_task.await.unwrap();
     }
 }

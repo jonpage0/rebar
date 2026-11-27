@@ -64,7 +64,7 @@ const RENAME_PREVIEW_EDIT_LIMIT: usize = 40;
 const DEFAULT_PREVIEW_ITEMS: usize = 50;
 const REFERENCE_SNIPPET_LIMIT: usize = 50;
 const SNIPPET_FILE_CACHE_LIMIT: usize = 200;
-const IMPACT_DEFAULT_DEPTH: u32 = 2;
+const IMPACT_DEFAULT_DEPTH: u32 = 1;
 const IMPACT_MIN_DEPTH: u32 = 1;
 const IMPACT_MAX_DEPTH: u32 = 4;
 const IMPACT_DEFAULT_LIMIT: usize = 50;
@@ -98,9 +98,12 @@ pub struct LspArgs {
     /// Optional maximum number of results to return.
     #[serde(default)]
     pub limit: Option<usize>,
-    /// Optional traversal depth for `action == "impact"` (default 2, clamped 1..=4).
+    /// Optional traversal depth for `action == "impact"` (default 1, clamped 1..=4).
     #[serde(default)]
     pub depth: Option<u32>,
+    /// Optional flag for `action == "impact"` enabling Tier 3 git co-change partners (default `true`).
+    #[serde(default)]
+    pub cochange: Option<bool>,
 }
 
 /// Arguments for the `lsp_rename` tool (excluding `workspace`).
@@ -235,9 +238,7 @@ impl LanguageFamily {
                 "Install `tsgo`, `typescript@7+` (`tsc --lsp`), or `typescript-language-server`."
             }
             Self::Rust => "Run `rustup component add rust-analyzer`.",
-            Self::Python => {
-                "Install `basedpyright-langserver`, `pyright-langserver`, or `ty`."
-            }
+            Self::Python => "Install `basedpyright-langserver`, `pyright-langserver`, or `ty`.",
             Self::Go => "Run `go install golang.org/x/tools/gopls@latest`.",
             Self::Cpp => "Install `clangd` (e.g. `xcode-select --install` on macOS).",
             Self::Zig => "Install `zls` matching your Zig toolchain.",
@@ -563,7 +564,12 @@ async fn discover_candidates(
                     &["--stdio"],
                     &basedpyright_settings,
                 ),
-                ("pyright", "pyright-langserver", &["--stdio"], &pyright_settings),
+                (
+                    "pyright",
+                    "pyright-langserver",
+                    &["--stdio"],
+                    &pyright_settings,
+                ),
                 ("ty", "ty", &["server"], &Value::Null),
             ];
 
@@ -624,7 +630,9 @@ fn encode_lsp_frame(body: &[u8]) -> Vec<u8> {
 
 /// Read one `Content-Length`-framed LSP message from an async buffered reader.
 /// Returns `Ok(None)` on clean EOF before the start of a frame.
-async fn read_lsp_frame<R: AsyncBufRead + Unpin>(reader: &mut R) -> std::io::Result<Option<Vec<u8>>> {
+async fn read_lsp_frame<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<Option<Vec<u8>>> {
     let mut content_length: Option<usize> = None;
     let mut saw_any_header = false;
     let mut line = String::new();
@@ -974,8 +982,7 @@ impl LspClient {
                                         data,
                                     }));
                                 } else {
-                                    let result =
-                                        msg.get("result").cloned().unwrap_or(Value::Null);
+                                    let result = msg.get("result").cloned().unwrap_or(Value::Null);
                                     let _ = tx.send(Ok(result));
                                 }
                             }
@@ -1226,7 +1233,10 @@ impl LspClient {
         let mut attempts = 0;
         loop {
             attempts += 1;
-            match self.request_rpc(method, params.clone(), timeout, cancel).await? {
+            match self
+                .request_rpc(method, params.clone(), timeout, cancel)
+                .await?
+            {
                 Ok(val) => return Ok(val),
                 Err(rpc_err)
                     if rpc_err.is_content_modified() && method != "shutdown" && attempts < 3 =>
@@ -1402,7 +1412,14 @@ impl LspClient {
             let docs = self.open_docs.lock().await;
             docs.iter()
                 .filter(|(k, _)| exclude_key != Some(k.as_str()))
-                .map(|(k, v)| (k.clone(), v.path.clone(), v.language_id.clone(), v.content_hash))
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        v.path.clone(),
+                        v.language_id.clone(),
+                        v.content_hash,
+                    )
+                })
                 .collect()
         };
 
@@ -1644,8 +1661,8 @@ impl LspClient {
 
             let sleep_dur = match settled_since {
                 Some(since) => {
-                    let settle_rem = DIAGNOSTICS_SETTLE_WINDOW
-                        .saturating_sub(now.duration_since(since));
+                    let settle_rem =
+                        DIAGNOSTICS_SETTLE_WINDOW.saturating_sub(now.duration_since(since));
                     settle_rem.min(deadline.saturating_duration_since(now))
                 }
                 None => Duration::from_millis(100).min(deadline.saturating_duration_since(now)),
@@ -1762,10 +1779,7 @@ async fn handle_server_request(
                                 json!({})
                             }
                         } else {
-                            settings
-                                .get(section)
-                                .cloned()
-                                .unwrap_or_else(|| json!({}))
+                            settings.get(section).cloned().unwrap_or_else(|| json!({}))
                         }
                     })
                     .collect()
@@ -2856,6 +2870,78 @@ async fn format_locations(
     out
 }
 
+struct BudgetedListPreview {
+    preview_text: String,
+    shown: usize,
+    truncated: bool,
+}
+
+/// Render a list of rows capped by both `max_items` and `preview_bytes`, always keeping at
+/// least the first row when non-empty and appending a consistent `... N more ... not shown.`
+/// footer whenever items are omitted.
+fn render_budgeted_list(
+    header: Option<&str>,
+    rows: &[String],
+    max_items: usize,
+    preview_bytes: usize,
+    more_noun: &str,
+) -> BudgetedListPreview {
+    let total = rows.len();
+    if total == 0 {
+        return BudgetedListPreview {
+            preview_text: header.unwrap_or("").to_string(),
+            shown: 0,
+            truncated: false,
+        };
+    }
+
+    let item_cap = total.min(max_items.max(1));
+    let indent = if header.is_some() { "\n  " } else { "\n" };
+    let format_more = |rem: usize| -> String {
+        let prefix = if header.is_some() { "\n  ..." } else { "\n..." };
+        if more_noun.is_empty() {
+            format!("{prefix} {rem} more not shown.")
+        } else {
+            format!("{prefix} {rem} more {more_noun} not shown.")
+        }
+    };
+
+    let mut preview = header.unwrap_or("").to_string();
+    let mut shown = 0usize;
+
+    for row in rows.iter().take(item_cap) {
+        let sep = if header.is_none() && shown == 0 {
+            ""
+        } else {
+            indent
+        };
+        let rem_if_stop_after = total.saturating_sub(shown + 1);
+        let footer_len = if rem_if_stop_after > 0 {
+            format_more(rem_if_stop_after).len()
+        } else {
+            0
+        };
+        let candidate_len = preview.len() + sep.len() + row.len() + footer_len;
+        if shown > 0 && candidate_len > preview_bytes {
+            break;
+        }
+        preview.push_str(sep);
+        preview.push_str(row);
+        shown += 1;
+    }
+
+    let truncated = shown < total;
+    if truncated {
+        preview.push_str(&format_more(total - shown));
+    }
+
+    BudgetedListPreview {
+        preview_text: preview,
+        shown,
+        truncated,
+    }
+}
+
 struct FormattedLocations {
     preview_text: String,
     full_text: String,
@@ -2870,6 +2956,7 @@ async fn format_locations_detailed(
     cwd: &Path,
     label_singular: &str,
     preview_limit: usize,
+    preview_bytes: usize,
 ) -> FormattedLocations {
     if locations.is_empty() {
         let msg = format!("No {label_singular} found.");
@@ -2884,8 +2971,6 @@ async fn format_locations_detailed(
     }
 
     let total = locations.len();
-    let shown = total.min(preview_limit.max(1));
-    let truncated = total > shown;
     let mut cache = SourceLineCache::default();
     let mut rows = Vec::with_capacity(total);
     let mut items = Vec::with_capacity(total);
@@ -2920,23 +3005,18 @@ async fn format_locations_detailed(
         let _ = write!(full_text, "\n  {row}");
     }
 
-    let preview_text = if truncated {
-        let mut preview = header;
-        for row in rows.iter().take(shown) {
-            let _ = write!(preview, "\n  {row}");
-        }
-        let _ = write!(preview, "\n  ... {} more not shown.", total - shown);
-        preview
-    } else {
-        full_text.clone()
-    };
+    let budgeted = render_budgeted_list(Some(&header), &rows, preview_limit, preview_bytes, "");
 
     FormattedLocations {
-        preview_text,
+        preview_text: if budgeted.truncated {
+            budgeted.preview_text
+        } else {
+            full_text.clone()
+        },
         full_text,
         total,
-        shown,
-        truncated,
+        shown: budgeted.shown,
+        truncated: budgeted.truncated,
         items_json: Value::Array(items),
     }
 }
@@ -3152,6 +3232,65 @@ impl ImpactBfsGraph {
 }
 
 #[derive(Debug, Clone)]
+enum ImpactSource {
+    LspVerified,
+    TreeSitterHeuristic {
+        lsp_reason: String,
+        files_scanned: usize,
+        files_skipped_oversized: usize,
+        files_skipped_unparsed: usize,
+        hit_file_cap: bool,
+        hit_match_cap: bool,
+    },
+}
+
+impl ImpactSource {
+    fn tier_label(&self) -> &'static str {
+        match self {
+            Self::LspVerified => "verified",
+            Self::TreeSitterHeuristic { .. } => "heuristic",
+        }
+    }
+
+    fn source_id(&self) -> &'static str {
+        match self {
+            Self::LspVerified => "lsp",
+            Self::TreeSitterHeuristic { .. } => "tree_sitter",
+        }
+    }
+
+    fn provenance_lines(&self) -> String {
+        match self {
+            Self::LspVerified => "\nSource: lsp (verified)".to_string(),
+            Self::TreeSitterHeuristic {
+                lsp_reason,
+                files_scanned,
+                files_skipped_oversized,
+                files_skipped_unparsed,
+                hit_file_cap,
+                hit_match_cap,
+            } => {
+                let mut out = String::from(
+                    "\nSource: tree-sitter (syntactic heuristic — verify dynamic/overloaded sites)",
+                );
+                let _ = write!(out, "\nFallback reason: {lsp_reason}");
+                let _ = write!(
+                    out,
+                    "\nScan disclosure: {files_scanned} files scanned, {files_skipped_oversized} oversized skipped, {files_skipped_unparsed} unparsed skipped"
+                );
+                if *hit_file_cap {
+                    out.push_str(", file scan cap reached");
+                }
+                if *hit_match_cap {
+                    out.push_str(", match cap reached");
+                }
+                out
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct FormattedImpact {
     preview_text: String,
     full_text: String,
@@ -3176,17 +3315,23 @@ fn format_impact_entry_line(entry: &ImpactEntry) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_impact_output(
     symbol: &str,
     target_rel_path: &str,
     target_line_1based: u32,
     max_depth: u32,
+    source: &ImpactSource,
     entries: &[ImpactEntry],
+    cochange: Option<&crate::cochange::CoChangeReport>,
     preview_limit: usize,
+    preview_bytes: usize,
 ) -> FormattedImpact {
-    let total = entries.len();
-    let shown = total.min(preview_limit.max(1));
-    let truncated = total > shown;
+    let cochange_partners = cochange.map_or(&[][..], |r| r.partners.as_slice());
+    let static_total = entries.len();
+    let total = static_total + cochange_partners.len();
+    let static_tier = source.tier_label();
+    let static_source_id = source.source_id();
 
     let mut unique_files: BTreeSet<&str> = BTreeSet::new();
     let mut test_file_counts: BTreeMap<&str, usize> = BTreeMap::new();
@@ -3206,57 +3351,201 @@ fn format_impact_output(
             "snippet": entry.snippet,
             "is_test": entry.is_test,
             "via": entry.via,
+            "tier": static_tier,
+            "source": static_source_id,
+        }));
+    }
+
+    for partner in cochange_partners {
+        items.push(json!({
+            "path": partner.path,
+            "together": partner.together,
+            "target_commits": partner.target_commits,
+            "confidence": partner.confidence,
+            "is_test": is_test_path(&partner.path),
+            "via": "git_cochange",
+            "tier": "heuristic",
+            "source": "git_cochange",
         }));
     }
 
     let file_count = unique_files.len();
     let test_file_count = test_file_counts.len();
 
-    let header = format!(
-        "Impact analysis for `{symbol}` ({target_rel_path}:{target_line_1based}) — {total} affected locations across {file_count} files ({test_file_count} test files), depth <= {max_depth}:"
+    let mut head_block = format!(
+        "Impact analysis for `{symbol}` ({target_rel_path}:{target_line_1based}) — {static_total} affected locations across {file_count} files ({test_file_count} test files), depth <= {max_depth}:"
     );
+    head_block.push_str(&source.provenance_lines());
 
-    let mut test_section = String::from("\nAffected test files:");
+    let mut full_test_section = String::from("\nAffected test files:");
     if test_file_counts.is_empty() {
-        test_section.push_str("\n  (none detected)");
+        full_test_section.push_str("\n  (none detected)");
     } else {
         for (test_path, count) in &test_file_counts {
             let noun = if *count == 1 { "location" } else { "locations" };
-            let _ = write!(test_section, "\n  {test_path} ({count} {noun})");
+            let _ = write!(full_test_section, "\n  {test_path} ({count} {noun})");
         }
     }
 
-    let render = |limit: usize| -> String {
-        let mut out = header.clone();
-        out.push_str("\nCallers & references:");
-        if entries.is_empty() {
-            out.push_str("\n  (none found)");
-        } else {
-            for entry in entries.iter().take(limit) {
-                let _ = write!(out, "\n{}", format_impact_entry_line(entry));
+    let static_rows: Vec<String> = entries.iter().map(format_impact_entry_line).collect();
+
+    let cochange_header = format!(
+        "\nCo-change partners (git heuristic — files frequently modified alongside {target_rel_path}, absent from static callers):"
+    );
+    let cochange_rows: Vec<String> = cochange_partners
+        .iter()
+        .map(|p| {
+            let pct = (p.confidence * 100.0).round();
+            format!(
+                "  {} ({}/{} commits, {:.0}% confidence)",
+                p.path, p.together, p.target_commits, pct
+            )
+        })
+        .collect();
+
+    // Full untruncated text (persisted to res_N.txt).
+    let mut full_text = head_block.clone();
+    full_text.push_str("\nCallers & references:");
+    if static_rows.is_empty() {
+        full_text.push_str("\n  (none found)");
+    } else {
+        for row in &static_rows {
+            let _ = write!(full_text, "\n{row}");
+        }
+    }
+    full_text.push_str(&full_test_section);
+    if !cochange_rows.is_empty() {
+        full_text.push_str(&cochange_header);
+        for row in &cochange_rows {
+            let _ = write!(full_text, "\n{row}");
+        }
+    }
+
+    // Preview text under `preview_bytes` with tail-first heuristic shedding:
+    // 1. Fit static callers (Tier 1 verified / Tier 2 tree-sitter) and affected test files FIRST.
+    // 2. Spend only remaining byte budget on Tier 3 git co-change partners, shedding co-change
+    //    rows tail-first before trimming any verified callers.
+    let preview_test_section =
+        if head_block.len() + "\nCallers & references:".len() + full_test_section.len()
+            > preview_bytes
+            && test_file_counts.len() > 5
+        {
+            let mut capped = String::from("\nAffected test files:");
+            let test_budget = preview_bytes / 2;
+            let mut shown_tests = 0usize;
+            for (test_path, count) in &test_file_counts {
+                let noun = if *count == 1 { "location" } else { "locations" };
+                let line = format!("\n  {test_path} ({count} {noun})");
+                if shown_tests > 0 && capped.len() + line.len() + 40 > test_budget {
+                    break;
+                }
+                capped.push_str(&line);
+                shown_tests += 1;
             }
-            if total > limit {
+            if shown_tests < test_file_counts.len() {
                 let _ = write!(
-                    out,
-                    "\n  ... {} more affected location(s) not shown.",
-                    total - limit
+                    capped,
+                    "\n  ... {} more test file(s) not shown.",
+                    test_file_counts.len() - shown_tests
                 );
             }
+            capped
+        } else {
+            full_test_section.clone()
+        };
+
+    let static_item_cap = static_total.min(preview_limit.max(1));
+    let base_bytes =
+        head_block.len() + "\nCallers & references:".len() + preview_test_section.len();
+
+    let mut shown_static = 0usize;
+    let mut static_bytes = 0usize;
+    for (idx, row) in static_rows.iter().take(static_item_cap).enumerate() {
+        let rem_after = static_total.saturating_sub(idx + 1);
+        let more_len = if rem_after > 0 {
+            format!("\n  ... {rem_after} more affected location(s) not shown.").len()
+        } else {
+            0
+        };
+        let candidate_len = base_bytes + static_bytes + 1 + row.len() + more_len;
+        if shown_static > 0 && candidate_len > preview_bytes {
+            break;
         }
-        out.push_str(&test_section);
-        out
-    };
+        static_bytes += 1 + row.len();
+        shown_static += 1;
+    }
 
-    let full_text = render(total);
-    let preview_text = if truncated {
-        render(shown)
+    let mut preview_text = head_block;
+    preview_text.push_str("\nCallers & references:");
+    if static_rows.is_empty() {
+        preview_text.push_str("\n  (none found)");
     } else {
-        full_text.clone()
-    };
+        for row in static_rows.iter().take(shown_static) {
+            let _ = write!(preview_text, "\n{row}");
+        }
+        if static_total > shown_static {
+            let _ = write!(
+                preview_text,
+                "\n  ... {} more affected location(s) not shown.",
+                static_total - shown_static
+            );
+        }
+    }
+    preview_text.push_str(&preview_test_section);
 
-    let summary = format!(
-        "lsp impact `{symbol}` ({total} affected locations across {file_count} files, {test_file_count} test files)"
-    );
+    let mut shown_cochange = 0usize;
+    if !cochange_rows.is_empty() {
+        let mut running = preview_text.len() + cochange_header.len();
+        for (idx, row) in cochange_rows.iter().enumerate() {
+            let rem_after = cochange_rows.len().saturating_sub(idx + 1);
+            let omit_note_len = if rem_after > 0 {
+                format!("\n  ... ({rem_after} co-change partners omitted due to preview budget)")
+                    .len()
+            } else {
+                0
+            };
+            if running + 1 + row.len() + omit_note_len <= preview_bytes {
+                running += 1 + row.len();
+                shown_cochange += 1;
+            } else {
+                break;
+            }
+        }
+
+        if shown_cochange > 0 {
+            preview_text.push_str(&cochange_header);
+            for row in cochange_rows.iter().take(shown_cochange) {
+                let _ = write!(preview_text, "\n{row}");
+            }
+            if shown_cochange < cochange_rows.len() {
+                let omitted = cochange_rows.len() - shown_cochange;
+                let _ = write!(
+                    preview_text,
+                    "\n  ... ({omitted} co-change partners omitted due to preview budget)"
+                );
+            }
+        } else {
+            let omitted = cochange_rows.len();
+            let _ = write!(
+                preview_text,
+                "\n... ({omitted} co-change partners omitted due to preview budget)"
+            );
+        }
+    }
+
+    let shown = shown_static + shown_cochange;
+    let truncated = shown_static < static_total || shown_cochange < cochange_partners.len();
+
+    let summary = if cochange_partners.is_empty() {
+        format!(
+            "lsp impact `{symbol}` ({static_total} affected locations across {file_count} files, {test_file_count} test files)"
+        )
+    } else {
+        format!(
+            "lsp impact `{symbol}` ({static_total} affected locations across {file_count} files, {test_file_count} test files, {} co-change partners)",
+            cochange_partners.len()
+        )
+    };
 
     FormattedImpact {
         preview_text,
@@ -3418,9 +3707,7 @@ fn extract_workspace_ops(edit: &WorkspaceEdit) -> Vec<PlannedWorkspaceOp> {
                     let entry = pending_edits
                         .entry(key)
                         .or_insert_with(|| (uri, Vec::new()));
-                    entry
-                        .1
-                        .extend(doc_edit.edits.iter().map(unwrap_text_edit));
+                    entry.1.extend(doc_edit.edits.iter().map(unwrap_text_edit));
                 }
             }
             DocumentChanges::Operations(operations) => {
@@ -3432,9 +3719,7 @@ fn extract_workspace_ops(edit: &WorkspaceEdit) -> Vec<PlannedWorkspaceOp> {
                             let entry = pending_edits
                                 .entry(key)
                                 .or_insert_with(|| (uri, Vec::new()));
-                            entry
-                                .1
-                                .extend(doc_edit.edits.iter().map(unwrap_text_edit));
+                            entry.1.extend(doc_edit.edits.iter().map(unwrap_text_edit));
                         }
                         DocumentChangeOperation::Op(res_op) => match res_op {
                             ResourceOp::Create(c) => {
@@ -3899,9 +4184,8 @@ async fn apply_workspace_edit_files(
                     .ok()
                     .as_ref()
                     .and_then(read_file_mode);
-                let original = String::from_utf8(before_bytes.clone()).map_err(|err| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidData, err)
-                })?;
+                let original = String::from_utf8(before_bytes.clone())
+                    .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
                 let updated = apply_text_edits_to_string(&original, &edits)?;
                 let rel = format_rel_path(&norm_path, cwd);
                 staged.push(StagedEdit {
@@ -3953,9 +4237,8 @@ async fn apply_workspace_edit_files(
                         .ok()
                         .as_ref()
                         .and_then(read_file_mode);
-                    let original = String::from_utf8(before_bytes.clone()).map_err(|err| {
-                        std::io::Error::new(std::io::ErrorKind::InvalidData, err)
-                    })?;
+                    let original = String::from_utf8(before_bytes.clone())
+                        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
                     let updated = apply_text_edits_to_string(&original, &edits)?;
                     tokio::fs::write(&norm_path, updated.as_bytes()).await?;
 
@@ -4289,7 +4572,11 @@ async fn apply_workspace_edit_to_disk(
             .await;
     }
 
-    Ok((applied.summary_text, applied.mutations, applied.touched_files))
+    Ok((
+        applied.summary_text,
+        applied.mutations,
+        applied.touched_files,
+    ))
 }
 
 fn canonicalize_with_ancestor(path: &Path) -> PathBuf {
@@ -4335,11 +4622,32 @@ pub async fn run_lsp(
         .map(|detailed| detailed.tool_result)
 }
 
-/// Execute a read-only LSP query and optionally return full structured data for the result store.
+/// Execute a read-only LSP query using the default preview byte budget and optionally return
+/// full structured data for the result store.
 pub async fn run_lsp_detailed(
     manager: &LspManager,
     cwd: &Path,
     args: LspArgs,
+    cancel: CancellationToken,
+) -> RebarResult<LspDetailedResult> {
+    run_lsp_detailed_with_budget(
+        manager,
+        cwd,
+        args,
+        crate::results::DEFAULT_PREVIEW_BYTES,
+        cancel,
+    )
+    .await
+}
+
+/// Execute a read-only LSP query honoring a caller-supplied inline `preview_bytes` budget
+/// (e.g. 8,192 B for Antigravity, 12,288 B default) and optionally returning full structured
+/// data for persistence in the workspace result store.
+pub async fn run_lsp_detailed_with_budget(
+    manager: &LspManager,
+    cwd: &Path,
+    args: LspArgs,
+    preview_bytes: usize,
     cancel: CancellationToken,
 ) -> RebarResult<LspDetailedResult> {
     if !is_readonly_action(&args.action) {
@@ -4352,9 +4660,7 @@ pub async fn run_lsp_detailed(
         return Err(RebarError::Cancelled("lsp cancelled.".to_string()));
     }
     if args.limit == Some(0) {
-        return Err(RebarError::InvalidInput(
-            "limit must be >= 1.".to_string(),
-        ));
+        return Err(RebarError::InvalidInput("limit must be >= 1.".to_string()));
     }
 
     let action = match args.action.as_str() {
@@ -4368,12 +4674,12 @@ pub async fn run_lsp_detailed(
 
     // Workspace symbols: `action == "symbols"` with `file == "*"` (or omitted with `query`).
     if action == "symbols" && matches!(args.file.as_deref(), Some("*") | None) {
-        return run_workspace_symbols(manager, cwd, &args, &cancel).await;
+        return run_workspace_symbols(manager, cwd, &args, preview_bytes, &cancel).await;
     }
 
     // Workspace-level diagnostics fallback when `file == "*"`.
     if action == "diagnostics" && args.file.as_deref() == Some("*") {
-        return run_workspace_cached_diagnostics(manager, cwd, args.limit).await;
+        return run_workspace_cached_diagnostics(manager, cwd, args.limit, preview_bytes).await;
     }
 
     let raw_file = args.file.as_deref().ok_or_else(|| {
@@ -4382,6 +4688,13 @@ pub async fn run_lsp_detailed(
         ))
     })?;
     let target_file = resolve_target_file(cwd, raw_file).await?;
+
+    // Impact resolves target file & symbol BEFORE acquiring an LSP client so it can seamlessly
+    // fall back to Tier 2 tree-sitter syntactic analysis when no LSP server is installed.
+    if action == "impact" {
+        return run_impact(manager, &target_file, cwd, &args, preview_bytes, &cancel).await;
+    }
+
     let (client, language_id) = manager
         .get_or_start_for_file(&target_file, cwd, &cancel)
         .await?;
@@ -4412,8 +4725,6 @@ pub async fn run_lsp_detailed(
             }
             let total = diags.len();
             let preview_limit = args.limit.unwrap_or(DEFAULT_PREVIEW_ITEMS);
-            let shown = total.min(preview_limit);
-            let truncated = total > shown;
 
             let mut all_lines = Vec::with_capacity(total);
             let mut items = Vec::with_capacity(total);
@@ -4422,13 +4733,15 @@ pub async fn run_lsp_detailed(
                 items.push(diagnostic_to_json(d, &rel_path));
             }
             let full_text = all_lines.join("\n");
-            let preview_text = if truncated {
-                let mut preview_lines = all_lines[..shown].to_vec();
-                preview_lines.push(format!(
-                    "... {} more diagnostic(s) not shown.",
-                    total - shown
-                ));
-                preview_lines.join("\n")
+            let budgeted = render_budgeted_list(
+                None,
+                &all_lines,
+                preview_limit,
+                preview_bytes,
+                "diagnostic(s)",
+            );
+            let preview_text = if budgeted.truncated {
+                budgeted.preview_text
             } else {
                 full_text.clone()
             };
@@ -4438,8 +4751,8 @@ pub async fn run_lsp_detailed(
                 stored: Some((
                     summary,
                     total,
-                    shown,
-                    truncated,
+                    budgeted.shown,
+                    budgeted.truncated,
                     full_text,
                     Value::Array(items),
                 )),
@@ -4551,35 +4864,38 @@ pub async fn run_lsp_detailed(
 
             let total = lines.len();
             let preview_limit = args.limit.unwrap_or(DEFAULT_PREVIEW_ITEMS);
-            let shown = total.min(preview_limit);
-            let truncated = total > shown;
 
             let header = format!("Symbols in {rel_path}:");
             let mut full_text = header.clone();
             for line in &lines {
                 let _ = write!(full_text, "\n  {line}");
             }
-            let preview_text = if truncated {
-                let mut preview = header;
-                for line in lines.iter().take(shown) {
-                    let _ = write!(preview, "\n  {line}");
-                }
-                let _ = write!(preview, "\n  ... {} more symbol(s) not shown.", total - shown);
-                preview
+            let budgeted = render_budgeted_list(
+                Some(&header),
+                &lines,
+                preview_limit,
+                preview_bytes,
+                "symbol(s)",
+            );
+            let preview_text = if budgeted.truncated {
+                budgeted.preview_text
             } else {
                 full_text.clone()
             };
 
-            let items_json = Value::Array(
-                structured
-                    .iter()
-                    .map(structured_symbol_to_json)
-                    .collect(),
-            );
+            let items_json =
+                Value::Array(structured.iter().map(structured_symbol_to_json).collect());
             let summary = format!("lsp symbols {rel_path} ({total} symbol(s))");
             Ok(LspDetailedResult {
                 tool_result: ToolResult::text(preview_text),
-                stored: Some((summary, total, shown, truncated, full_text, items_json)),
+                stored: Some((
+                    summary,
+                    total,
+                    budgeted.shown,
+                    budgeted.truncated,
+                    full_text,
+                    items_json,
+                )),
             })
         }
 
@@ -4685,8 +5001,14 @@ pub async fn run_lsp_detailed(
             }
 
             let preview_limit = args.limit.unwrap_or(DEFAULT_PREVIEW_ITEMS);
-            let formatted =
-                format_locations_detailed(&locations, cwd, "reference", preview_limit).await;
+            let formatted = format_locations_detailed(
+                &locations,
+                cwd,
+                "reference",
+                preview_limit,
+                preview_bytes,
+            )
+            .await;
             let stored = if formatted.total > 0 {
                 let rel_target = format_rel_path(&target_file, cwd);
                 let summary = format!(
@@ -4819,8 +5141,6 @@ pub async fn run_lsp_detailed(
                     ))));
                 }
                 let total = calls.len();
-                let shown = total.min(preview_limit);
-                let truncated = total > shown;
                 let header = format!("Found {total} incoming call(s) to {}:", item.name);
                 let mut rows = Vec::with_capacity(total);
                 let mut json_items = Vec::with_capacity(total);
@@ -4833,7 +5153,10 @@ pub async fn run_lsp_detailed(
                     let kind = symbol_kind_name(call.from.kind);
                     let line = pos.line.saturating_add(1);
                     let column = pos.character.saturating_add(1);
-                    rows.push(format!("[{kind}] {} @ {rel}:{line}:{column}", call.from.name));
+                    rows.push(format!(
+                        "[{kind}] {} @ {rel}:{line}:{column}",
+                        call.from.name
+                    ));
                     json_items.push(json!({
                         "name": call.from.name,
                         "kind": kind,
@@ -4847,13 +5170,10 @@ pub async fn run_lsp_detailed(
                 for row in &rows {
                     let _ = write!(full_text, "\n  {row}");
                 }
-                let preview_text = if truncated {
-                    let mut preview = header;
-                    for row in rows.iter().take(shown) {
-                        let _ = write!(preview, "\n  {row}");
-                    }
-                    let _ = write!(preview, "\n  ... {} more not shown.", total - shown);
-                    preview
+                let budgeted =
+                    render_budgeted_list(Some(&header), &rows, preview_limit, preview_bytes, "");
+                let preview_text = if budgeted.truncated {
+                    budgeted.preview_text
                 } else {
                     full_text.clone()
                 };
@@ -4863,8 +5183,8 @@ pub async fn run_lsp_detailed(
                     stored: Some((
                         summary,
                         total,
-                        shown,
-                        truncated,
+                        budgeted.shown,
+                        budgeted.truncated,
                         full_text,
                         Value::Array(json_items),
                     )),
@@ -4894,8 +5214,6 @@ pub async fn run_lsp_detailed(
                     ))));
                 }
                 let total = calls.len();
-                let shown = total.min(preview_limit);
-                let truncated = total > shown;
                 let header = format!("Found {total} outgoing call(s) from {}:", item.name);
                 let mut rows = Vec::with_capacity(total);
                 let mut json_items = Vec::with_capacity(total);
@@ -4919,13 +5237,10 @@ pub async fn run_lsp_detailed(
                 for row in &rows {
                     let _ = write!(full_text, "\n  {row}");
                 }
-                let preview_text = if truncated {
-                    let mut preview = header;
-                    for row in rows.iter().take(shown) {
-                        let _ = write!(preview, "\n  {row}");
-                    }
-                    let _ = write!(preview, "\n  ... {} more not shown.", total - shown);
-                    preview
+                let budgeted =
+                    render_budgeted_list(Some(&header), &rows, preview_limit, preview_bytes, "");
+                let preview_text = if budgeted.truncated {
+                    budgeted.preview_text
                 } else {
                     full_text.clone()
                 };
@@ -4935,8 +5250,8 @@ pub async fn run_lsp_detailed(
                     stored: Some((
                         summary,
                         total,
-                        shown,
-                        truncated,
+                        budgeted.shown,
+                        budgeted.truncated,
                         full_text,
                         Value::Array(json_items),
                     )),
@@ -4944,51 +5259,41 @@ pub async fn run_lsp_detailed(
             }
         }
 
-        "impact" => run_impact(&client, &target_file, language_id, cwd, &args, &cancel).await,
-
         other => Err(RebarError::InvalidInput(format!(
             "Unsupported LSP action: '{other}'."
         ))),
     }
 }
 
-async fn run_impact(
+#[allow(clippy::too_many_arguments)]
+async fn run_lsp_impact_tier1(
     client: &LspClient,
     target_file: &Path,
     language_id: &str,
+    target_text: &str,
+    position: Position,
     cwd: &Path,
-    args: &LspArgs,
+    max_depth: u32,
+    collect_limit: usize,
     cancel: &CancellationToken,
-) -> RebarResult<LspDetailedResult> {
-    let target_text = tokio::fs::read_to_string(target_file).await?;
-    let (uri, _, _) = client
-        .sync_file_content(target_file, language_id, &target_text, false)
-        .await?;
-    let position = resolve_position_in_text(
-        &target_text,
-        args.line,
-        args.column,
-        args.symbol.as_deref(),
-        args.occurrence,
-    )?;
+) -> RebarResult<Result<(Vec<ImpactEntry>, Option<String>), String>> {
+    let target_uri_preview = path_to_url(target_file)?;
+    let target_key_preview = uri_norm_key(&target_uri_preview);
+    client.reconcile_open_docs(Some(&target_key_preview)).await;
+
+    let (uri, _, _) = match client
+        .sync_file_content(target_file, language_id, target_text, false)
+        .await
+    {
+        Ok(synced) => synced,
+        Err(RebarError::Cancelled(msg)) => return Err(RebarError::Cancelled(msg)),
+        Err(err) => return Ok(Err(err.to_string())),
+    };
     client
         .wait_for_progress_idle(PROGRESS_WAIT_TIMEOUT, cancel)
         .await;
 
-    let max_depth = args
-        .depth
-        .unwrap_or(IMPACT_DEFAULT_DEPTH)
-        .clamp(IMPACT_MIN_DEPTH, IMPACT_MAX_DEPTH);
-    let preview_limit = args
-        .limit
-        .unwrap_or(IMPACT_DEFAULT_LIMIT)
-        .clamp(1, IMPACT_MAX_LIMIT);
-    let collect_limit = args
-        .limit
-        .map_or(IMPACT_MAX_LIMIT, |n| n.clamp(1, IMPACT_MAX_LIMIT));
-
     let target_key = uri_norm_key(&uri);
-    let target_rel_path = format_rel_path(target_file, cwd);
     let mut line_cache = SourceLineCache::default();
 
     // 1. Try call hierarchy (`prepareCallHierarchy` + bounded BFS over `incomingCalls`).
@@ -5178,9 +5483,14 @@ async fn run_impact(
                 ref_locations = if val.is_null() {
                     Vec::new()
                 } else {
-                    serde_json::from_value(val).map_err(|err| {
-                        RebarError::External(format!("Failed parsing references response: {err}"))
-                    })?
+                    match serde_json::from_value(val) {
+                        Ok(locs) => locs,
+                        Err(err) => {
+                            refs_succeeded = false;
+                            refs_error = Some(format!("Failed parsing references response: {err}"));
+                            break;
+                        }
+                    }
                 };
                 if attempt + 1 >= max_ref_attempts || !ref_locations.is_empty() {
                     break;
@@ -5214,9 +5524,13 @@ async fn run_impact(
     }
 
     if !call_hierarchy_succeeded && !refs_succeeded {
-        if let Some(err_msg) = call_hierarchy_error.or(refs_error) {
-            return Err(RebarError::External(err_msg));
-        }
+        let reason = call_hierarchy_error.or(refs_error).unwrap_or_else(|| {
+            format!(
+                "{} did not support callHierarchy or references.",
+                client.server_id
+            )
+        });
+        return Ok(Err(reason));
     }
 
     let mut sorted_refs: Vec<(String, Location)> = ref_locations
@@ -5241,8 +5555,7 @@ async fn run_impact(
             continue;
         }
         if let Some(ref root) = root_item {
-            if loc_key == uri_norm_key(&root.uri)
-                && ranges_overlap(loc.range, root.selection_range)
+            if loc_key == uri_norm_key(&root.uri) && ranges_overlap(loc.range, root.selection_range)
             {
                 continue;
             }
@@ -5277,34 +5590,199 @@ async fn run_impact(
         });
     }
 
-    let symbol_label = root_item
+    let root_name = root_item
         .as_ref()
         .map(|item| item.name.clone())
-        .filter(|n| !n.is_empty())
-        .or_else(|| {
-            args.symbol.as_deref().and_then(|spec| {
-                parse_symbol_and_occurrence(spec, args.occurrence)
-                    .ok()
-                    .map(|(sym, _)| sym)
-                    .filter(|s| !s.is_empty())
-            })
+        .filter(|n| !n.is_empty());
+    Ok(Ok((entries, root_name)))
+}
+
+async fn run_impact(
+    manager: &LspManager,
+    target_file: &Path,
+    cwd: &Path,
+    args: &LspArgs,
+    preview_bytes: usize,
+    cancel: &CancellationToken,
+) -> RebarResult<LspDetailedResult> {
+    // Resolve target text & position BEFORE acquiring an LSP client so Tier 2 tree-sitter
+    // fallback works cleanly even when no language server is installed for this file.
+    let target_text = tokio::fs::read_to_string(target_file).await?;
+    let position = resolve_position_in_text(
+        &target_text,
+        args.line,
+        args.column,
+        args.symbol.as_deref(),
+        args.occurrence,
+    )?;
+
+    let max_depth = args
+        .depth
+        .unwrap_or(IMPACT_DEFAULT_DEPTH)
+        .clamp(IMPACT_MIN_DEPTH, IMPACT_MAX_DEPTH);
+    let preview_limit = args
+        .limit
+        .unwrap_or(IMPACT_DEFAULT_LIMIT)
+        .clamp(1, IMPACT_MAX_LIMIT);
+    let collect_limit = args
+        .limit
+        .map_or(IMPACT_MAX_LIMIT, |n| n.clamp(1, IMPACT_MAX_LIMIT));
+
+    let target_rel_path = format_rel_path(target_file, cwd);
+    let target_line_1based = position.line.saturating_add(1);
+
+    let fallback_symbol_name = args
+        .symbol
+        .as_deref()
+        .and_then(|spec| {
+            parse_symbol_and_occurrence(spec, args.occurrence)
+                .ok()
+                .map(|(sym, _)| sym)
+                .filter(|s| !s.is_empty())
         })
-        .or_else(|| extract_symbol_at_position(&target_text, position))
-        .unwrap_or_else(|| {
+        .or_else(|| extract_symbol_at_position(&target_text, position));
+
+    // Tier 1: Verified LSP callHierarchy + references.
+    let mut tier1_result: Option<(Vec<ImpactEntry>, Option<String>)> = None;
+    let mut lsp_fallback_reason: Option<String> = None;
+
+    match manager
+        .get_or_start_for_file(target_file, cwd, cancel)
+        .await
+    {
+        Ok((client, language_id)) => {
+            match run_lsp_impact_tier1(
+                &client,
+                target_file,
+                language_id,
+                &target_text,
+                position,
+                cwd,
+                max_depth,
+                collect_limit,
+                cancel,
+            )
+            .await?
+            {
+                Ok(verified) => tier1_result = Some(verified),
+                Err(reason) => lsp_fallback_reason = Some(reason),
+            }
+        }
+        Err(RebarError::Cancelled(msg)) => return Err(RebarError::Cancelled(msg)),
+        Err(RebarError::Unavailable(reason)) => lsp_fallback_reason = Some(reason),
+        Err(err) => lsp_fallback_reason = Some(err.to_string()),
+    }
+
+    let (entries, source, symbol_label) = if let Some((verified_entries, root_name)) = tier1_result
+    {
+        let label = root_name.or(fallback_symbol_name).unwrap_or_else(|| {
             format!(
                 "{}:{}",
-                position.line.saturating_add(1),
+                target_line_1based,
                 position.character.saturating_add(1)
             )
         });
+        (verified_entries, ImpactSource::LspVerified, label)
+    } else {
+        // Tier 2: Tree-sitter syntactic heuristic fallback.
+        let lsp_reason = lsp_fallback_reason
+            .unwrap_or_else(|| "Language server unavailable for impact analysis.".to_string());
+        let symbol_name = fallback_symbol_name.ok_or_else(|| {
+            RebarError::Unavailable(format!(
+                "{lsp_reason} Tree-sitter fallback requires an identifier symbol at the target position."
+            ))
+        })?;
+
+        let ts_report = match crate::impact_fallback::run_treesitter_impact(
+            cwd,
+            target_file,
+            target_line_1based,
+            &symbol_name,
+            collect_limit,
+            cancel,
+        )
+        .await
+        {
+            Ok(report) => report,
+            Err(RebarError::Cancelled(msg)) => return Err(RebarError::Cancelled(msg)),
+            Err(ts_err) => {
+                return Err(RebarError::Unavailable(format!(
+                    "{lsp_reason} Tree-sitter fallback unavailable: {ts_err}"
+                )));
+            }
+        };
+
+        let ts_entries: Vec<ImpactEntry> = ts_report
+            .matches
+            .into_iter()
+            .map(|m| {
+                let caller = m.caller_name.unwrap_or_else(|| {
+                    if m.is_call {
+                        "(call)".to_string()
+                    } else {
+                        "(reference)".to_string()
+                    }
+                });
+                let via = if m.is_call {
+                    "tree_sitter_call".to_string()
+                } else {
+                    "tree_sitter_ref".to_string()
+                };
+                ImpactEntry {
+                    depth: 1,
+                    rel_path: m.rel_path,
+                    line: m.line,
+                    column: m.column,
+                    symbol: caller,
+                    snippet: m.snippet,
+                    is_test: m.is_test,
+                    via,
+                }
+            })
+            .collect();
+
+        let source = ImpactSource::TreeSitterHeuristic {
+            lsp_reason,
+            files_scanned: ts_report.files_scanned,
+            files_skipped_oversized: ts_report.files_skipped_oversized,
+            files_skipped_unparsed: ts_report.files_skipped_unparsed,
+            hit_file_cap: ts_report.hit_file_cap,
+            hit_match_cap: ts_report.hit_match_cap,
+        };
+        (ts_entries, source, symbol_name)
+    };
+
+    // Tier 3: Hardened git co-change partners (enabled by default unless `cochange: false`).
+    let cochange_report = if args.cochange.unwrap_or(true) {
+        let mut exclude_paths: HashSet<String> = HashSet::with_capacity(entries.len() + 1);
+        exclude_paths.insert(target_rel_path.clone());
+        for entry in &entries {
+            exclude_paths.insert(entry.rel_path.clone());
+        }
+        Some(
+            crate::cochange::compute_cochange_partners(
+                cwd,
+                &target_rel_path,
+                &exclude_paths,
+                crate::cochange::DEFAULT_COCHANGE_LIMIT,
+                cancel,
+            )
+            .await,
+        )
+    } else {
+        None
+    };
 
     let formatted = format_impact_output(
         &symbol_label,
         &target_rel_path,
-        position.line.saturating_add(1),
+        target_line_1based,
         max_depth,
+        &source,
         &entries,
+        cochange_report.as_ref(),
         preview_limit,
+        preview_bytes,
     );
 
     let stored = if formatted.total > 0 {
@@ -5379,6 +5857,7 @@ async fn run_workspace_symbols(
     manager: &LspManager,
     cwd: &Path,
     args: &LspArgs,
+    preview_bytes: usize,
     cancel: &CancellationToken,
 ) -> RebarResult<LspDetailedResult> {
     let query = args
@@ -5399,8 +5878,7 @@ async fn run_workspace_symbols(
         .await
         .into_iter()
         .filter(|c| {
-            c.is_alive()
-                && (c.root_dir.starts_with(&norm_cwd) || norm_cwd.starts_with(&c.root_dir))
+            c.is_alive() && (c.root_dir.starts_with(&norm_cwd) || norm_cwd.starts_with(&c.root_dir))
         })
         .collect();
 
@@ -5511,8 +5989,6 @@ async fn run_workspace_symbols(
 
     let preview_limit = args.limit.unwrap_or(DEFAULT_PREVIEW_ITEMS);
     let total = unique.len();
-    let shown = total.min(preview_limit);
-    let truncated = total > shown;
 
     let mut rows = Vec::with_capacity(total);
     let mut items = Vec::with_capacity(total);
@@ -5548,13 +6024,15 @@ async fn run_workspace_symbols(
     for row in &rows {
         let _ = write!(full_text, "\n  {row}");
     }
-    let preview_text = if truncated {
-        let mut preview = header;
-        for row in rows.iter().take(shown) {
-            let _ = write!(preview, "\n  {row}");
-        }
-        let _ = write!(preview, "\n  ... {} more symbol(s) not shown.", total - shown);
-        preview
+    let budgeted = render_budgeted_list(
+        Some(&header),
+        &rows,
+        preview_limit,
+        preview_bytes,
+        "symbol(s)",
+    );
+    let preview_text = if budgeted.truncated {
+        budgeted.preview_text
     } else {
         full_text.clone()
     };
@@ -5565,8 +6043,8 @@ async fn run_workspace_symbols(
         stored: Some((
             summary,
             total,
-            shown,
-            truncated,
+            budgeted.shown,
+            budgeted.truncated,
             full_text,
             Value::Array(items),
         )),
@@ -5577,6 +6055,7 @@ async fn run_workspace_cached_diagnostics(
     manager: &LspManager,
     cwd: &Path,
     limit: Option<usize>,
+    preview_bytes: usize,
 ) -> RebarResult<LspDetailedResult> {
     let norm_cwd = canonicalize_or_normalize(cwd);
     let clients = manager.active_clients_snapshot().await;
@@ -5623,13 +6102,11 @@ async fn run_workspace_cached_diagnostics(
 
     let total = lines.len();
     let preview_limit = limit.unwrap_or(DEFAULT_PREVIEW_ITEMS);
-    let shown = total.min(preview_limit);
-    let truncated = total > shown;
     let full_text = lines.join("\n");
-    let preview_text = if truncated {
-        let mut out = lines[..shown].join("\n");
-        let _ = write!(out, "\n... {} more diagnostic(s) not shown.", total - shown);
-        out
+    let budgeted =
+        render_budgeted_list(None, &lines, preview_limit, preview_bytes, "diagnostic(s)");
+    let preview_text = if budgeted.truncated {
+        budgeted.preview_text
     } else {
         full_text.clone()
     };
@@ -5640,8 +6117,8 @@ async fn run_workspace_cached_diagnostics(
         stored: Some((
             summary,
             total,
-            shown,
-            truncated,
+            budgeted.shown,
+            budgeted.truncated,
             full_text,
             Value::Array(items),
         )),
@@ -5946,7 +6423,9 @@ pub async fn run_lsp_rename_detailed(
     }
 
     let workspace_edit: WorkspaceEdit = serde_json::from_value(val).map_err(|err| {
-        RebarError::External(format!("Failed parsing textDocument/rename response: {err}"))
+        RebarError::External(format!(
+            "Failed parsing textDocument/rename response: {err}"
+        ))
     })?;
 
     if !args.apply {
@@ -5987,8 +6466,8 @@ mod tests {
     #[tokio::test]
     async fn lsp_frame_roundtrip_handles_utf8_headers_and_eof() {
         let msg1 = br#"{"jsonrpc":"2.0","id":1,"result":{"text":"caf\u00e9"}}"#;
-        let msg2 = "{\"jsonrpc\":\"2.0\",\"method\":\"test\",\"params\":{\"s\":\"日本語🚀\"}}"
-            .as_bytes();
+        let msg2 =
+            "{\"jsonrpc\":\"2.0\",\"method\":\"test\",\"params\":{\"s\":\"日本語🚀\"}}".as_bytes();
 
         let mut stream = Vec::new();
         stream.extend_from_slice(&encode_lsp_frame(msg1));
@@ -6047,8 +6526,7 @@ mod tests {
 
     #[test]
     fn symbol_column_resolution_respects_word_boundaries_occurrence_and_utf16() {
-        let src =
-            "const account = counter(count) + count;\nconst label = \"🚀\" + foo(bar);\n";
+        let src = "const account = counter(count) + count;\nconst label = \"🚀\" + foo(bar);\n";
 
         // Word-boundary match skips `account` and `counter`, picks first `count`.
         let p1 = resolve_position_in_text(src, Some(1), None, Some("count"), None).unwrap();
@@ -6071,8 +6549,7 @@ mod tests {
         );
 
         // Second occurrence via `symbol#N` syntax.
-        let p2_hash =
-            resolve_position_in_text(src, Some(1), None, Some("count#2"), None).unwrap();
+        let p2_hash = resolve_position_in_text(src, Some(1), None, Some("count#2"), None).unwrap();
         assert_eq!(p2_hash, p2);
 
         // UTF-16 column after surrogate-pair emoji 🚀 (takes 2 UTF-16 units).
@@ -6142,10 +6619,9 @@ mod tests {
         .unwrap();
 
         let preview = format_rename_preview(&edit, &cwd).await.unwrap();
-        let re1 = regex::Regex::new(
-            r"main\.ts:1:\d+[^\n]*import \{ sum \}[^\n]*→[^\n]*import \{ add \}",
-        )
-        .unwrap();
+        let re1 =
+            regex::Regex::new(r"main\.ts:1:\d+[^\n]*import \{ sum \}[^\n]*→[^\n]*import \{ add \}")
+                .unwrap();
         let re2 =
             regex::Regex::new(r"main\.ts:2:\d+[^\n]*sum\(2, 1\)[^\n]*→[^\n]*add\(2, 1\)").unwrap();
         let re_shadow = regex::Regex::new(r"main\.ts:[34]:").unwrap();
@@ -6155,8 +6631,14 @@ mod tests {
         assert!(!re_shadow.is_match(&preview), "preview was:\n{preview}");
 
         // Preview must never modify files on disk.
-        assert_eq!(tokio::fs::read_to_string(&main_path).await.unwrap(), main_src);
-        assert_eq!(tokio::fs::read_to_string(&math_path).await.unwrap(), math_src);
+        assert_eq!(
+            tokio::fs::read_to_string(&main_path).await.unwrap(),
+            main_src
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(&math_path).await.unwrap(),
+            math_src
+        );
     }
 
     #[test]
@@ -6211,7 +6693,10 @@ mod tests {
                 new_text: "bar".to_string(),
             },
         ];
-        assert_eq!(apply_text_edits_to_string("foo()", &dupes).unwrap(), "bar()");
+        assert_eq!(
+            apply_text_edits_to_string("foo()", &dupes).unwrap(),
+            "bar()"
+        );
 
         // Overlapping edits are rejected.
         let overlapping = vec![
@@ -6241,6 +6726,7 @@ mod tests {
             query: None,
             limit: None,
             depth: None,
+            cochange: None,
         };
         let err = run_lsp(&manager, dir.path(), args, CancellationToken::new())
             .await
@@ -6410,8 +6896,17 @@ mod tests {
             },
         ];
 
-        let formatted =
-            format_impact_output("chargeCard", "src/billing.ts", 42, 2, &entries, 2);
+        let formatted = format_impact_output(
+            "chargeCard",
+            "src/billing.ts",
+            42,
+            2,
+            &ImpactSource::LspVerified,
+            &entries,
+            None,
+            2,
+            crate::results::DEFAULT_PREVIEW_BYTES,
+        );
 
         assert_eq!(formatted.total, 4);
         assert_eq!(formatted.shown, 2);
@@ -6420,6 +6915,9 @@ mod tests {
         assert!(formatted.preview_text.starts_with(
             "Impact analysis for `chargeCard` (src/billing.ts:42) — 4 affected locations across 3 files (2 test files), depth <= 2:"
         ));
+        assert!(formatted
+            .preview_text
+            .contains("\nSource: lsp (verified)\n"));
         assert!(formatted.preview_text.contains(
             "\nCallers & references:\n  [d1] src/checkout.ts:18:5  submitOrder — chargeCard(order.total);\n    [d2] src/__tests__/checkout.spec.ts:44:9  testSubmitOrder — await submitOrder(cart);"
         ));
@@ -6436,7 +6934,7 @@ mod tests {
             .full_text
             .contains("  [d1] tests/billing.test.ts:27:3  (reference) — expect(() => chargeCard(-1)).toThrow();"));
 
-        // Structured JSON contains all 4 items with exact fields.
+        // Structured JSON contains all 4 items with exact fields + verified provenance.
         let items = formatted.items_json.as_array().unwrap();
         assert_eq!(items.len(), 4);
         assert_eq!(items[0]["depth"], 1);
@@ -6447,13 +6945,24 @@ mod tests {
         assert_eq!(items[0]["snippet"], "chargeCard(order.total);");
         assert_eq!(items[0]["is_test"], false);
         assert_eq!(items[0]["via"], "call_hierarchy");
+        assert_eq!(items[0]["tier"], "verified");
+        assert_eq!(items[0]["source"], "lsp");
         assert_eq!(items[1]["depth"], 2);
         assert_eq!(items[1]["is_test"], true);
         assert_eq!(items[2]["via"], "references");
 
         // No test files renders `(none detected)`.
-        let no_tests =
-            format_impact_output("chargeCard", "src/billing.ts", 42, 2, &entries[..1], 50);
+        let no_tests = format_impact_output(
+            "chargeCard",
+            "src/billing.ts",
+            42,
+            2,
+            &ImpactSource::LspVerified,
+            &entries[..1],
+            None,
+            50,
+            crate::results::DEFAULT_PREVIEW_BYTES,
+        );
         assert!(!no_tests.truncated);
         assert!(no_tests
             .preview_text
@@ -6499,7 +7008,8 @@ mod tests {
             ],
         );
 
-        let mut graph = ImpactBfsGraph::new(("src/a.rs".to_string(), 1, "target".to_string()), 2, 50);
+        let mut graph =
+            ImpactBfsGraph::new(("src/a.rs".to_string(), 1, "target".to_string()), 2, 50);
         let mut queue: VecDeque<(&str, u32, Option<usize>)> = VecDeque::new();
         queue.push_back(("target", 0, None));
 
@@ -6531,10 +7041,8 @@ mod tests {
         }
 
         let flat = graph.flatten();
-        let names_and_depths: Vec<(&str, u32)> = flat
-            .iter()
-            .map(|e| (e.symbol.as_str(), e.depth))
-            .collect();
+        let names_and_depths: Vec<(&str, u32)> =
+            flat.iter().map(|e| (e.symbol.as_str(), e.depth)).collect();
         // Tree pre-order: caller_a followed by its child grand_a, then caller_b and grand_b.
         // Self-loop target, mutual cycle target/caller_a, diamond duplicate grand_a,
         // and depth-3 great_grand are all excluded.
@@ -6549,7 +7057,8 @@ mod tests {
         );
 
         // Enforce strict collect_limit cap.
-        let mut capped = ImpactBfsGraph::new(("src/a.rs".to_string(), 1, "target".to_string()), 4, 2);
+        let mut capped =
+            ImpactBfsGraph::new(("src/a.rs".to_string(), 1, "target".to_string()), 4, 2);
         let mut q2: VecDeque<(&str, u32, Option<usize>)> = VecDeque::new();
         q2.push_back(("target", 0, None));
         while let Some((sym, depth, parent_idx)) = q2.pop_front() {
@@ -6640,7 +7149,10 @@ mod tests {
             math_mut.before_bytes.as_deref(),
             Some(math_before.as_bytes())
         );
-        assert_eq!(math_mut.after_hash.as_deref(), Some(sha256_hex(&math_after).as_str()));
+        assert_eq!(
+            math_mut.after_hash.as_deref(),
+            Some(sha256_hex(&math_after).as_str())
+        );
         #[cfg(unix)]
         assert!(math_mut.before_mode.is_some());
 
@@ -6653,7 +7165,10 @@ mod tests {
             main_mut.before_bytes.as_deref(),
             Some(main_before.as_bytes())
         );
-        assert_eq!(main_mut.after_hash.as_deref(), Some(sha256_hex(&main_after).as_str()));
+        assert_eq!(
+            main_mut.after_hash.as_deref(),
+            Some(sha256_hex(&main_after).as_str())
+        );
         assert!(applied.touched_files.contains(&math_path));
         assert!(applied.touched_files.contains(&main_path));
     }
@@ -6861,8 +7376,13 @@ mod tests {
 
         // Non-LSP file returns None without starting any server.
         assert_eq!(
-            collect_post_edit_diagnostics(&manager, dir.path(), &[readme], CancellationToken::new())
-                .await,
+            collect_post_edit_diagnostics(
+                &manager,
+                dir.path(),
+                &[readme],
+                CancellationToken::new()
+            )
+            .await,
             None
         );
         assert!(manager.active_clients_snapshot().await.is_empty());
@@ -6880,5 +7400,388 @@ mod tests {
         )
         .await;
         assert!(manager.active_clients_snapshot().await.is_empty());
+
+        // IMPACT_DEFAULT_DEPTH is 1 (opt-in 2..=4) and `cochange` defaults to None (-> true).
+        assert_eq!(IMPACT_DEFAULT_DEPTH, 1);
+        assert_eq!(lsp_args.cochange, None);
+        let lsp_args_no_cochange: LspArgs = serde_json::from_value(json!({
+            "action": "impact",
+            "file": "src/lib.rs",
+            "cochange": false
+        }))
+        .unwrap();
+        assert_eq!(lsp_args_no_cochange.cochange, Some(false));
+    }
+
+    #[test]
+    fn format_impact_sheds_cochange_tail_first_before_verified_callers() {
+        let entries = vec![
+            ImpactEntry {
+                depth: 1,
+                rel_path: "src/api.rs".to_string(),
+                line: 10,
+                column: 5,
+                symbol: "handle_req".to_string(),
+                snippet: "charge(order);".to_string(),
+                is_test: false,
+                via: "call_hierarchy".to_string(),
+            },
+            ImpactEntry {
+                depth: 1,
+                rel_path: "src/worker.rs".to_string(),
+                line: 22,
+                column: 9,
+                symbol: "process_job".to_string(),
+                snippet: "charge(job.order);".to_string(),
+                is_test: false,
+                via: "call_hierarchy".to_string(),
+            },
+            ImpactEntry {
+                depth: 1,
+                rel_path: "tests/billing_test.rs".to_string(),
+                line: 8,
+                column: 5,
+                symbol: "test_charge".to_string(),
+                snippet: "assert!(charge(o).is_ok());".to_string(),
+                is_test: true,
+                via: "call_hierarchy".to_string(),
+            },
+        ];
+
+        let cochange = crate::cochange::CoChangeReport {
+            partners: vec![
+                crate::cochange::CoChangePartner {
+                    path: "config/billing.toml".to_string(),
+                    together: 5,
+                    target_commits: 5,
+                    confidence: 1.0,
+                },
+                crate::cochange::CoChangePartner {
+                    path: "migrations/001_ledger.sql".to_string(),
+                    together: 4,
+                    target_commits: 5,
+                    confidence: 0.8,
+                },
+                crate::cochange::CoChangePartner {
+                    path: "deploy/Dockerfile".to_string(),
+                    together: 3,
+                    target_commits: 5,
+                    confidence: 0.6,
+                },
+            ],
+            target_commits: 5,
+            commits_scanned: 10,
+            bulk_commits_skipped: 0,
+            note: None,
+        };
+
+        // 1. Ample budget renders all 3 verified entries + all 3 co-change partners.
+        let full = format_impact_output(
+            "charge",
+            "src/billing.rs",
+            4,
+            IMPACT_DEFAULT_DEPTH,
+            &ImpactSource::LspVerified,
+            &entries,
+            Some(&cochange),
+            50,
+            crate::results::DEFAULT_PREVIEW_BYTES,
+        );
+        assert!(!full.truncated);
+        assert_eq!(full.total, 6);
+        assert_eq!(full.shown, 6);
+        assert!(full.preview_text.contains("Source: lsp (verified)"));
+        assert!(full
+            .preview_text
+            .contains("Co-change partners (git heuristic"));
+        assert!(full.preview_text.contains("config/billing.toml"));
+        assert!(full.preview_text.contains("deploy/Dockerfile"));
+
+        // 2. Budget sized just above Tier 1 + test section + 1 co-change partner:
+        //    keeps ALL 3 verified callers and sheds tail co-change partners first!
+        let tier1_only = format_impact_output(
+            "charge",
+            "src/billing.rs",
+            4,
+            IMPACT_DEFAULT_DEPTH,
+            &ImpactSource::LspVerified,
+            &entries,
+            None,
+            50,
+            crate::results::DEFAULT_PREVIEW_BYTES,
+        );
+        let partial_budget = tier1_only.preview_text.len() + 260;
+        let partial = format_impact_output(
+            "charge",
+            "src/billing.rs",
+            4,
+            IMPACT_DEFAULT_DEPTH,
+            &ImpactSource::LspVerified,
+            &entries,
+            Some(&cochange),
+            50,
+            partial_budget,
+        );
+        assert!(partial.truncated);
+        assert_eq!(partial.total, 6);
+        // Every verified caller survives intact.
+        assert!(partial.preview_text.contains("handle_req"));
+        assert!(partial.preview_text.contains("process_job"));
+        assert!(partial.preview_text.contains("test_charge"));
+        assert!(!partial.preview_text.contains("more affected location"));
+        // Tail co-change partners are shed with explicit disclosure.
+        assert!(partial.preview_text.contains("config/billing.toml"));
+        assert!(!partial.preview_text.contains("deploy/Dockerfile"));
+        assert!(partial
+            .preview_text
+            .contains("co-change partners omitted due to preview budget)"));
+        // Stored JSON still keeps all 6 items (3 verified + 3 heuristic).
+        let items = partial.items_json.as_array().unwrap();
+        assert_eq!(items.len(), 6);
+        assert_eq!(items[0]["tier"], "verified");
+        assert_eq!(items[3]["tier"], "heuristic");
+        assert_eq!(items[3]["source"], "git_cochange");
+
+        // 3. Budget equal to Tier 1 only: sheds ALL 3 co-change partners before shedding any verified caller!
+        let shed_all_cochange = format_impact_output(
+            "charge",
+            "src/billing.rs",
+            4,
+            IMPACT_DEFAULT_DEPTH,
+            &ImpactSource::LspVerified,
+            &entries,
+            Some(&cochange),
+            50,
+            tier1_only.preview_text.len() + 10,
+        );
+        assert!(shed_all_cochange.truncated);
+        assert_eq!(shed_all_cochange.shown, 3);
+        assert!(shed_all_cochange.preview_text.contains("handle_req"));
+        assert!(shed_all_cochange.preview_text.contains("process_job"));
+        assert!(shed_all_cochange.preview_text.contains("test_charge"));
+        assert!(shed_all_cochange
+            .preview_text
+            .contains("... (3 co-change partners omitted due to preview budget)"));
+
+        // 4. Budget smaller than Tier 1 itself: trims tail Tier 1 entries cleanly and marks truncated.
+        let tiny = format_impact_output(
+            "charge",
+            "src/billing.rs",
+            4,
+            IMPACT_DEFAULT_DEPTH,
+            &ImpactSource::LspVerified,
+            &entries,
+            Some(&cochange),
+            50,
+            tier1_only.preview_text.len().saturating_sub(80),
+        );
+        assert!(tiny.truncated);
+        assert!(tiny.shown < 3);
+        assert!(tiny
+            .preview_text
+            .contains("more affected location(s) not shown."));
+        assert!(tiny
+            .preview_text
+            .contains("... (3 co-change partners omitted due to preview budget)"));
+    }
+
+    #[tokio::test]
+    async fn impact_falls_back_to_treesitter_and_merges_git_cochange_with_exclusion() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = canonicalize_or_normalize(dir.path());
+        std::fs::create_dir_all(cwd.join("src")).unwrap();
+        std::fs::create_dir_all(cwd.join("tests")).unwrap();
+
+        let git = |args: &[&str], date: Option<&str>| {
+            let mut cmd = std::process::Command::new("git");
+            cmd.args([
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .current_dir(&cwd)
+            .env("GIT_AUTHOR_NAME", "Rebar Test")
+            .env("GIT_AUTHOR_EMAIL", "test@rebar.dev")
+            .env("GIT_COMMITTER_NAME", "Rebar Test")
+            .env("GIT_COMMITTER_EMAIL", "test@rebar.dev");
+            if let Some(d) = date {
+                cmd.env("GIT_AUTHOR_DATE", d).env("GIT_COMMITTER_DATE", d);
+            }
+            let out = cmd.output().expect("git command should run");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        git(&["init", "-b", "main"], None);
+
+        // Java has no built-in LSP server in `detect_language`, guaranteeing deterministic
+        // Tier 2 tree-sitter fallback regardless of developer machine PATH.
+        let dates = [
+            "2020-01-10T00:00:00Z",
+            "2020-01-12T00:00:00Z",
+            "2020-01-14T00:00:00Z",
+            "2020-01-15T00:00:00Z",
+        ];
+        for (i, date) in dates.iter().enumerate() {
+            std::fs::write(
+                cwd.join("src/Calculator.java"),
+                format!(
+                    "public class Calculator {{\n  public static int computePrice(int x) {{ return x + {i}; }}\n}}\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                cwd.join("src/Checkout.java"),
+                format!(
+                    "public class Checkout {{\n  int runOrder() {{ return Calculator.computePrice({i}); }}\n}}\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                cwd.join("tests/CalculatorTest.java"),
+                format!(
+                    "public class CalculatorTest {{\n  void testPrice() {{ Calculator.computePrice({i}); }}\n}}\n"
+                ),
+            )
+            .unwrap();
+            // Non-static partner (config/schema) co-edited in every commit.
+            std::fs::write(cwd.join("pricing.yaml"), format!("version: {i}\n")).unwrap();
+            git(&["add", "."], None);
+            git(&["commit", "-m", &format!("update {i}")], Some(date));
+        }
+
+        let manager = LspManager::new();
+        let detailed = run_lsp_detailed_with_budget(
+            &manager,
+            &cwd,
+            LspArgs {
+                action: "impact".to_string(),
+                file: Some("src/Calculator.java".to_string()),
+                line: Some(2),
+                column: None,
+                symbol: Some("computePrice".to_string()),
+                occurrence: None,
+                query: None,
+                limit: None,
+                depth: None,
+                cochange: None,
+            },
+            crate::results::DEFAULT_PREVIEW_BYTES,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let text = detailed.tool_result.plain_text();
+        assert!(text.contains("depth <= 1:"), "text was:\n{text}");
+        assert!(
+            text.contains(
+                "Source: tree-sitter (syntactic heuristic — verify dynamic/overloaded sites)"
+            ),
+            "text was:\n{text}"
+        );
+        assert!(text.contains("Fallback reason:"), "text was:\n{text}");
+        assert!(
+            text.contains("Scan disclosure: 3 files scanned"),
+            "text was:\n{text}"
+        );
+        assert!(text.contains("src/Checkout.java:2:"), "text was:\n{text}");
+        assert!(text.contains("runOrder"), "text was:\n{text}");
+        assert!(
+            text.contains("Affected test files:\n  tests/CalculatorTest.java"),
+            "text was:\n{text}"
+        );
+
+        // Tier 3 co-change surfaces `pricing.yaml` while EXCLUDING static callers (`src/Checkout.java`, `tests/CalculatorTest.java`).
+        assert!(
+            text.contains("Co-change partners (git heuristic"),
+            "text was:\n{text}"
+        );
+        let cochange_section = text
+            .split("Co-change partners (git heuristic")
+            .nth(1)
+            .unwrap();
+        assert!(cochange_section.contains("pricing.yaml (4/4 commits, 100% confidence)"));
+        assert!(!cochange_section.contains("src/Checkout.java"));
+        assert!(!cochange_section.contains("tests/CalculatorTest.java"));
+
+        let (_, total, shown, truncated, _, items_val) = detailed.stored.unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(shown, 3);
+        assert!(!truncated);
+        let items = items_val.as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["tier"], "heuristic");
+        assert_eq!(items[0]["source"], "tree_sitter");
+        assert_eq!(items[2]["tier"], "heuristic");
+        assert_eq!(items[2]["source"], "git_cochange");
+        assert_eq!(items[2]["path"], "pricing.yaml");
+
+        // Passing `cochange: Some(false)` suppresses Tier 3 completely.
+        let no_cochange = run_lsp_detailed_with_budget(
+            &manager,
+            &cwd,
+            LspArgs {
+                action: "impact".to_string(),
+                file: Some("src/Calculator.java".to_string()),
+                line: Some(2),
+                column: None,
+                symbol: Some("computePrice".to_string()),
+                occurrence: None,
+                query: None,
+                limit: None,
+                depth: None,
+                cochange: Some(false),
+            },
+            crate::results::DEFAULT_PREVIEW_BYTES,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(!no_cochange
+            .tool_result
+            .plain_text()
+            .contains("Co-change partners"));
+        let (_, total_no_cc, _, _, _, _) = no_cochange.stored.unwrap();
+        assert_eq!(total_no_cc, 2);
+    }
+
+    #[tokio::test]
+    async fn format_locations_detailed_respects_preview_bytes_and_marks_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = canonicalize_or_normalize(dir.path());
+        let file = cwd.join("src_big.ts");
+        let mut content = String::new();
+        let mut locations = Vec::new();
+        let uri = path_to_url(&file).unwrap();
+        for i in 0..20u32 {
+            content.push_str(&format!(
+                "export const callSite{i} = computeValueWithLongIdentifierName({i});\n"
+            ));
+            locations.push(Location {
+                uri: uri.clone(),
+                range: Range::new(Position::new(i, 0), Position::new(i, 10)),
+            });
+        }
+        tokio::fs::write(&file, content).await.unwrap();
+
+        let formatted = format_locations_detailed(&locations, &cwd, "reference", 50, 320).await;
+        assert_eq!(formatted.total, 20);
+        assert!(formatted.truncated);
+        assert!(formatted.shown < 20 && formatted.shown >= 1);
+        assert!(
+            formatted.preview_text.len() <= 320,
+            "preview exceeded byte cap: {} bytes\n{}",
+            formatted.preview_text.len(),
+            formatted.preview_text
+        );
+        assert!(formatted.preview_text.contains("more not shown."));
+        assert_eq!(formatted.items_json.as_array().unwrap().len(), 20);
     }
 }

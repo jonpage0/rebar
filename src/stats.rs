@@ -16,7 +16,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use url::{Host, Url};
@@ -199,14 +199,17 @@ pub fn extract_sub_action(tool: &str, args: &Value) -> Option<String> {
             };
             if has_root {
                 Some("cold".to_string())
-            } else if args
-                .get("path")
-                .and_then(Value::as_str)
-                .is_some_and(|p| p.contains(":raw"))
-            {
-                Some("raw".to_string())
             } else {
-                Some("tagged".to_string())
+                let path = args.get("path").and_then(Value::as_str).unwrap_or("");
+                if path.contains(":outline") {
+                    Some("outline".to_string())
+                } else if path.contains(":raw") {
+                    Some("raw".to_string())
+                } else if path.contains(":full") {
+                    Some("full".to_string())
+                } else {
+                    Some("tagged".to_string())
+                }
             }
         }
         "block_edit" => {
@@ -412,6 +415,58 @@ fn generate_span_id() -> String {
     hex_encode(&uuid.as_bytes()[..8])
 }
 
+/// Validated W3C Trace Context identifiers extracted from a `traceparent` header or MCP `_meta`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceContext {
+    pub trace_id: String,
+    pub parent_span_id: String,
+}
+
+/// Parse and validate a W3C Trace Context `traceparent` string
+/// (`<2-hex-ver>-<32-hex-trace-id>-<16-hex-parent-id>-<2-hex-flags>`).
+///
+/// Rejects invalid lengths, non-hex characters, version `"ff"`, and all-zero `trace_id` or
+/// `parent_span_id`, returning lowercased hex identifiers on success.
+#[must_use]
+pub fn parse_traceparent(raw: &str) -> Option<TraceContext> {
+    let trimmed = raw.trim();
+    let mut parts = trimmed.split('-');
+    let version = parts.next()?;
+    let trace_id = parts.next()?;
+    let parent_id = parts.next()?;
+    let flags = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+
+    if version.len() != 2
+        || !version.bytes().all(|b| b.is_ascii_hexdigit())
+        || version.eq_ignore_ascii_case("ff")
+    {
+        return None;
+    }
+    if trace_id.len() != 32
+        || !trace_id.bytes().all(|b| b.is_ascii_hexdigit())
+        || trace_id.bytes().all(|b| b == b'0')
+    {
+        return None;
+    }
+    if parent_id.len() != 16
+        || !parent_id.bytes().all(|b| b.is_ascii_hexdigit())
+        || parent_id.bytes().all(|b| b == b'0')
+    {
+        return None;
+    }
+    if flags.len() != 2 || !flags.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+
+    Some(TraceContext {
+        trace_id: trace_id.to_ascii_lowercase(),
+        parent_span_id: parent_id.to_ascii_lowercase(),
+    })
+}
+
 /// Build a standard OTLP/HTTP JSON `ExportTraceServiceRequest` (`resourceSpans`) payload
 /// representing one recorded [`UsageEvent`].
 pub fn build_otlp_trace_payload(
@@ -419,7 +474,20 @@ pub fn build_otlp_trace_payload(
     service_version: &str,
     event: &UsageEvent,
 ) -> Value {
-    let trace_id = derive_trace_id(&event.session_id);
+    build_otlp_trace_payload_with_trace(service_name, service_version, event, None)
+}
+
+/// Build an OTLP/HTTP JSON `ExportTraceServiceRequest` payload with optional W3C [`TraceContext`]
+/// propagation (`traceId` and `parentSpanId`).
+pub fn build_otlp_trace_payload_with_trace(
+    service_name: &str,
+    service_version: &str,
+    event: &UsageEvent,
+    trace: Option<&TraceContext>,
+) -> Value {
+    let trace_id = trace
+        .map(|ctx| ctx.trace_id.clone())
+        .unwrap_or_else(|| derive_trace_id(&event.session_id));
     let span_id = generate_span_id();
     let start_ns = u128::from(event.ts).saturating_mul(1_000_000_000);
     let end_ns = start_ns.saturating_add(u128::from(event.duration_ms).saturating_mul(1_000_000));
@@ -476,6 +544,22 @@ pub fn build_otlp_trace_payload(
         json!({ "code": 2 })
     };
 
+    let mut span = Map::new();
+    span.insert("traceId".to_string(), json!(trace_id));
+    span.insert("spanId".to_string(), json!(span_id));
+    if let Some(ctx) = trace {
+        span.insert("parentSpanId".to_string(), json!(ctx.parent_span_id));
+    }
+    span.insert(
+        "name".to_string(),
+        json!(format!("mcp.tool.{}", event.tool)),
+    );
+    span.insert("kind".to_string(), json!(2));
+    span.insert("startTimeUnixNano".to_string(), json!(start_ns.to_string()));
+    span.insert("endTimeUnixNano".to_string(), json!(end_ns.to_string()));
+    span.insert("attributes".to_string(), Value::Array(attributes));
+    span.insert("status".to_string(), status);
+
     json!({
         "resourceSpans": [
             {
@@ -497,18 +581,7 @@ pub fn build_otlp_trace_payload(
                             "name": DEFAULT_OTLP_SERVICE_NAME,
                             "version": service_version
                         },
-                        "spans": [
-                            {
-                                "traceId": trace_id,
-                                "spanId": span_id,
-                                "name": format!("mcp.tool.{}", event.tool),
-                                "kind": 2,
-                                "startTimeUnixNano": start_ns.to_string(),
-                                "endTimeUnixNano": end_ns.to_string(),
-                                "attributes": attributes,
-                                "status": status
-                            }
-                        ]
+                        "spans": [Value::Object(span)]
                     }
                 ]
             }
@@ -578,7 +651,10 @@ impl StatsRecorder {
         };
         line.push('\n');
 
-        let mut dir_ready = self.write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut dir_ready = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if !*dir_ready {
             if !ensure_parent_dir(path) {
                 return;
@@ -615,6 +691,13 @@ impl StatsRecorder {
     /// runtime handle is active, spawn a detached fire-and-forget export task with a 2-second
     /// timeout. All transport errors are silently ignored.
     pub fn record_with_otlp(&self, event: UsageEvent) {
+        self.record_with_otlp_trace(event, None);
+    }
+
+    /// Record locally (when enabled) and, if OTLP trace export is configured and a Tokio
+    /// runtime handle is active, spawn a detached fire-and-forget export task carrying an
+    /// optional W3C [`TraceContext`] (`traceId` and `parentSpanId`).
+    pub fn record_with_otlp_trace(&self, event: UsageEvent, trace: Option<TraceContext>) {
         self.record(&event);
 
         let Some(otlp) = self.otlp.clone() else {
@@ -625,7 +708,8 @@ impl StatsRecorder {
         };
 
         handle.spawn(async move {
-            let _ = tokio::time::timeout(OTLP_EXPORT_TIMEOUT, send_otlp_event(otlp, event)).await;
+            let _ = tokio::time::timeout(OTLP_EXPORT_TIMEOUT, send_otlp_event(otlp, event, trace))
+                .await;
         });
     }
 }
@@ -637,8 +721,13 @@ fn ensure_parent_dir(path: &Path) -> bool {
     }
 }
 
-async fn send_otlp_event(config: OtlpConfig, event: UsageEvent) {
-    let payload = build_otlp_trace_payload(&config.service_name, &config.service_version, &event);
+async fn send_otlp_event(config: OtlpConfig, event: UsageEvent, trace: Option<TraceContext>) {
+    let payload = build_otlp_trace_payload_with_trace(
+        &config.service_name,
+        &config.service_version,
+        &event,
+        trace.as_ref(),
+    );
     let Ok(body) = serde_json::to_vec(&payload) else {
         return;
     };
@@ -1303,7 +1392,11 @@ pub fn format_stats_report(report: &StatsReport, show_clients: bool) -> String {
             .max(18);
         let _ = writeln!(out);
         let _ = writeln!(out, "Workspaces:");
-        let _ = writeln!(out, "  {:<ws_w$}  {:>6}  {:>6}", "WORKSPACE", "CALLS", "ERR%");
+        let _ = writeln!(
+            out,
+            "  {:<ws_w$}  {:>6}  {:>6}",
+            "WORKSPACE", "CALLS", "ERR%"
+        );
         for ws in shown {
             let err_pct = format_error_rate(ws.errors, ws.calls);
             let _ = writeln!(
@@ -1525,9 +1618,34 @@ mod tests {
         assert_eq!(
             extract_sub_action(
                 "snapshot_read",
+                &json!({"root": "/repo", "path": "src/main.rs:outline"})
+            ),
+            Some("cold".to_string())
+        );
+        assert_eq!(
+            extract_sub_action(
+                "snapshot_read",
+                &json!({"root": null, "path": "src/main.rs:outline"})
+            ),
+            Some("outline".to_string())
+        );
+        assert_eq!(
+            extract_sub_action(
+                "snapshot_read",
+                &json!({"path": "src/main.rs:outline:budget=2000"})
+            ),
+            Some("outline".to_string())
+        );
+        assert_eq!(
+            extract_sub_action(
+                "snapshot_read",
                 &json!({"root": null, "path": "src/main.rs:1-20:raw"})
             ),
             Some("raw".to_string())
+        );
+        assert_eq!(
+            extract_sub_action("snapshot_read", &json!({"path": "src/main.rs:1-20:full"})),
+            Some("full".to_string())
         );
         assert_eq!(
             extract_sub_action("snapshot_read", &json!({"path": "src/main.rs:1-20"})),
@@ -1631,8 +1749,7 @@ mod tests {
             writeln!(file, "   ").unwrap();
         }
 
-        let report_1h =
-            summarize_stats(&ledger, CATALOG_TOOLS, Some(3_600), now, "1h").unwrap();
+        let report_1h = summarize_stats(&ledger, CATALOG_TOOLS, Some(3_600), now, "1h").unwrap();
         assert_eq!(report_1h.total_calls, 23);
         assert_eq!(report_1h.sessions, 3);
         assert_eq!(report_1h.ok_calls, 22);
@@ -1675,7 +1792,9 @@ mod tests {
         assert!(report_1h.unused_tools.contains(&"eval".to_string()));
         assert!(report_1h.unused_tools.contains(&"undo".to_string()));
         assert!(!report_1h.unused_tools.contains(&"lsp".to_string()));
-        assert!(!report_1h.unused_tools.contains(&"snapshot_read".to_string()));
+        assert!(!report_1h
+            .unused_tools
+            .contains(&"snapshot_read".to_string()));
         assert_eq!(report_1h.unused_tools.len(), CATALOG_TOOLS.len() - 2);
 
         // Per-client grouping.
@@ -1724,9 +1843,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ledger = dir.path().join("missing.jsonl");
 
-        let report =
-            summarize_stats(&ledger, CATALOG_TOOLS, Some(7 * 86_400), 1_700_000_000, "7d")
-                .unwrap();
+        let report = summarize_stats(
+            &ledger,
+            CATALOG_TOOLS,
+            Some(7 * 86_400),
+            1_700_000_000,
+            "7d",
+        )
+        .unwrap();
         assert_eq!(report.total_calls, 0);
         assert_eq!(report.sessions, 0);
         assert!(report.tools.is_empty());
@@ -1847,14 +1971,9 @@ mod tests {
         assert_ne!(second_span["spanId"].as_str(), Some(span_id));
 
         // OtlpConfig defaults service_name to "rebar" and rejects unsupported schemes.
-        let default_cfg = OtlpConfig::from_env_values(
-            None,
-            Some("http://127.0.0.1:4318"),
-            None,
-            None,
-            "0.2.0",
-        )
-        .unwrap();
+        let default_cfg =
+            OtlpConfig::from_env_values(None, Some("http://127.0.0.1:4318"), None, None, "0.2.0")
+                .unwrap();
         assert_eq!(default_cfg.service_name, "rebar");
         assert_eq!(default_cfg.endpoint, "http://127.0.0.1:4318/v1/traces");
         assert!(OtlpConfig::from_env_values(
@@ -2000,9 +2119,9 @@ mod tests {
         assert!(attrs
             .iter()
             .any(|a| a["key"] == "mcp.tool.sub_action" && a["value"]["stringValue"] == "impact"));
-        assert!(attrs
-            .iter()
-            .any(|a| a["key"] == "mcp.client.name" && a["value"]["stringValue"] == "antigravity-acp"));
+        assert!(attrs.iter().any(
+            |a| a["key"] == "mcp.client.name" && a["value"]["stringValue"] == "antigravity-acp"
+        ));
         assert!(attrs
             .iter()
             .any(|a| a["key"] == "mcp.client.version" && a["value"]["stringValue"] == "1.5.15"));
@@ -2012,9 +2131,9 @@ mod tests {
         assert!(attrs
             .iter()
             .any(|a| a["key"] == "mcp.bytes_out" && a["value"]["intValue"] == "2048"));
-        assert!(attrs
-            .iter()
-            .any(|a| a["key"] == "mcp.truncated" && a["value"]["boolValue"].as_bool() == Some(false)));
+        assert!(attrs.iter().any(
+            |a| a["key"] == "mcp.truncated" && a["value"]["boolValue"].as_bool() == Some(false)
+        ));
     }
 
     #[test]
@@ -2043,5 +2162,167 @@ mod tests {
             "StaleSnapshot"
         );
         assert!(default_stats_file_path().is_some());
+    }
+
+    #[test]
+    fn parse_traceparent_validates_w3c_format_and_normalizes_hex() {
+        assert_eq!(
+            parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+            Some(TraceContext {
+                trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".to_string(),
+                parent_span_id: "00f067aa0ba902b7".to_string(),
+            })
+        );
+
+        // Uppercase hex and surrounding whitespace normalize to lowercase.
+        assert_eq!(
+            parse_traceparent("  00-4BF92F3577B34DA6A3CE929D0E0E4736-00F067AA0BA902B7-00 \n"),
+            Some(TraceContext {
+                trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".to_string(),
+                parent_span_id: "00f067aa0ba902b7".to_string(),
+            })
+        );
+
+        // Other non-ff versions (e.g. 01, fe) are valid.
+        assert!(
+            parse_traceparent("fe-0123456789abcdef0123456789abcdef-0123456789abcdef-01").is_some()
+        );
+
+        // Version "ff" / "FF", all-zero trace/parent IDs, wrong lengths, non-hex, and malformed parts fail.
+        for invalid in [
+            "",
+            "   ",
+            "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            "FF-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+            "0-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            "000-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e473-00f067aa0ba902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e47360-00f067aa0ba902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b70-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-1",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-010",
+            "00-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-00f067aa0ba902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902bg-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-gg",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra",
+        ] {
+            assert_eq!(
+                parse_traceparent(invalid),
+                None,
+                "expected None for traceparent {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn otlp_trace_payload_propagates_trace_id_and_parent_span_id_when_present() {
+        let event = sample_event("lsp");
+
+        // Without TraceContext, traceId is session-derived and parentSpanId is omitted.
+        let without = build_otlp_trace_payload("rebar", "0.4.0", &event);
+        let span_without = &without["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+        assert_eq!(
+            span_without["traceId"].as_str(),
+            Some(derive_trace_id(&event.session_id).as_str())
+        );
+        assert!(span_without.get("parentSpanId").is_none());
+
+        // With TraceContext, span uses propagated traceId and parentSpanId.
+        let ctx =
+            parse_traceparent("00-4BF92F3577B34DA6A3CE929D0E0E4736-00F067AA0BA902B7-01").unwrap();
+        let with = build_otlp_trace_payload_with_trace("rebar", "0.4.0", &event, Some(&ctx));
+        let span_with = &with["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+        assert_eq!(
+            span_with["traceId"].as_str(),
+            Some("4bf92f3577b34da6a3ce929d0e0e4736")
+        );
+        assert_eq!(span_with["parentSpanId"].as_str(), Some("00f067aa0ba902b7"));
+        let generated_span_id = span_with["spanId"].as_str().unwrap();
+        assert_eq!(generated_span_id.len(), 16);
+        assert_ne!(generated_span_id, ctx.parent_span_id);
+    }
+
+    #[tokio::test]
+    async fn record_with_otlp_trace_transmits_trace_id_and_parent_span_id() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+
+        let server_thread = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            let header_end = loop {
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0, "unexpected EOF before HTTP headers");
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+
+            let header_text = std::str::from_utf8(&buf[..header_end]).unwrap();
+            let content_len: usize = header_text
+                .split("\r\n")
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .expect("missing Content-Length");
+
+            while buf.len() < header_end + content_len {
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0, "unexpected EOF before full HTTP body");
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let body = buf[header_end..header_end + content_len].to_vec();
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+            let _ = stream.flush();
+            let _ = tx.send(body);
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("usage.jsonl");
+        let otlp = OtlpConfig::from_env_values(
+            None,
+            Some(&format!("http://{addr}")),
+            None,
+            Some("rebar-trace-test"),
+            "0.4.0",
+        )
+        .unwrap();
+        let recorder = StatsRecorder::with_path_and_otlp(Some(ledger.clone()), Some(otlp));
+        let trace = parse_traceparent("00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01");
+
+        recorder.record_with_otlp_trace(sample_event("eval"), trace);
+
+        let body = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("timed out waiting for OTLP HTTP POST")
+            .unwrap();
+        server_thread.join().unwrap();
+
+        let json_body: Value = serde_json::from_slice(&body).unwrap();
+        let span = &json_body["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+        assert_eq!(span["traceId"], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_eq!(span["parentSpanId"], "bbbbbbbbbbbbbbbb");
+        assert_eq!(span["name"], "mcp.tool.eval");
+
+        // Local ledger remains standard UsageEvent NDJSON without traceparent fields.
+        let local = fs::read_to_string(&ledger).unwrap();
+        let parsed: UsageEvent = serde_json::from_str(local.trim()).unwrap();
+        assert_eq!(parsed.tool, "eval");
     }
 }

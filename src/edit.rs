@@ -24,6 +24,14 @@ const DEFAULT_READ_LIMIT: usize = 800;
 /// Maximum preview lines shown per modified hunk in `block_edit` output.
 const MAX_HUNK_PREVIEW_LINES: usize = 40;
 
+/// Minimum byte budget allowed for `:outline:budget=N`.
+const MIN_OUTLINE_BUDGET_BYTES: usize = 256;
+
+/// Maximum Unicode characters kept for a single-line signature in `:outline`.
+const MAX_OUTLINE_SIG_CHARS: usize = 120;
+
+/// Maximum number of available symbols listed in a missing-symbol error message.
+const MAX_AVAILABLE_SYMBOLS_HINT: usize = 10;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LineEnding {
     Lf,
@@ -46,6 +54,9 @@ struct FileSnapshot {
     line_ending: LineEnding,
     trailing_newline: bool,
     seen_lines: HashSet<usize>,
+    /// Tracks whether an empty (0-line) file has been emitted by a full/tagged read
+    /// or written empty by `block_edit`, distinguishing full reads from `:outline`.
+    seen_empty: bool,
 }
 
 #[derive(Debug, Default)]
@@ -71,6 +82,7 @@ impl EditStore {
         parsed: &ParsedFile,
         shown_lines: &[usize],
     ) {
+        let mark_empty = parsed.lines.is_empty();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match inner.snapshots.get_mut(&canonical_path) {
             Some(existing)
@@ -79,6 +91,7 @@ impl EditStore {
                     && existing.trailing_newline == parsed.trailing_newline =>
             {
                 existing.seen_lines.extend(shown_lines.iter().copied());
+                existing.seen_empty |= mark_empty;
             }
             _ => {
                 let mut seen_lines = HashSet::with_capacity(shown_lines.len());
@@ -91,6 +104,32 @@ impl EditStore {
                         line_ending: parsed.line_ending,
                         trailing_newline: parsed.trailing_newline,
                         seen_lines,
+                        seen_empty: mark_empty,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Record a snapshot tag from `:outline` without marking unread body lines as seen.
+    /// Preserves any already-seen lines if the exact same snapshot is already stored.
+    fn record_outline_snapshot(&self, canonical_path: PathBuf, parsed: &ParsedFile) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match inner.snapshots.get(&canonical_path) {
+            Some(existing)
+                if existing.tag == parsed.tag
+                    && existing.lines == parsed.lines
+                    && existing.trailing_newline == parsed.trailing_newline => {}
+            _ => {
+                inner.snapshots.insert(
+                    canonical_path,
+                    FileSnapshot {
+                        tag: parsed.tag.clone(),
+                        lines: parsed.lines.clone(),
+                        line_ending: parsed.line_ending,
+                        trailing_newline: parsed.trailing_newline,
+                        seen_lines: HashSet::new(),
+                        seen_empty: false,
                     },
                 );
             }
@@ -369,9 +408,8 @@ async fn read_utf8_file(path: &Path, display: &str) -> RebarResult<String> {
             "File '{display}' appears to be binary (contains NUL bytes)."
         )));
     }
-    String::from_utf8(bytes).map_err(|_| {
-        RebarError::InvalidInput(format!("File '{display}' is not valid UTF-8 text."))
-    })
+    String::from_utf8(bytes)
+        .map_err(|_| RebarError::InvalidInput(format!("File '{display}' is not valid UTF-8 text.")))
 }
 
 // ============================================================================
@@ -387,11 +425,18 @@ enum RangeSpec {
     Tail(usize),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadMode {
+    Tagged { full: bool },
+    Raw,
+    Outline { budget: Option<usize> },
+}
+
 #[derive(Debug, Clone)]
 struct ParsedPathSelector {
     file_path: String,
     ranges: Option<Vec<RangeSpec>>,
-    raw: bool,
+    mode: ReadMode,
 }
 
 fn looks_like_range_segment(seg: &str) -> bool {
@@ -400,6 +445,47 @@ fn looks_like_range_segment(seg: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b','))
         && seg.bytes().any(|b| b.is_ascii_digit())
+}
+
+fn strip_prefix_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s.is_char_boundary(prefix.len()) {
+        let (head, tail) = s.split_at(prefix.len());
+        if head.eq_ignore_ascii_case(prefix) {
+            return Some(tail);
+        }
+    }
+    None
+}
+
+fn parse_outline_budget(val_str: &str, context: &str) -> RebarResult<usize> {
+    if val_str.is_empty() || !val_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(RebarError::InvalidInput(format!(
+            "Invalid outline budget '{val_str}' in ':{context}': expected a positive integer >= {MIN_OUTLINE_BUDGET_BYTES}."
+        )));
+    }
+    let val = val_str.parse::<usize>().map_err(|_| {
+        RebarError::InvalidInput(format!("Outline budget out of range in ':{context}'."))
+    })?;
+    if val < MIN_OUTLINE_BUDGET_BYTES {
+        return Err(RebarError::InvalidInput(format!(
+            "Outline budget must be >= {MIN_OUTLINE_BUDGET_BYTES} bytes (got {val} in ':{context}')."
+        )));
+    }
+    Ok(val)
+}
+
+fn format_selector_ranges(ranges: &[(usize, usize)]) -> String {
+    ranges
+        .iter()
+        .map(|&(start, end)| {
+            if start == end {
+                start.to_string()
+            } else {
+                format!("{start}-{end}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn parse_range_list(seg: &str) -> RebarResult<Vec<RangeSpec>> {
@@ -468,16 +554,20 @@ fn parse_path_selector(cwd: &Path, spec: &str) -> RebarResult<ParsedPathSelector
         return Ok(ParsedPathSelector {
             file_path: trimmed.to_string(),
             ranges: None,
-            raw: false,
+            mode: ReadMode::Tagged { full: false },
         });
     }
 
     let mut base = trimmed;
-    let mut raw = false;
+    let mut has_raw = false;
+    let mut has_full = false;
+    let mut has_outline = false;
+    let mut budget: Option<usize> = None;
     let mut ranges: Option<Vec<RangeSpec>> = None;
 
-    // Peel up to two trailing `:raw` / `:<ranges>` suffixes from the right.
-    for _ in 0..2 {
+    // Peel up to four trailing modifier / range suffixes from the right so conflicting
+    // combinations like `file.rs:1-50:outline:budget=4000` are diagnosed cleanly.
+    for _ in 0..4 {
         let Some(colon_idx) = base.rfind(':') else {
             break;
         };
@@ -491,8 +581,37 @@ fn parse_path_selector(cwd: &Path, spec: &str) -> RebarResult<ParsedPathSelector
             break;
         }
 
-        if suffix.eq_ignore_ascii_case("raw") && !raw {
-            raw = true;
+        if suffix.eq_ignore_ascii_case("raw") {
+            if has_raw {
+                return Err(RebarError::InvalidInput(
+                    "Duplicate :raw modifier in path selector.".to_string(),
+                ));
+            }
+            has_raw = true;
+            base = prefix;
+        } else if suffix.eq_ignore_ascii_case("full") {
+            if has_full {
+                return Err(RebarError::InvalidInput(
+                    "Duplicate :full modifier in path selector.".to_string(),
+                ));
+            }
+            has_full = true;
+            base = prefix;
+        } else if suffix.eq_ignore_ascii_case("outline") {
+            if has_outline {
+                return Err(RebarError::InvalidInput(
+                    "Duplicate :outline modifier in path selector.".to_string(),
+                ));
+            }
+            has_outline = true;
+            base = prefix;
+        } else if let Some(val_str) = strip_prefix_ascii_case(suffix, "budget=") {
+            if budget.is_some() {
+                return Err(RebarError::InvalidInput(
+                    "Duplicate :budget= modifier in path selector.".to_string(),
+                ));
+            }
+            budget = Some(parse_outline_budget(val_str, suffix)?);
             base = prefix;
         } else if ranges.is_none() && looks_like_range_segment(suffix) {
             ranges = Some(parse_range_list(suffix)?);
@@ -502,10 +621,45 @@ fn parse_path_selector(cwd: &Path, spec: &str) -> RebarResult<ParsedPathSelector
         }
     }
 
+    if budget.is_some() && !has_outline {
+        return Err(RebarError::InvalidInput(
+            ":budget=N can only be combined with :outline (e.g. 'file.rs:outline:budget=4000')."
+                .to_string(),
+        ));
+    }
+    if has_outline && has_raw {
+        return Err(RebarError::InvalidInput(
+            "Cannot combine :outline with :raw.".to_string(),
+        ));
+    }
+    if has_outline && has_full {
+        return Err(RebarError::InvalidInput(
+            "Cannot combine :outline with :full.".to_string(),
+        ));
+    }
+    if has_outline && ranges.is_some() {
+        return Err(RebarError::InvalidInput(
+            "Cannot combine :outline with explicit line range selectors.".to_string(),
+        ));
+    }
+    if has_raw && has_full {
+        return Err(RebarError::InvalidInput(
+            "Cannot combine :raw with :full.".to_string(),
+        ));
+    }
+
+    let mode = if has_outline {
+        ReadMode::Outline { budget }
+    } else if has_raw {
+        ReadMode::Raw
+    } else {
+        ReadMode::Tagged { full: has_full }
+    };
+
     Ok(ParsedPathSelector {
         file_path: base.to_string(),
         ranges,
-        raw,
+        mode,
     })
 }
 
@@ -592,11 +746,17 @@ fn resolve_ranges(specs: &[RangeSpec], total_lines: usize) -> RebarResult<Vec<(u
 
 /// Read a file under `cwd`.
 ///
-/// - For non-raw reads (`path`, `path:N`, `path:N-M`, `path:N+K`, `path:N-`, `path:-N`,
+/// - For standard tagged reads (`path`, `path:N`, `path:N-M`, `path:N+K`, `path:N-`, `path:-N`,
 ///   comma-separated multi-ranges), emits a `[<rel_path>#<4-HEX>]` snapshot tag header +
-///   numbered lines and records the snapshot & seen lines in `store`.
+///   numbered lines and records the snapshot & seen lines in `store`. Repeat reads of
+///   already-seen lines of an unchanged snapshot return a compact 1-line deduplicated
+///   back-reference unless `:full` is passed.
+/// - For `:outline` reads (`path:outline`, `path:outline:budget=N`), emits a folded AST /
+///   Markdown structural outline with symbol ranges and unfold hints, recording the snapshot
+///   tag without marking unread symbol bodies as seen.
 /// - For `:raw` reads (`path:raw`, `path:START-END:raw`, `path:raw:START-END`), emits
-///   verbatim lines without a header or line numbers and does NOT mark lines seen.
+///   verbatim lines without a header or line numbers, bypasses deduplication, and does NOT
+///   mark lines seen.
 pub async fn run_read(
     cwd: &Path,
     store: &EditStore,
@@ -613,6 +773,13 @@ pub async fn run_read(
     }
 
     let selector = parse_path_selector(cwd, &args.path)?;
+    if matches!(selector.mode, ReadMode::Outline { .. })
+        && (args.offset.is_some() || args.limit.is_some())
+    {
+        return Err(RebarError::InvalidInput(
+            "Cannot combine :outline with offset/limit arguments.".to_string(),
+        ));
+    }
     if selector.ranges.is_some() && (args.offset.is_some() || args.limit.is_some()) {
         return Err(RebarError::InvalidInput(
             "Cannot combine an inline path range selector with offset/limit arguments.".to_string(),
@@ -624,9 +791,7 @@ pub async fn run_read(
         ));
     }
     if args.limit == Some(0) {
-        return Err(RebarError::InvalidInput(
-            "limit must be >= 1.".to_string(),
-        ));
+        return Err(RebarError::InvalidInput("limit must be >= 1.".to_string()));
     }
 
     let candidate = resolve_candidate_path(cwd, &selector.file_path);
@@ -641,6 +806,12 @@ pub async fn run_read(
 
     let parsed = ParsedFile::from_content(&content);
     let total_lines = parsed.lines.len();
+
+    if let ReadMode::Outline { budget } = selector.mode {
+        let outline = render_file_outline(&canonical_file, &display_path, &parsed, budget);
+        store.record_outline_snapshot(canonical_file, &parsed);
+        return Ok(ToolResult::text(outline));
+    }
 
     let mut truncated_note: Option<String> = None;
     let ranges: Vec<(usize, usize)> = if let Some(ref specs) = selector.ranges {
@@ -668,13 +839,13 @@ pub async fn run_read(
             let next_start = end + 1;
             let next_end = next_start.saturating_add(limit - 1).min(total_lines);
             truncated_note = Some(format!(
-                "... ({remaining} more lines; showing {start}-{end} of {total_lines}, read `{display_path}:{next_start}-{next_end}` to continue)"
+                "... ({remaining} more lines; showing {start}-{end} of {total_lines})\nNext: snapshot_read(path: \"{display_path}:{next_start}-{next_end}\")"
             ));
         }
         vec![(start, end)]
     };
 
-    if selector.raw {
+    if matches!(selector.mode, ReadMode::Raw) {
         let mut raw_lines = Vec::new();
         for (start, end) in &ranges {
             for line_no in *start..=*end {
@@ -682,6 +853,33 @@ pub async fn run_read(
             }
         }
         return Ok(ToolResult::text(raw_lines.join("\n")));
+    }
+
+    if matches!(selector.mode, ReadMode::Tagged { full: false }) {
+        if let Some(existing) = store.get_snapshot(&canonical_file) {
+            let snapshot_unchanged = existing.tag == parsed.tag
+                && existing.lines == parsed.lines
+                && existing.trailing_newline == parsed.trailing_newline;
+            if snapshot_unchanged {
+                if total_lines == 0 && existing.seen_empty {
+                    return Ok(ToolResult::text(format!(
+                        "[{display_path}#{}] (empty file, unchanged since earlier read in this session; pass \"{display_path}:full\" to re-emit).",
+                        parsed.tag
+                    )));
+                }
+                if !ranges.is_empty()
+                    && ranges.iter().all(|&(start, end)| {
+                        (start..=end).all(|line_no| existing.seen_lines.contains(&line_no))
+                    })
+                {
+                    let range_desc = format_selector_ranges(&ranges);
+                    return Ok(ToolResult::text(format!(
+                        "[{display_path}#{}] lines {range_desc} unchanged since earlier read in this session (pass \"{display_path}:{range_desc}:full\" or \":raw\" to re-emit).",
+                        parsed.tag
+                    )));
+                }
+            }
+        }
     }
 
     let mut shown_lines = Vec::new();
@@ -720,16 +918,20 @@ enum LineRef {
 enum PutTarget {
     Range(usize, usize),
     Block(usize),
+    Symbol(String),
     BeforeLine(LineRef),
     AfterLine(LineRef),
     AfterBlock(usize),
     BeforeBlock(usize),
+    AfterSymbol(String),
+    BeforeSymbol(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CutTarget {
     Range(usize, usize),
     Block(usize),
+    Symbol(String),
 }
 
 #[derive(Debug, Clone)]
@@ -810,8 +1012,30 @@ fn parse_line_ref(token: &str, context: &str) -> RebarResult<LineRef> {
     }
 }
 
+fn parse_symbol_target(raw: &str, context: &str) -> RebarResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(RebarError::InvalidInput(format!(
+            "Symbol name after 'sym:' must be non-empty in '{context}'."
+        )));
+    }
+    if trimmed.starts_with(':')
+        || trimmed.ends_with(':')
+        || trimmed.starts_with('.')
+        || trimmed.ends_with('.')
+    {
+        return Err(RebarError::InvalidInput(format!(
+            "Invalid symbol name '{trimmed}' in '{context}'."
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
 fn parse_put_target(token: &str) -> RebarResult<PutTarget> {
     if let Some(rest) = token.strip_prefix('<') {
+        if let Some(sym) = rest.strip_prefix("sym:") {
+            return Ok(PutTarget::BeforeSymbol(parse_symbol_target(sym, token)?));
+        }
         if let Some(block_str) = rest.strip_suffix('*') {
             return Ok(PutTarget::BeforeBlock(parse_positive_usize(
                 block_str, token,
@@ -820,12 +1044,18 @@ fn parse_put_target(token: &str) -> RebarResult<PutTarget> {
         return Ok(PutTarget::BeforeLine(parse_line_ref(rest, token)?));
     }
     if let Some(rest) = token.strip_prefix('>') {
+        if let Some(sym) = rest.strip_prefix("sym:") {
+            return Ok(PutTarget::AfterSymbol(parse_symbol_target(sym, token)?));
+        }
         if let Some(block_str) = rest.strip_suffix('*') {
             return Ok(PutTarget::AfterBlock(parse_positive_usize(
                 block_str, token,
             )?));
         }
         return Ok(PutTarget::AfterLine(parse_line_ref(rest, token)?));
+    }
+    if let Some(sym) = token.strip_prefix("sym:") {
+        return Ok(PutTarget::Symbol(parse_symbol_target(sym, token)?));
     }
     if let Some(block_str) = token.strip_suffix('*') {
         return Ok(PutTarget::Block(parse_positive_usize(block_str, token)?));
@@ -845,6 +1075,9 @@ fn parse_put_target(token: &str) -> RebarResult<PutTarget> {
 }
 
 fn parse_cut_target(token: &str) -> RebarResult<CutTarget> {
+    if let Some(sym) = token.strip_prefix("sym:") {
+        return Ok(CutTarget::Symbol(parse_symbol_target(sym, token)?));
+    }
     if let Some(block_str) = token.strip_suffix('*') {
         return Ok(CutTarget::Block(parse_positive_usize(block_str, token)?));
     }
@@ -1030,6 +1263,8 @@ fn parse_patch_document(input: &str) -> RebarResult<Vec<FileSection>> {
                             | PutTarget::AfterLine(_)
                             | PutTarget::AfterBlock(_)
                             | PutTarget::BeforeBlock(_)
+                            | PutTarget::AfterSymbol(_)
+                            | PutTarget::BeforeSymbol(_)
                     )
                 {
                     return Err(RebarError::InvalidInput(format!(
@@ -1323,11 +1558,7 @@ fn is_comment_kind(kind: &str) -> bool {
     matches!(kind, "comment" | "line_comment" | "block_comment")
 }
 
-fn resolve_ast_block(
-    lang: SupportLang,
-    lines: &[String],
-    start_line: usize,
-) -> RebarResult<usize> {
+fn resolve_ast_block(lang: SupportLang, lines: &[String], start_line: usize) -> RebarResult<usize> {
     let source = lines.join("\n");
     let line_starts = compute_line_starts(&source);
     let grep = LanguageExt::ast_grep(&lang, &source);
@@ -1379,8 +1610,9 @@ fn resolve_ast_block(
                     }
                     if let Some((_, sib_end)) = range_to_lines_1(&source, &line_starts, sib_range) {
                         if sib_end > start_line {
-                            attribute_extended_end =
-                                Some(attribute_extended_end.map_or(sib_end, |prev| prev.max(sib_end)));
+                            attribute_extended_end = Some(
+                                attribute_extended_end.map_or(sib_end, |prev| prev.max(sib_end)),
+                            );
                         }
                     }
                     break;
@@ -1518,6 +1750,2112 @@ fn resolve_fallback_block(lines: &[String], start_line: usize) -> RebarResult<us
     Err(RebarError::InvalidInput(format!(
         "Line {start_line} does not start a multi-line structural block; use PUT {start_line}.={start_line}: for a single line."
     )))
+}
+
+// ============================================================================
+// Unified AST & Markdown symbol extraction (`:outline` and `block_edit` `sym:`)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct ExtractedSymbol {
+    kind_label: &'static str,
+    name: String,
+    qualified_name: String,
+    block_start: usize,
+    block_end: usize,
+    depth: usize,
+    is_public: bool,
+    signature: String,
+    sym_addressable: bool,
+}
+
+#[derive(Debug)]
+enum FileSymbolsResult {
+    Supported(Vec<ExtractedSymbol>),
+    Unsupported,
+}
+
+fn infer_edit_lang(path: &Path) -> Option<SupportLang> {
+    if let Some(lang) = <SupportLang as Language>::from_path(path) {
+        return Some(lang);
+    }
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "mts" | "cts" => Some(SupportLang::TypeScript),
+        "mjs" | "cjs" | "jsx" => Some(SupportLang::JavaScript),
+        "pyi" => Some(SupportLang::Python),
+        "zsh" => Some(SupportLang::Bash),
+        "kts" => Some(SupportLang::Kotlin),
+        "exs" => Some(SupportLang::Elixir),
+        "sol" => Some(SupportLang::Solidity),
+        "sc" => Some(SupportLang::Scala),
+        _ => None,
+    }
+}
+
+fn is_outline_supported_lang(lang: SupportLang) -> bool {
+    !matches!(
+        lang,
+        SupportLang::Json
+            | SupportLang::Yaml
+            | SupportLang::Html
+            | SupportLang::Css
+            | SupportLang::Markdown
+    )
+}
+
+fn format_outline_signature(line: &str) -> String {
+    let trimmed = line.trim();
+    let mut chars = trimmed.chars();
+    let prefix: String = chars.by_ref().take(MAX_OUTLINE_SIG_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+fn parse_atx_heading(line: &str) -> Option<(usize, String)> {
+    let level = parse_atx_heading_level(line)?;
+    let trimmed = line.trim_start();
+    let after_hashes = trimmed[level..].trim();
+    let stripped = after_hashes.trim_end_matches('#');
+    let title = if stripped.len() < after_hashes.len()
+        && (stripped.is_empty() || stripped.ends_with([' ', '\t']))
+    {
+        stripped.trim_end()
+    } else {
+        after_hashes
+    };
+    Some((level, title.to_string()))
+}
+
+fn markdown_heading_kind(level: usize) -> &'static str {
+    match level {
+        1 => "h1",
+        2 => "h2",
+        3 => "h3",
+        4 => "h4",
+        5 => "h5",
+        _ => "h6",
+    }
+}
+
+fn extract_markdown_symbols(lines: &[String]) -> Vec<ExtractedSymbol> {
+    let mut headings: Vec<(usize, usize, String, String)> = Vec::new();
+    let mut active_fence: Option<(u8, usize)> = None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        if let Some((fc, flen)) = active_fence {
+            if is_closing_fence(line, fc, flen) {
+                active_fence = None;
+            }
+            continue;
+        }
+        if let Some(fence) = parse_fence_marker(line) {
+            active_fence = Some(fence);
+            continue;
+        }
+        if let Some((level, title)) = parse_atx_heading(line) {
+            headings.push((idx + 1, level, title, format_outline_signature(line)));
+        }
+    }
+
+    let mut out = Vec::with_capacity(headings.len());
+    let mut scope_stack: Vec<(usize, String)> = Vec::new();
+
+    for (i, (start_line, level, title, signature)) in headings.iter().enumerate() {
+        let block_end = headings[i + 1..]
+            .iter()
+            .find(|(_, next_level, _, _)| *next_level <= *level)
+            .map(|(next_line, _, _, _)| next_line.saturating_sub(1))
+            .unwrap_or(lines.len())
+            .max(*start_line);
+
+        while let Some(&(top_level, _)) = scope_stack.last() {
+            if top_level >= *level {
+                scope_stack.pop();
+            } else {
+                break;
+            }
+        }
+
+        let display_title = if title.is_empty() {
+            "(untitled)".to_string()
+        } else {
+            title.clone()
+        };
+        let qualified_name = if scope_stack.is_empty() {
+            display_title.clone()
+        } else {
+            let mut parts: Vec<&str> = scope_stack.iter().map(|(_, s)| s.as_str()).collect();
+            parts.push(&display_title);
+            parts.join("::")
+        };
+        let depth = scope_stack.len();
+        let sym_addressable = !title.is_empty()
+            && !title.contains(char::is_whitespace)
+            && !qualified_name.contains(char::is_whitespace);
+
+        out.push(ExtractedSymbol {
+            kind_label: markdown_heading_kind(*level),
+            name: display_title.clone(),
+            qualified_name,
+            block_start: *start_line,
+            block_end,
+            depth,
+            is_public: *level <= 2,
+            signature: signature.clone(),
+            sym_addressable,
+        });
+
+        scope_stack.push((*level, display_title));
+    }
+
+    out
+}
+
+fn is_outer_attribute_or_decorator_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "attribute_item"
+            | "attribute"
+            | "attribute_list"
+            | "decorator"
+            | "annotation"
+            | "marker_annotation"
+    )
+}
+
+fn find_attached_attr_start_line<D: ast_grep_core::Doc>(
+    source: &str,
+    line_starts: &[usize],
+    siblings: &[ast_grep_core::Node<'_, D>],
+    decl_idx: usize,
+    decl_start_line: usize,
+) -> usize {
+    let mut earliest_attr_line = decl_start_line;
+    let mut i = decl_idx;
+    while i > 0 {
+        i -= 1;
+        let kind = siblings[i].kind();
+        let kind_str = kind.as_ref();
+        if is_outer_attribute_or_decorator_kind(kind_str) {
+            if let Some((attr_start, _)) =
+                range_to_lines_1(source, line_starts, siblings[i].range())
+            {
+                earliest_attr_line = attr_start;
+            }
+            continue;
+        }
+        if is_comment_kind(kind_str) {
+            continue;
+        }
+        break;
+    }
+    earliest_attr_line
+}
+
+fn preceding_attrs_contain<D: ast_grep_core::Doc>(
+    siblings: &[ast_grep_core::Node<'_, D>],
+    decl_idx: usize,
+    needle: &str,
+) -> bool {
+    let mut i = decl_idx;
+    while i > 0 {
+        i -= 1;
+        let kind = siblings[i].kind();
+        let kind_str = kind.as_ref();
+        if is_outer_attribute_or_decorator_kind(kind_str) {
+            if siblings[i].text().contains(needle) {
+                return true;
+            }
+            continue;
+        }
+        if is_comment_kind(kind_str) {
+            continue;
+        }
+        break;
+    }
+    false
+}
+
+fn has_child_kind<D: ast_grep_core::Doc>(node: &ast_grep_core::Node<'_, D>, target: &str) -> bool {
+    node.named_children().any(|c| c.kind().as_ref() == target)
+}
+
+fn field_text<D: ast_grep_core::Doc>(
+    node: &ast_grep_core::Node<'_, D>,
+    field: &str,
+) -> Option<String> {
+    let child = node.field(field)?;
+    let text = child.text();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn first_child_of_kinds_text<D: ast_grep_core::Doc>(
+    node: &ast_grep_core::Node<'_, D>,
+    kinds: &[&str],
+) -> Option<String> {
+    for child in node.named_children() {
+        let k = child.kind();
+        if kinds.contains(&k.as_ref()) {
+            let text = child.text();
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_rust_type_name<D: ast_grep_core::Doc>(
+    node: &ast_grep_core::Node<'_, D>,
+) -> Option<String> {
+    let kind = node.kind();
+    match kind.as_ref() {
+        "type_identifier" | "primitive_type" => {
+            let t = node.text();
+            let trimmed = t.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        "generic_type" => node
+            .field("type")
+            .and_then(|inner| extract_rust_type_name(&inner)),
+        "scoped_type_identifier" => node
+            .field("name")
+            .and_then(|inner| extract_rust_type_name(&inner)),
+        "reference_type" | "pointer_type" | "parenthesized_type" => node
+            .field("type")
+            .and_then(|inner| extract_rust_type_name(&inner))
+            .or_else(|| {
+                node.named_children()
+                    .find(|c| {
+                        c.kind().as_ref() != "lifetime" && c.kind().as_ref() != "mutable_specifier"
+                    })
+                    .and_then(|inner| extract_rust_type_name(&inner))
+            }),
+        _ => {
+            let text = node.text();
+            let before_generics = text.split('<').next().unwrap_or(text.as_ref()).trim();
+            let cleaned = before_generics
+                .trim_start_matches('&')
+                .trim_start_matches("mut ")
+                .trim_start_matches("dyn ")
+                .trim();
+            let short = cleaned.rsplit("::").next().unwrap_or(cleaned).trim();
+            (!short.is_empty()).then(|| short.to_string())
+        }
+    }
+}
+
+fn extract_go_receiver_type<D: ast_grep_core::Doc>(
+    receiver: &ast_grep_core::Node<'_, D>,
+) -> Option<String> {
+    for node in receiver.dfs() {
+        let k = node.kind();
+        if k.as_ref() == "type_identifier" {
+            let t = node.text();
+            let trimmed = t.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_c_declarator_name<D: ast_grep_core::Doc>(
+    decl: &ast_grep_core::Node<'_, D>,
+) -> Option<(String, Option<String>)> {
+    let kind = decl.kind();
+    match kind.as_ref() {
+        "identifier" | "field_identifier" | "destructor_name" | "operator_name" => {
+            let name = decl.text().trim().to_string();
+            (!name.is_empty()).then_some((name, None))
+        }
+        "qualified_identifier" => {
+            let full = decl.text().trim().to_string();
+            let short = full.rsplit("::").next().unwrap_or(&full).trim().to_string();
+            if short.is_empty() {
+                None
+            } else {
+                Some((short, Some(full)))
+            }
+        }
+        "function_declarator"
+        | "pointer_declarator"
+        | "reference_declarator"
+        | "parenthesized_declarator"
+        | "array_declarator"
+        | "attributed_declarator" => decl
+            .field("declarator")
+            .and_then(|inner| extract_c_declarator_name(&inner)),
+        _ => None,
+    }
+}
+
+fn ts_method_is_private<D: ast_grep_core::Doc>(
+    node: &ast_grep_core::Node<'_, D>,
+    name: &str,
+) -> bool {
+    if name.starts_with('#') {
+        return true;
+    }
+    for child in node.named_children() {
+        if child.kind().as_ref() == "accessibility_modifier" {
+            let t = child.text();
+            if matches!(t.trim(), "private" | "protected") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn modifiers_are_public<D: ast_grep_core::Doc>(node: &ast_grep_core::Node<'_, D>) -> bool {
+    for child in node.named_children() {
+        let k = child.kind();
+        if matches!(
+            k.as_ref(),
+            "modifiers" | "visibility_modifier" | "modifier" | "access_modifier"
+        ) {
+            let t = child.text();
+            if t.contains("public") || t.contains("open") || t.contains("export") {
+                return true;
+            }
+            if t.contains("private") || t.contains("protected") || t.contains("internal") {
+                return false;
+            }
+        }
+    }
+    let head = node.text();
+    let first_line = head.lines().next().unwrap_or("");
+    first_line.contains("public ")
+}
+
+struct SymbolExtractor<'a> {
+    lang: SupportLang,
+    source: &'a str,
+    line_starts: Vec<usize>,
+    lines: &'a [String],
+    scope: Vec<String>,
+    out: Vec<ExtractedSymbol>,
+}
+
+impl<'a> SymbolExtractor<'a> {
+    fn new(lang: SupportLang, source: &'a str, lines: &'a [String]) -> Self {
+        Self {
+            lang,
+            source,
+            line_starts: compute_line_starts(source),
+            lines,
+            scope: Vec::new(),
+            out: Vec::new(),
+        }
+    }
+
+    fn qualify(&self, name: &str) -> String {
+        if self.scope.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}::{name}", self.scope.join("::"))
+        }
+    }
+
+    fn line_range(&self, range: std::ops::Range<usize>) -> Option<(usize, usize)> {
+        range_to_lines_1(self.source, &self.line_starts, range)
+    }
+
+    fn pick_sig_line(
+        &self,
+        decl_start: usize,
+        name_line: Option<usize>,
+        block_end: usize,
+    ) -> usize {
+        if let Some(line) = self.lines.get(decl_start.saturating_sub(1)) {
+            let t = line.trim_start();
+            if (t.starts_with('@') || t.starts_with("#[") || t.starts_with('['))
+                && name_line.is_some_and(|nl| nl >= decl_start && nl <= block_end)
+            {
+                if let Some(nl) = name_line {
+                    return nl;
+                }
+            }
+        }
+        decl_start
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_symbol(
+        &mut self,
+        kind_label: &'static str,
+        name: String,
+        qualified_name: String,
+        block_start: usize,
+        block_end: usize,
+        sig_line: usize,
+        depth: usize,
+        is_public: bool,
+        sym_addressable: bool,
+    ) {
+        let signature = self
+            .lines
+            .get(sig_line.saturating_sub(1))
+            .map(|l| format_outline_signature(l))
+            .unwrap_or_default();
+        self.out.push(ExtractedSymbol {
+            kind_label,
+            name,
+            qualified_name,
+            block_start,
+            block_end,
+            depth,
+            is_public,
+            signature,
+            sym_addressable,
+        });
+    }
+
+    fn visit_children<D: ast_grep_core::Doc>(
+        &mut self,
+        parent: &ast_grep_core::Node<'_, D>,
+        depth: usize,
+        in_trait_impl: bool,
+    ) {
+        let children: Vec<ast_grep_core::Node<'_, D>> = parent.named_children().collect();
+        for (idx, child) in children.iter().enumerate() {
+            match self.lang {
+                SupportLang::Rust => {
+                    self.visit_rust_node(child, &children, idx, depth, in_trait_impl);
+                }
+                SupportLang::TypeScript | SupportLang::Tsx | SupportLang::JavaScript => {
+                    self.visit_ts_node(child, &children, idx, None, false, depth);
+                }
+                SupportLang::Python => {
+                    self.visit_python_node(child, depth);
+                }
+                SupportLang::Go => {
+                    self.visit_go_node(child, depth);
+                }
+                SupportLang::C | SupportLang::Cpp => {
+                    self.visit_c_cpp_node(child, None, depth);
+                }
+                SupportLang::Java => {
+                    self.visit_java_node(child, &children, idx, depth);
+                }
+                SupportLang::CSharp => {
+                    self.visit_csharp_node(child, &children, idx, depth);
+                }
+                SupportLang::Ruby => {
+                    self.visit_ruby_node(child, depth);
+                }
+                SupportLang::Swift => {
+                    self.visit_swift_node(child, &children, idx, depth);
+                }
+                SupportLang::Kotlin => {
+                    self.visit_kotlin_node(child, &children, idx, depth);
+                }
+                SupportLang::Php => {
+                    self.visit_php_node(child, &children, idx, depth);
+                }
+                _ => {
+                    self.visit_generic_node(child, &children, idx, depth);
+                }
+            }
+        }
+    }
+
+    fn visit_rust_node<D: ast_grep_core::Doc>(
+        &mut self,
+        node: &ast_grep_core::Node<'_, D>,
+        siblings: &[ast_grep_core::Node<'_, D>],
+        idx: usize,
+        depth: usize,
+        in_trait_impl: bool,
+    ) {
+        let kind = node.kind();
+        let kind_str = kind.as_ref();
+        let Some((decl_start, block_end)) = self.line_range(node.range()) else {
+            return;
+        };
+        let block_start = find_attached_attr_start_line(
+            self.source,
+            &self.line_starts,
+            siblings,
+            idx,
+            decl_start,
+        );
+
+        match kind_str {
+            "function_item" | "function_signature_item" => {
+                let Some(name) = field_text(node, "name") else {
+                    return;
+                };
+                let is_public = in_trait_impl
+                    || kind_str == "function_signature_item"
+                    || has_child_kind(node, "visibility_modifier");
+                let qualified = self.qualify(&name);
+                self.push_symbol(
+                    "fn",
+                    name,
+                    qualified,
+                    block_start,
+                    block_end,
+                    decl_start,
+                    depth,
+                    is_public,
+                    true,
+                );
+            }
+            "struct_item" | "enum_item" | "type_item" | "const_item" | "static_item" => {
+                let Some(name) = field_text(node, "name") else {
+                    return;
+                };
+                let label = match kind_str {
+                    "struct_item" => "struct",
+                    "enum_item" => "enum",
+                    "type_item" => "type",
+                    "const_item" => "const",
+                    _ => "static",
+                };
+                let is_public = in_trait_impl || has_child_kind(node, "visibility_modifier");
+                let qualified = self.qualify(&name);
+                self.push_symbol(
+                    label,
+                    name,
+                    qualified,
+                    block_start,
+                    block_end,
+                    decl_start,
+                    depth,
+                    is_public,
+                    true,
+                );
+            }
+            "macro_definition" => {
+                let Some(name) = field_text(node, "name") else {
+                    return;
+                };
+                let is_public = preceding_attrs_contain(siblings, idx, "macro_export");
+                let qualified = self.qualify(&name);
+                self.push_symbol(
+                    "macro",
+                    name,
+                    qualified,
+                    block_start,
+                    block_end,
+                    decl_start,
+                    depth,
+                    is_public,
+                    true,
+                );
+            }
+            "trait_item" => {
+                let Some(name) = field_text(node, "name") else {
+                    return;
+                };
+                let is_public = has_child_kind(node, "visibility_modifier");
+                let qualified = self.qualify(&name);
+                self.push_symbol(
+                    "trait",
+                    name.clone(),
+                    qualified,
+                    block_start,
+                    block_end,
+                    decl_start,
+                    depth,
+                    is_public,
+                    true,
+                );
+                if let Some(body) = node.field("body") {
+                    self.scope.push(name);
+                    self.visit_children(&body, depth + 1, true);
+                    self.scope.pop();
+                }
+            }
+            "mod_item" => {
+                let Some(name) = field_text(node, "name") else {
+                    return;
+                };
+                let is_public = has_child_kind(node, "visibility_modifier");
+                let qualified = self.qualify(&name);
+                self.push_symbol(
+                    "mod",
+                    name.clone(),
+                    qualified,
+                    block_start,
+                    block_end,
+                    decl_start,
+                    depth,
+                    is_public,
+                    true,
+                );
+                if let Some(body) = node.field("body") {
+                    self.scope.push(name);
+                    self.visit_children(&body, depth + 1, false);
+                    self.scope.pop();
+                }
+            }
+            "impl_item" => {
+                let Some(type_name) = node.field("type").and_then(|t| extract_rust_type_name(&t))
+                else {
+                    return;
+                };
+                let trait_name = node.field("trait").and_then(|t| extract_rust_type_name(&t));
+                let label_name = match &trait_name {
+                    Some(tr) => format!("{tr} for {type_name}"),
+                    None => type_name.clone(),
+                };
+                let qualified = self.qualify(&label_name);
+                self.push_symbol(
+                    "impl",
+                    label_name,
+                    qualified,
+                    block_start,
+                    block_end,
+                    decl_start,
+                    depth,
+                    trait_name.is_some(),
+                    false,
+                );
+                if let Some(body) = node.field("body") {
+                    self.scope.push(type_name);
+                    self.visit_children(&body, depth + 1, trait_name.is_some());
+                    self.scope.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_ts_node<D: ast_grep_core::Doc>(
+        &mut self,
+        node: &ast_grep_core::Node<'_, D>,
+        siblings: &[ast_grep_core::Node<'_, D>],
+        idx: usize,
+        outer_span: Option<(usize, usize)>,
+        exported: bool,
+        depth: usize,
+    ) {
+        let kind = node.kind();
+        let kind_str = kind.as_ref();
+        let Some((decl_start, decl_end)) = self.line_range(node.range()) else {
+            return;
+        };
+        let attached_start = if outer_span.is_none() {
+            find_attached_attr_start_line(self.source, &self.line_starts, siblings, idx, decl_start)
+        } else {
+            decl_start
+        };
+        let (block_start, block_end) = outer_span.unwrap_or((attached_start, decl_end));
+
+        match kind_str {
+            "export_statement" => {
+                let inner = node.field("declaration").or_else(|| {
+                    node.named_children().find(|c| {
+                        matches!(
+                            c.kind().as_ref(),
+                            "function_declaration"
+                                | "generator_function_declaration"
+                                | "class_declaration"
+                                | "abstract_class_declaration"
+                                | "interface_declaration"
+                                | "type_alias_declaration"
+                                | "enum_declaration"
+                                | "lexical_declaration"
+                                | "variable_declaration"
+                                | "internal_module"
+                                | "module"
+                                | "ambient_declaration"
+                        )
+                    })
+                });
+                if let Some(decl) = inner {
+                    self.visit_ts_node(
+                        &decl,
+                        siblings,
+                        idx,
+                        Some((block_start, block_end)),
+                        true,
+                        depth,
+                    );
+                }
+            }
+            "ambient_declaration" => {
+                if let Some(decl) = node.named_children().find(|c| {
+                    matches!(
+                        c.kind().as_ref(),
+                        "function_declaration"
+                            | "class_declaration"
+                            | "abstract_class_declaration"
+                            | "interface_declaration"
+                            | "type_alias_declaration"
+                            | "enum_declaration"
+                            | "internal_module"
+                            | "module"
+                    )
+                }) {
+                    self.visit_ts_node(
+                        &decl,
+                        siblings,
+                        idx,
+                        Some((block_start, block_end)),
+                        exported,
+                        depth,
+                    );
+                }
+            }
+            "function_declaration" | "generator_function_declaration" => {
+                let Some(name) = field_text(node, "name") else {
+                    return;
+                };
+                let name_line = node
+                    .field("name")
+                    .and_then(|n| self.line_range(n.range()))
+                    .map(|(s, _)| s);
+                let sig_line = self.pick_sig_line(decl_start, name_line, block_end);
+                let qualified = self.qualify(&name);
+                self.push_symbol(
+                    "fn",
+                    name,
+                    qualified,
+                    block_start,
+                    block_end,
+                    sig_line,
+                    depth,
+                    exported,
+                    true,
+                );
+            }
+            "class_declaration" | "abstract_class_declaration" => {
+                let Some(name) = field_text(node, "name") else {
+                    return;
+                };
+                let name_line = node
+                    .field("name")
+                    .and_then(|n| self.line_range(n.range()))
+                    .map(|(s, _)| s);
+                let sig_line = self.pick_sig_line(decl_start, name_line, block_end);
+                let qualified = self.qualify(&name);
+                self.push_symbol(
+                    "class",
+                    name.clone(),
+                    qualified,
+                    block_start,
+                    block_end,
+                    sig_line,
+                    depth,
+                    exported,
+                    true,
+                );
+                if let Some(body) = node.field("body") {
+                    self.scope.push(name);
+                    self.visit_children(&body, depth + 1, false);
+                    self.scope.pop();
+                }
+            }
+            "interface_declaration" | "type_alias_declaration" | "enum_declaration" => {
+                let Some(name) = field_text(node, "name") else {
+                    return;
+                };
+                let label = match kind_str {
+                    "interface_declaration" => "interface",
+                    "type_alias_declaration" => "type",
+                    _ => "enum",
+                };
+                let sig_line = self.pick_sig_line(decl_start, None, block_end);
+                let qualified = self.qualify(&name);
+                self.push_symbol(
+                    label,
+                    name,
+                    qualified,
+                    block_start,
+                    block_end,
+                    sig_line,
+                    depth,
+                    exported,
+                    true,
+                );
+            }
+            "internal_module" | "module" => {
+                let Some(name) = field_text(node, "name") else {
+                    return;
+                };
+                let clean_name = name.trim_matches(['"', '\'']).to_string();
+                if clean_name.is_empty() {
+                    return;
+                }
+                let qualified = self.qualify(&clean_name);
+                self.push_symbol(
+                    "mod",
+                    clean_name.clone(),
+                    qualified,
+                    block_start,
+                    block_end,
+                    decl_start,
+                    depth,
+                    exported,
+                    true,
+                );
+                if let Some(body) = node.field("body") {
+                    self.scope.push(clean_name);
+                    self.visit_children(&body, depth + 1, false);
+                    self.scope.pop();
+                }
+            }
+            "method_definition" => {
+                let Some(name) = field_text(node, "name") else {
+                    return;
+                };
+                let name_line = node
+                    .field("name")
+                    .and_then(|n| self.line_range(n.range()))
+                    .map(|(s, _)| s);
+                let sig_line = self.pick_sig_line(decl_start, name_line, block_end);
+                let is_public = !ts_method_is_private(node, &name);
+                let qualified = self.qualify(&name);
+                self.push_symbol(
+                    "method",
+                    name,
+                    qualified,
+                    block_start,
+                    block_end,
+                    sig_line,
+                    depth,
+                    is_public,
+                    true,
+                );
+            }
+            "public_field_definition" | "field_definition" => {
+                let is_fn_val = node.field("value").is_some_and(|v| {
+                    matches!(
+                        v.kind().as_ref(),
+                        "arrow_function" | "function_expression" | "function"
+                    )
+                });
+                if !is_fn_val {
+                    return;
+                }
+                let Some(name) = field_text(node, "name") else {
+                    return;
+                };
+                let is_public = !ts_method_is_private(node, &name);
+                let qualified = self.qualify(&name);
+                self.push_symbol(
+                    "method",
+                    name,
+                    qualified,
+                    block_start,
+                    block_end,
+                    decl_start,
+                    depth,
+                    is_public,
+                    true,
+                );
+            }
+            "lexical_declaration" | "variable_declaration" => {
+                if !exported && depth > 0 {
+                    return;
+                }
+                let declarators: Vec<ast_grep_core::Node<'_, D>> = node
+                    .named_children()
+                    .filter(|c| c.kind().as_ref() == "variable_declarator")
+                    .collect();
+                let single = declarators.len() == 1;
+                for decl in declarators {
+                    let Some(val) = decl.field("value") else {
+                        continue;
+                    };
+                    if !matches!(
+                        val.kind().as_ref(),
+                        "arrow_function"
+                            | "function_expression"
+                            | "function"
+                            | "generator_function"
+                    ) {
+                        continue;
+                    }
+                    let Some(name_node) = decl.field("name") else {
+                        continue;
+                    };
+                    if name_node.kind().as_ref() != "identifier" {
+                        continue;
+                    }
+                    let name = name_node.text().trim().to_string();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let (s_start, s_end) = if single {
+                        (block_start, block_end)
+                    } else if let Some(r) = self.line_range(decl.range()) {
+                        r
+                    } else {
+                        continue;
+                    };
+                    let sig_line = if single { decl_start } else { s_start };
+                    let qualified = self.qualify(&name);
+                    self.push_symbol(
+                        "fn", name, qualified, s_start, s_end, sig_line, depth, exported, true,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_python_node<D: ast_grep_core::Doc>(
+        &mut self,
+        node: &ast_grep_core::Node<'_, D>,
+        depth: usize,
+    ) {
+        let kind = node.kind();
+        match kind.as_ref() {
+            "decorated_definition" => {
+                let Some(outer_span) = self.line_range(node.range()) else {
+                    return;
+                };
+                let inner = node.field("definition").or_else(|| {
+                    node.named_children().find(|c| {
+                        matches!(
+                            c.kind().as_ref(),
+                            "function_definition" | "class_definition"
+                        )
+                    })
+                });
+                if let Some(def) = inner {
+                    self.visit_python_def(&def, Some(outer_span), depth);
+                }
+            }
+            "function_definition" | "class_definition" => {
+                self.visit_python_def(node, None, depth);
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_python_def<D: ast_grep_core::Doc>(
+        &mut self,
+        node: &ast_grep_core::Node<'_, D>,
+        outer_span: Option<(usize, usize)>,
+        depth: usize,
+    ) {
+        let Some((decl_start, decl_end)) = self.line_range(node.range()) else {
+            return;
+        };
+        let (block_start, block_end) = outer_span.unwrap_or((decl_start, decl_end));
+        let Some(name) = field_text(node, "name") else {
+            return;
+        };
+        let is_public = !name.starts_with('_') || name == "__init__";
+        let qualified = self.qualify(&name);
+
+        if node.kind().as_ref() == "class_definition" {
+            self.push_symbol(
+                "class",
+                name.clone(),
+                qualified,
+                block_start,
+                block_end,
+                decl_start,
+                depth,
+                is_public,
+                true,
+            );
+            if let Some(body) = node.field("body") {
+                self.scope.push(name);
+                self.visit_children(&body, depth + 1, false);
+                self.scope.pop();
+            }
+        } else {
+            let label = if self.scope.is_empty() {
+                "fn"
+            } else {
+                "method"
+            };
+            self.push_symbol(
+                label,
+                name,
+                qualified,
+                block_start,
+                block_end,
+                decl_start,
+                depth,
+                is_public,
+                true,
+            );
+        }
+    }
+
+    fn visit_go_node<D: ast_grep_core::Doc>(
+        &mut self,
+        node: &ast_grep_core::Node<'_, D>,
+        depth: usize,
+    ) {
+        let kind = node.kind();
+        let Some((block_start, block_end)) = self.line_range(node.range()) else {
+            return;
+        };
+        match kind.as_ref() {
+            "function_declaration" => {
+                let Some(name) = field_text(node, "name") else {
+                    return;
+                };
+                let is_public = name.chars().next().is_some_and(char::is_uppercase);
+                let qualified = self.qualify(&name);
+                self.push_symbol(
+                    "fn",
+                    name,
+                    qualified,
+                    block_start,
+                    block_end,
+                    block_start,
+                    depth,
+                    is_public,
+                    true,
+                );
+            }
+            "method_declaration" => {
+                let Some(name) = field_text(node, "name") else {
+                    return;
+                };
+                let recv = node
+                    .field("receiver")
+                    .and_then(|r| extract_go_receiver_type(&r));
+                let qualified = match recv {
+                    Some(r) => format!("{r}::{name}"),
+                    None => self.qualify(&name),
+                };
+                let is_public = name.chars().next().is_some_and(char::is_uppercase);
+                self.push_symbol(
+                    "method",
+                    name,
+                    qualified,
+                    block_start,
+                    block_end,
+                    block_start,
+                    depth,
+                    is_public,
+                    true,
+                );
+            }
+            "type_declaration" => {
+                let specs: Vec<ast_grep_core::Node<'_, D>> = node
+                    .named_children()
+                    .filter(|c| matches!(c.kind().as_ref(), "type_spec" | "type_alias"))
+                    .collect();
+                let single = specs.len() == 1;
+                for spec in specs {
+                    let Some(name) = field_text(&spec, "name") else {
+                        continue;
+                    };
+                    let (s_start, s_end) = if single {
+                        (block_start, block_end)
+                    } else if let Some(r) = self.line_range(spec.range()) {
+                        r
+                    } else {
+                        continue;
+                    };
+                    let label = match spec.field("type").map(|t| t.kind().into_owned()).as_deref() {
+                        Some("struct_type") => "struct",
+                        Some("interface_type") => "interface",
+                        _ => "type",
+                    };
+                    let is_public = name.chars().next().is_some_and(char::is_uppercase);
+                    let qualified = self.qualify(&name);
+                    self.push_symbol(
+                        label, name, qualified, s_start, s_end, s_start, depth, is_public, true,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_c_cpp_node<D: ast_grep_core::Doc>(
+        &mut self,
+        node: &ast_grep_core::Node<'_, D>,
+        outer_span: Option<(usize, usize)>,
+        depth: usize,
+    ) {
+        let kind = node.kind();
+        let Some((decl_start, decl_end)) = self.line_range(node.range()) else {
+            return;
+        };
+        let (block_start, block_end) = outer_span.unwrap_or((decl_start, decl_end));
+
+        match kind.as_ref() {
+            "template_declaration" => {
+                if let Some(inner) = node.named_children().find(|c| {
+                    matches!(
+                        c.kind().as_ref(),
+                        "function_definition"
+                            | "class_specifier"
+                            | "struct_specifier"
+                            | "declaration"
+                    )
+                }) {
+                    self.visit_c_cpp_node(&inner, Some((block_start, block_end)), depth);
+                }
+            }
+            "linkage_specification" => {
+                if let Some(body) = node.field("body") {
+                    self.visit_children(&body, depth, false);
+                }
+            }
+            "namespace_definition" => {
+                if let Some(name) = field_text(node, "name") {
+                    let qualified = self.qualify(&name);
+                    self.push_symbol(
+                        "mod",
+                        name.clone(),
+                        qualified,
+                        block_start,
+                        block_end,
+                        decl_start,
+                        depth,
+                        true,
+                        true,
+                    );
+                    if let Some(body) = node.field("body") {
+                        self.scope.push(name);
+                        self.visit_children(&body, depth + 1, false);
+                        self.scope.pop();
+                    }
+                } else if let Some(body) = node.field("body") {
+                    self.visit_children(&body, depth, false);
+                }
+            }
+            "struct_specifier" | "class_specifier" => {
+                let (Some(name), Some(body)) = (field_text(node, "name"), node.field("body"))
+                else {
+                    return;
+                };
+                let label = if kind.as_ref() == "class_specifier" {
+                    "class"
+                } else {
+                    "struct"
+                };
+                let qualified = self.qualify(&name);
+                self.push_symbol(
+                    label,
+                    name.clone(),
+                    qualified,
+                    block_start,
+                    block_end,
+                    decl_start,
+                    depth,
+                    true,
+                    true,
+                );
+                self.scope.push(name);
+                self.visit_children(&body, depth + 1, false);
+                self.scope.pop();
+            }
+            "enum_specifier" => {
+                if node.field("body").is_none() {
+                    return;
+                }
+                let Some(name) = field_text(node, "name") else {
+                    return;
+                };
+                let qualified = self.qualify(&name);
+                self.push_symbol(
+                    "enum",
+                    name,
+                    qualified,
+                    block_start,
+                    block_end,
+                    decl_start,
+                    depth,
+                    true,
+                    true,
+                );
+            }
+            "function_definition" => {
+                let Some(declarator) = node.field("declarator") else {
+                    return;
+                };
+                let Some((short, explicit_qual)) = extract_c_declarator_name(&declarator) else {
+                    return;
+                };
+                let qualified = match explicit_qual {
+                    Some(q) => self.qualify(&q),
+                    None => self.qualify(&short),
+                };
+                let label = if !self.scope.is_empty() || qualified.contains("::") {
+                    "method"
+                } else {
+                    "fn"
+                };
+                let is_public = !self
+                    .lines
+                    .get(decl_start.saturating_sub(1))
+                    .is_some_and(|l| l.trim_start().starts_with("static "));
+                self.push_symbol(
+                    label,
+                    short,
+                    qualified,
+                    block_start,
+                    block_end,
+                    decl_start,
+                    depth,
+                    is_public,
+                    true,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_java_node<D: ast_grep_core::Doc>(
+        &mut self,
+        node: &ast_grep_core::Node<'_, D>,
+        siblings: &[ast_grep_core::Node<'_, D>],
+        idx: usize,
+        depth: usize,
+    ) {
+        let kind = node.kind();
+        let Some((decl_start, block_end)) = self.line_range(node.range()) else {
+            return;
+        };
+        let block_start = find_attached_attr_start_line(
+            self.source,
+            &self.line_starts,
+            siblings,
+            idx,
+            decl_start,
+        );
+        let name_line = node
+            .field("name")
+            .and_then(|n| self.line_range(n.range()))
+            .map(|(s, _)| s);
+        let sig_line = self.pick_sig_line(decl_start, name_line, block_end);
+
+        match kind.as_ref() {
+            "class_declaration"
+            | "record_declaration"
+            | "interface_declaration"
+            | "annotation_type_declaration"
+            | "enum_declaration" => {
+                let Some(name) = field_text(node, "name") else {
+                    return;
+                };
+                let label = match kind.as_ref() {
+                    "interface_declaration" | "annotation_type_declaration" => "interface",
+                    "enum_declaration" => "enum",
+                    _ => "class",
+                };
+                let is_public = modifiers_are_public(node);
+                let qualified = self.qualify(&name);
+                self.push_symbol(
+                    label,
+                    name.clone(),
+                    qualified,
+                    block_start,
+                    block_end,
+                    sig_line,
+                    depth,
+                    is_public,
+                    true,
+                );
+                if let Some(body) = node.field("body") {
+                    self.scope.push(name);
+                    self.visit_children(&body, depth + 1, false);
+                    self.scope.pop();
+                }
+            }
+            "method_declaration" | "constructor_declaration" => {
+                let Some(name) = field_text(node, "name") else {
+                    return;
+                };
+                let is_public = modifiers_are_public(node);
+                let qualified = self.qualify(&name);
+                self.push_symbol(
+                    "method",
+                    name,
+                    qualified,
+                    block_start,
+                    block_end,
+                    sig_line,
+                    depth,
+                    is_public,
+                    true,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_csharp_node<D: ast_grep_core::Doc>(
+        &mut self,
+        node: &ast_grep_core::Node<'_, D>,
+        siblings: &[ast_grep_core::Node<'_, D>],
+        idx: usize,
+        depth: usize,
+    ) {
+        let kind = node.kind();
+        let Some((decl_start, block_end)) = self.line_range(node.range()) else {
+            return;
+        };
+        let block_start = find_attached_attr_start_line(
+            self.source,
+            &self.line_starts,
+            siblings,
+            idx,
+            decl_start,
+        );
+        let name_line = node
+            .field("name")
+            .and_then(|n| self.line_range(n.range()))
+            .map(|(s, _)| s);
+        let sig_line = self.pick_sig_line(decl_start, name_line, block_end);
+
+        match kind.as_ref() {
+            "namespace_declaration" | "file_scoped_namespace_declaration" => {
+                let Some(name) = field_text(node, "name") else {
+                    return;
+                };
+                let qualified = self.qualify(&name);
+                self.push_symbol(
+                    "mod",
+                    name.clone(),
+                    qualified,
+                    block_start,
+                    block_end,
+                    sig_line,
+                    depth,
+                    true,
+                    true,
+                );
+                if let Some(body) = node.field("body") {
+                    self.scope.push(name);
+                    self.visit_children(&body, depth + 1, false);
+                    self.scope.pop();
+                }
+            }
+            "class_declaration"
+            | "record_declaration"
+            | "struct_declaration"
+            | "interface_declaration"
+            | "enum_declaration" => {
+                let Some(name) = field_text(node, "name") else {
+                    return;
+                };
+                let label = match kind.as_ref() {
+                    "struct_declaration" => "struct",
+                    "interface_declaration" => "interface",
+                    "enum_declaration" => "enum",
+                    _ => "class",
+                };
+                let is_public = modifiers_are_public(node);
+                let qualified = self.qualify(&name);
+                self.push_symbol(
+                    label,
+                    name.clone(),
+                    qualified,
+                    block_start,
+                    block_end,
+                    sig_line,
+                    depth,
+                    is_public,
+                    true,
+                );
+                if let Some(body) = node.field("body") {
+                    self.scope.push(name);
+                    self.visit_children(&body, depth + 1, false);
+                    self.scope.pop();
+                }
+            }
+            "method_declaration" | "constructor_declaration" => {
+                let Some(name) = field_text(node, "name") else {
+                    return;
+                };
+                let is_public = modifiers_are_public(node);
+                let qualified = self.qualify(&name);
+                self.push_symbol(
+                    "method",
+                    name,
+                    qualified,
+                    block_start,
+                    block_end,
+                    sig_line,
+                    depth,
+                    is_public,
+                    true,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_ruby_node<D: ast_grep_core::Doc>(
+        &mut self,
+        node: &ast_grep_core::Node<'_, D>,
+        depth: usize,
+    ) {
+        let kind = node.kind();
+        let Some((block_start, block_end)) = self.line_range(node.range()) else {
+            return;
+        };
+        match kind.as_ref() {
+            "module" | "class" => {
+                let Some(name) = field_text(node, "name") else {
+                    return;
+                };
+                let label = if kind.as_ref() == "module" {
+                    "mod"
+                } else {
+                    "class"
+                };
+                let qualified = self.qualify(&name);
+                self.push_symbol(
+                    label,
+                    name.clone(),
+                    qualified,
+                    block_start,
+                    block_end,
+                    block_start,
+                    depth,
+                    true,
+                    true,
+                );
+                if let Some(body) = node.field("body") {
+                    self.scope.push(name);
+                    self.visit_children(&body, depth + 1, false);
+                    self.scope.pop();
+                }
+            }
+            "method" | "singleton_method" => {
+                let Some(name) = field_text(node, "name") else {
+                    return;
+                };
+                let label = if self.scope.is_empty() {
+                    "fn"
+                } else {
+                    "method"
+                };
+                let qualified = self.qualify(&name);
+                self.push_symbol(
+                    label,
+                    name,
+                    qualified,
+                    block_start,
+                    block_end,
+                    block_start,
+                    depth,
+                    true,
+                    true,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_swift_node<D: ast_grep_core::Doc>(
+        &mut self,
+        node: &ast_grep_core::Node<'_, D>,
+        siblings: &[ast_grep_core::Node<'_, D>],
+        idx: usize,
+        depth: usize,
+    ) {
+        let kind = node.kind();
+        let Some((decl_start, block_end)) = self.line_range(node.range()) else {
+            return;
+        };
+        let block_start = find_attached_attr_start_line(
+            self.source,
+            &self.line_starts,
+            siblings,
+            idx,
+            decl_start,
+        );
+        match kind.as_ref() {
+            "class_declaration" | "protocol_declaration" => {
+                let Some(name) = field_text(node, "name")
+                    .or_else(|| first_child_of_kinds_text(node, &["type_identifier", "user_type"]))
+                else {
+                    return;
+                };
+                let first_line = self
+                    .lines
+                    .get(decl_start.saturating_sub(1))
+                    .map(|l| l.trim())
+                    .unwrap_or("");
+                let (label, sym_addr) = if kind.as_ref() == "protocol_declaration" {
+                    ("interface", true)
+                } else if first_line.contains("struct ") {
+                    ("struct", true)
+                } else if first_line.contains("enum ") {
+                    ("enum", true)
+                } else if first_line.contains("extension ") {
+                    ("impl", false)
+                } else {
+                    ("class", true)
+                };
+                let is_public = first_line.contains("public ") || first_line.contains("open ");
+                let qualified = self.qualify(&name);
+                self.push_symbol(
+                    label,
+                    name.clone(),
+                    qualified,
+                    block_start,
+                    block_end,
+                    decl_start,
+                    depth,
+                    is_public,
+                    sym_addr,
+                );
+                let body = node.field("body").or_else(|| {
+                    node.named_children().find(|c| {
+                        matches!(
+                            c.kind().as_ref(),
+                            "class_body" | "enum_class_body" | "protocol_body"
+                        )
+                    })
+                });
+                if let Some(body) = body {
+                    self.scope.push(name);
+                    self.visit_children(&body, depth + 1, false);
+                    self.scope.pop();
+                }
+            }
+            "function_declaration" => {
+                let Some(name) = field_text(node, "name")
+                    .or_else(|| first_child_of_kinds_text(node, &["simple_identifier"]))
+                else {
+                    return;
+                };
+                let label = if self.scope.is_empty() {
+                    "fn"
+                } else {
+                    "method"
+                };
+                let is_public = modifiers_are_public(node);
+                let qualified = self.qualify(&name);
+                self.push_symbol(
+                    label,
+                    name,
+                    qualified,
+                    block_start,
+                    block_end,
+                    decl_start,
+                    depth,
+                    is_public,
+                    true,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_kotlin_node<D: ast_grep_core::Doc>(
+        &mut self,
+        node: &ast_grep_core::Node<'_, D>,
+        siblings: &[ast_grep_core::Node<'_, D>],
+        idx: usize,
+        depth: usize,
+    ) {
+        let kind = node.kind();
+        let Some((decl_start, block_end)) = self.line_range(node.range()) else {
+            return;
+        };
+        let block_start = find_attached_attr_start_line(
+            self.source,
+            &self.line_starts,
+            siblings,
+            idx,
+            decl_start,
+        );
+        match kind.as_ref() {
+            "class_declaration" | "object_declaration" => {
+                let Some(name) = field_text(node, "name").or_else(|| {
+                    first_child_of_kinds_text(node, &["type_identifier", "simple_identifier"])
+                }) else {
+                    return;
+                };
+                let first_line = self
+                    .lines
+                    .get(decl_start.saturating_sub(1))
+                    .map(|l| l.trim())
+                    .unwrap_or("");
+                let label = if first_line.contains("interface ") {
+                    "interface"
+                } else {
+                    "class"
+                };
+                let is_public =
+                    !first_line.contains("private ") && !first_line.contains("internal ");
+                let qualified = self.qualify(&name);
+                self.push_symbol(
+                    label,
+                    name.clone(),
+                    qualified,
+                    block_start,
+                    block_end,
+                    decl_start,
+                    depth,
+                    is_public,
+                    true,
+                );
+                let body = node.field("body").or_else(|| {
+                    node.named_children()
+                        .find(|c| matches!(c.kind().as_ref(), "class_body" | "enum_class_body"))
+                });
+                if let Some(body) = body {
+                    self.scope.push(name);
+                    self.visit_children(&body, depth + 1, false);
+                    self.scope.pop();
+                }
+            }
+            "function_declaration" => {
+                let Some(name) = field_text(node, "name")
+                    .or_else(|| first_child_of_kinds_text(node, &["simple_identifier"]))
+                else {
+                    return;
+                };
+                let label = if self.scope.is_empty() {
+                    "fn"
+                } else {
+                    "method"
+                };
+                let first_line = self
+                    .lines
+                    .get(decl_start.saturating_sub(1))
+                    .map(|l| l.trim())
+                    .unwrap_or("");
+                let is_public =
+                    !first_line.contains("private ") && !first_line.contains("internal ");
+                let qualified = self.qualify(&name);
+                self.push_symbol(
+                    label,
+                    name,
+                    qualified,
+                    block_start,
+                    block_end,
+                    decl_start,
+                    depth,
+                    is_public,
+                    true,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_php_node<D: ast_grep_core::Doc>(
+        &mut self,
+        node: &ast_grep_core::Node<'_, D>,
+        siblings: &[ast_grep_core::Node<'_, D>],
+        idx: usize,
+        depth: usize,
+    ) {
+        let kind = node.kind();
+        let Some((decl_start, block_end)) = self.line_range(node.range()) else {
+            return;
+        };
+        let block_start = find_attached_attr_start_line(
+            self.source,
+            &self.line_starts,
+            siblings,
+            idx,
+            decl_start,
+        );
+        match kind.as_ref() {
+            "namespace_definition" => {
+                if let Some(name) = field_text(node, "name") {
+                    let qualified = self.qualify(&name);
+                    self.push_symbol(
+                        "mod",
+                        name.clone(),
+                        qualified,
+                        block_start,
+                        block_end,
+                        decl_start,
+                        depth,
+                        true,
+                        true,
+                    );
+                    if let Some(body) = node.field("body") {
+                        self.scope.push(name);
+                        self.visit_children(&body, depth + 1, false);
+                        self.scope.pop();
+                    }
+                }
+            }
+            "class_declaration"
+            | "interface_declaration"
+            | "trait_declaration"
+            | "enum_declaration" => {
+                let Some(name) = field_text(node, "name") else {
+                    return;
+                };
+                let label = match kind.as_ref() {
+                    "interface_declaration" => "interface",
+                    "trait_declaration" => "trait",
+                    "enum_declaration" => "enum",
+                    _ => "class",
+                };
+                let qualified = self.qualify(&name);
+                self.push_symbol(
+                    label,
+                    name.clone(),
+                    qualified,
+                    block_start,
+                    block_end,
+                    decl_start,
+                    depth,
+                    true,
+                    true,
+                );
+                if let Some(body) = node.field("body") {
+                    self.scope.push(name);
+                    self.visit_children(&body, depth + 1, false);
+                    self.scope.pop();
+                }
+            }
+            "function_definition" | "method_declaration" => {
+                let Some(name) = field_text(node, "name") else {
+                    return;
+                };
+                let label = if kind.as_ref() == "method_declaration" || !self.scope.is_empty() {
+                    "method"
+                } else {
+                    "fn"
+                };
+                let is_public =
+                    kind.as_ref() == "function_definition" || modifiers_are_public(node);
+                let qualified = self.qualify(&name);
+                self.push_symbol(
+                    label,
+                    name,
+                    qualified,
+                    block_start,
+                    block_end,
+                    decl_start,
+                    depth,
+                    is_public,
+                    true,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_generic_node<D: ast_grep_core::Doc>(
+        &mut self,
+        node: &ast_grep_core::Node<'_, D>,
+        siblings: &[ast_grep_core::Node<'_, D>],
+        idx: usize,
+        depth: usize,
+    ) {
+        let kind = node.kind();
+        let Some((decl_start, block_end)) = self.line_range(node.range()) else {
+            return;
+        };
+        let block_start = find_attached_attr_start_line(
+            self.source,
+            &self.line_starts,
+            siblings,
+            idx,
+            decl_start,
+        );
+        let label = match kind.as_ref() {
+            "function_declaration" | "function_definition" | "function_item" => Some("fn"),
+            "method_declaration" | "method_definition" => Some("method"),
+            "class_declaration" | "class_definition" => Some("class"),
+            "struct_declaration" | "struct_definition" | "struct_item" => Some("struct"),
+            "interface_declaration" | "interface_definition" => Some("interface"),
+            "trait_declaration" | "trait_definition" => Some("trait"),
+            "enum_declaration" | "enum_definition" => Some("enum"),
+            "module_declaration" | "module_definition" | "object_definition" => Some("mod"),
+            _ => None,
+        };
+        let Some(label) = label else {
+            return;
+        };
+        let Some(name) = field_text(node, "name")
+            .or_else(|| first_child_of_kinds_text(node, &["identifier", "type_identifier"]))
+        else {
+            return;
+        };
+        let qualified = self.qualify(&name);
+        self.push_symbol(
+            label,
+            name.clone(),
+            qualified,
+            block_start,
+            block_end,
+            decl_start,
+            depth,
+            true,
+            true,
+        );
+        if matches!(label, "class" | "struct" | "interface" | "trait" | "mod") {
+            if let Some(body) = node.field("body") {
+                self.scope.push(name);
+                self.visit_children(&body, depth + 1, false);
+                self.scope.pop();
+            }
+        }
+    }
+}
+
+fn extract_ast_symbols(lang: SupportLang, lines: &[String]) -> Vec<ExtractedSymbol> {
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let source = lines.join("\n");
+    let grep = LanguageExt::ast_grep(&lang, &source);
+    let root = grep.root();
+    let mut extractor = SymbolExtractor::new(lang, &source, lines);
+    extractor.visit_children(&root, 0, false);
+    extractor.out
+}
+
+fn extract_file_symbols(path: &Path, lines: &[String]) -> FileSymbolsResult {
+    if is_markdown_path(path) {
+        return FileSymbolsResult::Supported(extract_markdown_symbols(lines));
+    }
+    if let Some(lang) = infer_edit_lang(path).filter(|&l| is_outline_supported_lang(l)) {
+        return FileSymbolsResult::Supported(extract_ast_symbols(lang, lines));
+    }
+    FileSymbolsResult::Unsupported
+}
+
+fn format_outline_entry(sym: &ExtractedSymbol) -> String {
+    let indent = "  ".repeat(sym.depth.min(4));
+    let line_count = sym.block_end.saturating_sub(sym.block_start) + 1;
+    let range_part = if sym.block_start == sym.block_end {
+        format!("L{} (1 line)", sym.block_start)
+    } else {
+        format!(
+            "L{}-L{} ({line_count} lines)",
+            sym.block_start, sym.block_end
+        )
+    };
+    if sym.signature.is_empty() {
+        format!(
+            "{indent}{range_part} [{}] {}",
+            sym.kind_label, sym.qualified_name
+        )
+    } else {
+        format!(
+            "{indent}{range_part} [{}] {} — {}",
+            sym.kind_label, sym.qualified_name, sym.signature
+        )
+    }
+}
+
+fn outline_priority_tier(sym: &ExtractedSymbol) -> u8 {
+    match (sym.depth == 0, sym.is_public, sym.kind_label == "impl") {
+        (true, true, false) => 0,
+        (true, _, true) => 1,
+        (true, false, false) => 2,
+        (false, true, _) => 3,
+        (false, false, _) => 4,
+    }
+}
+
+fn render_file_outline(
+    canonical_file: &Path,
+    display_path: &str,
+    parsed: &ParsedFile,
+    budget: Option<usize>,
+) -> String {
+    let total_lines = parsed.lines.len();
+    let symbols = match extract_file_symbols(canonical_file, &parsed.lines) {
+        FileSymbolsResult::Supported(syms) => syms,
+        FileSymbolsResult::Unsupported => {
+            if total_lines == 0 {
+                return format!(
+                    "[{display_path}#{}] (outline unavailable: empty file, 0 total lines)",
+                    parsed.tag
+                );
+            }
+            let hint_end = total_lines.min(DEFAULT_READ_LIMIT);
+            return format!(
+                "[{display_path}#{}] (outline unavailable: unsupported language, {total_lines} total lines)\nRead body: snapshot_read(path: \"{display_path}:1-{hint_end}\")",
+                parsed.tag
+            );
+        }
+    };
+
+    let header = format!(
+        "[{display_path}#{}] (outline: {} symbols, {total_lines} total lines)",
+        parsed.tag,
+        symbols.len()
+    );
+    if symbols.is_empty() {
+        if total_lines == 0 {
+            return header;
+        }
+        let hint_end = total_lines.min(DEFAULT_READ_LIMIT);
+        return format!(
+            "{header}\nRead body: snapshot_read(path: \"{display_path}:1-{hint_end}\")"
+        );
+    }
+
+    let hint_sym = symbols
+        .iter()
+        .find(|s| s.block_end > s.block_start)
+        .unwrap_or(&symbols[0]);
+    let unfold_hint = if hint_sym.block_start == hint_sym.block_end {
+        format!(
+            "Read body: snapshot_read(path: \"{display_path}:{}\")",
+            hint_sym.block_start
+        )
+    } else {
+        format!(
+            "Read body: snapshot_read(path: \"{display_path}:{}-{}\")",
+            hint_sym.block_start, hint_sym.block_end
+        )
+    };
+
+    let rendered: Vec<String> = symbols.iter().map(format_outline_entry).collect();
+    let full_bytes: usize = header.len()
+        + rendered.iter().map(|line| 1 + line.len()).sum::<usize>()
+        + 1
+        + unfold_hint.len();
+
+    let Some(max_bytes) = budget else {
+        let mut lines = Vec::with_capacity(rendered.len() + 2);
+        lines.push(header);
+        lines.extend(rendered);
+        lines.push(unfold_hint);
+        return lines.join("\n");
+    };
+
+    if full_bytes <= max_bytes {
+        let mut lines = Vec::with_capacity(rendered.len() + 2);
+        lines.push(header);
+        lines.extend(rendered);
+        lines.push(unfold_hint);
+        return lines.join("\n");
+    }
+
+    // Rank symbols before emitting so high-signal top-level/public declarations survive budget caps.
+    let mut ranked_indices: Vec<usize> = (0..symbols.len()).collect();
+    ranked_indices.sort_by_key(|&i| (outline_priority_tier(&symbols[i]), i));
+
+    let worst_omission = format!(
+        "... (omitted={} symbols due to budget={max_bytes})",
+        symbols.len()
+    );
+    let reserved = header.len() + 1 + worst_omission.len() + 1 + unfold_hint.len();
+    let mut used = reserved;
+    let mut selected: Vec<usize> = Vec::new();
+
+    for idx in ranked_indices {
+        let line_cost = 1 + rendered[idx].len();
+        if used.saturating_add(line_cost) <= max_bytes {
+            used += line_cost;
+            selected.push(idx);
+        }
+    }
+
+    // Restore original source order for readability.
+    selected.sort_unstable();
+    let omitted = symbols.len().saturating_sub(selected.len());
+
+    let mut lines = Vec::with_capacity(selected.len() + 3);
+    lines.push(header);
+    for idx in selected {
+        lines.push(rendered[idx].clone());
+    }
+    lines.push(format!(
+        "... (omitted={omitted} symbols due to budget={max_bytes})"
+    ));
+    lines.push(unfold_hint);
+    lines.join("\n")
+}
+
+fn normalize_sym_query(raw: &str) -> String {
+    raw.replace('.', "::")
+}
+
+fn resolve_symbol_block(
+    canonical_file: &Path,
+    display_path: &str,
+    orig_lines: &[String],
+    query: &str,
+    cached_symbols: &mut Option<Vec<ExtractedSymbol>>,
+) -> RebarResult<(usize, usize)> {
+    let symbols = cached_symbols.get_or_insert_with(|| {
+        match extract_file_symbols(canonical_file, orig_lines) {
+            FileSymbolsResult::Supported(syms) => syms,
+            FileSymbolsResult::Unsupported => Vec::new(),
+        }
+    });
+
+    let addressable: Vec<&ExtractedSymbol> = symbols.iter().filter(|s| s.sym_addressable).collect();
+    let norm_query = normalize_sym_query(query);
+
+    let exact_qualified: Vec<&ExtractedSymbol> = addressable
+        .iter()
+        .copied()
+        .filter(|s| normalize_sym_query(&s.qualified_name) == norm_query)
+        .collect();
+
+    let matches = if !exact_qualified.is_empty() {
+        exact_qualified
+    } else if !norm_query.contains("::") {
+        addressable
+            .iter()
+            .copied()
+            .filter(|s| s.name == norm_query)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    match matches.as_slice() {
+        [only] => Ok((only.block_start, only.block_end)),
+        [] => {
+            if addressable.is_empty() {
+                Err(RebarError::InvalidInput(format!(
+                    "Symbol '{query}' not found in '{display_path}' (no named symbols extracted). Use line anchors like PUT N*: or PUT N.=M:."
+                )))
+            } else {
+                let preview: Vec<&str> = addressable
+                    .iter()
+                    .map(|s| s.qualified_name.as_str())
+                    .take(MAX_AVAILABLE_SYMBOLS_HINT)
+                    .collect();
+                let more = if addressable.len() > MAX_AVAILABLE_SYMBOLS_HINT {
+                    format!(
+                        " (and {} more)",
+                        addressable.len() - MAX_AVAILABLE_SYMBOLS_HINT
+                    )
+                } else {
+                    String::new()
+                };
+                Err(RebarError::InvalidInput(format!(
+                    "Symbol '{query}' not found in '{display_path}'. Available symbols: {}{more}.",
+                    preview.join(", ")
+                )))
+            }
+        }
+        many => {
+            let candidates: Vec<String> = many
+                .iter()
+                .map(|s| format!("{} (L{}-L{})", s.qualified_name, s.block_start, s.block_end))
+                .collect();
+            let first = many[0];
+            Err(RebarError::InvalidInput(format!(
+                "Ambiguous symbol '{query}' in {display_path}; candidates: {}. Use a qualified name (sym:{}) or line anchor (PUT {}*:).",
+                candidates.join(", "),
+                first.qualified_name,
+                first.block_start
+            )))
+        }
+    }
 }
 
 // ============================================================================
@@ -1754,7 +4092,9 @@ fn format_modified_section(
 ) -> String {
     let mut out = Vec::new();
     if let Some(old_path) = moved_from {
-        out.push(format!("[{display_path}#{new_tag}] (moved from {old_path})"));
+        out.push(format!(
+            "[{display_path}#{new_tag}] (moved from {old_path})"
+        ));
     } else {
         out.push(format!("[{display_path}#{new_tag}]"));
     }
@@ -1950,6 +4290,7 @@ pub async fn run_edit_detailed(
         let mut spans: Vec<ReplaceSpan> = Vec::new();
         let mut inserts: Vec<GapInsert> = Vec::new();
         let mut cut_notes: Vec<String> = Vec::new();
+        let mut cached_symbols: Option<Vec<ExtractedSymbol>> = None;
         let mut has_rem = false;
         let mut has_put = false;
         let mut move_dest: Option<PathBuf> = None;
@@ -2005,6 +4346,13 @@ pub async fn run_edit_detailed(
                             let e = resolve_structural_block(&canonical_file, orig_lines, s)?;
                             (s, e)
                         }
+                        CutTarget::Symbol(sym) => resolve_symbol_block(
+                            &canonical_file,
+                            &display_path,
+                            orig_lines,
+                            &sym,
+                            &mut cached_symbols,
+                        )?,
                     };
                     ensure_lines_seen(&snap, &display_path, start, end)?;
                     let captured = orig_lines[start - 1..end].join("\n");
@@ -2031,6 +4379,7 @@ pub async fn run_edit_detailed(
                         op_order,
                         &mut spans,
                         &mut inserts,
+                        &mut cached_symbols,
                     )?;
                 }
                 EditOp::PutRegister { target, register } => {
@@ -2052,6 +4401,7 @@ pub async fn run_edit_detailed(
                         op_order,
                         &mut spans,
                         &mut inserts,
+                        &mut cached_symbols,
                     )?;
                 }
             }
@@ -2171,6 +4521,7 @@ pub async fn run_edit_detailed(
                     line_ending,
                     trailing_newline,
                     seen_lines: new_seen_lines,
+                    seen_empty: new_lines.is_empty(),
                 };
 
                 if let Some(dest_path) = move_dest {
@@ -2179,7 +4530,8 @@ pub async fn run_edit_detailed(
                         .map(|c| c == canonical_src)
                         .unwrap_or(false);
                     if is_same {
-                        if let Err(err) = tokio::fs::write(&canonical_src, rendered.as_bytes()).await
+                        if let Err(err) =
+                            tokio::fs::write(&canonical_src, rendered.as_bytes()).await
                         {
                             let _ = tokio::fs::write(&canonical_src, &original_bytes).await;
                             rollback_mutations(rollback_log).await;
@@ -2337,6 +4689,7 @@ fn plan_put_op(
     op_order: usize,
     spans: &mut Vec<ReplaceSpan>,
     inserts: &mut Vec<GapInsert>,
+    cached_symbols: &mut Option<Vec<ExtractedSymbol>>,
 ) -> RebarResult<()> {
     let total = orig_lines.len();
     match target {
@@ -2355,6 +4708,21 @@ fn plan_put_op(
         }
         PutTarget::Block(start) => {
             let end = resolve_structural_block(canonical_file, orig_lines, start)?;
+            ensure_lines_seen(snap, display_path, start, end)?;
+            spans.push(ReplaceSpan {
+                start,
+                end,
+                replacement: body,
+            });
+        }
+        PutTarget::Symbol(sym) => {
+            let (start, end) = resolve_symbol_block(
+                canonical_file,
+                display_path,
+                orig_lines,
+                &sym,
+                cached_symbols,
+            )?;
             ensure_lines_seen(snap, display_path, start, end)?;
             spans.push(ReplaceSpan {
                 start,
@@ -2432,6 +4800,36 @@ fn plan_put_op(
         PutTarget::BeforeBlock(start) => {
             ensure_lines_seen(snap, display_path, start, start)?;
             let _end = resolve_structural_block(canonical_file, orig_lines, start)?;
+            inserts.push(GapInsert {
+                gap: start - 1,
+                op_order,
+                lines: body,
+            });
+        }
+        PutTarget::AfterSymbol(sym) => {
+            let (start, end) = resolve_symbol_block(
+                canonical_file,
+                display_path,
+                orig_lines,
+                &sym,
+                cached_symbols,
+            )?;
+            ensure_lines_seen(snap, display_path, start, start)?;
+            inserts.push(GapInsert {
+                gap: end,
+                op_order,
+                lines: body,
+            });
+        }
+        PutTarget::BeforeSymbol(sym) => {
+            let (start, _end) = resolve_symbol_block(
+                canonical_file,
+                display_path,
+                orig_lines,
+                &sym,
+                cached_symbols,
+            )?;
+            ensure_lines_seen(snap, display_path, start, start)?;
             inserts.push(GapInsert {
                 gap: start - 1,
                 op_order,
@@ -2532,21 +4930,30 @@ mod tests {
         let out = read_ok(dir.path(), &store, "sample.txt:8-").await;
         assert_eq!(out, format!("{header}\n8:line 8\n9:line 9\n10:line 10"));
 
-        // Tail :-3
-        let out = read_ok(dir.path(), &store, "sample.txt:-3").await;
+        // Tail :-3 covers lines 8-10, already read above by :8-, so session dedup triggers.
+        let dedup = read_ok(dir.path(), &store, "sample.txt:-3").await;
+        assert_eq!(
+            dedup,
+            format!(
+                "{header} lines 8-10 unchanged since earlier read in this session (pass \"sample.txt:8-10:full\" or \":raw\" to re-emit)."
+            )
+        );
+        // :full bypasses dedup and re-emits full lines 8-10.
+        let out = read_ok(dir.path(), &store, "sample.txt:-3:full").await;
         assert_eq!(out, format!("{header}\n8:line 8\n9:line 9\n10:line 10"));
 
-        // Multi-range :1-2,9-10
+        // Multi-range :1-2,9-10 (line 1 was unseen so full range is emitted)
         let out = read_ok(dir.path(), &store, "sample.txt:1-2,9-10").await;
         assert_eq!(
             out,
             format!("{header}\n1:line 1\n2:line 2\n...\n9:line 9\n10:line 10")
         );
 
-        // Explicit offset & limit emits truncation note
+        // Explicit offset & limit emits truncation note + exact next-range continuation hint.
+        let trunc_store = EditStore::new();
         let limited = run_read(
             dir.path(),
-            &store,
+            &trunc_store,
             ReadArgs {
                 path: "sample.txt".to_string(),
                 offset: Some(2),
@@ -2559,7 +4966,7 @@ mod tests {
         .plain_text();
         assert!(limited.contains("2:line 2\n3:line 3\n4:line 4"));
         assert!(limited.contains("6 more lines"));
-
+        assert!(limited.contains("Next: snapshot_read(path: \"sample.txt:5-7\")"));
         // Raw variants: path:1-3:raw, path:raw:1-3, path:raw
         let raw1 = read_ok(dir.path(), &store, "sample.txt:1-3:raw").await;
         assert_eq!(raw1, "line 1\nline 2\nline 3");
@@ -2593,9 +5000,7 @@ mod tests {
         let read_out = read_ok(dir.path(), &store, "lines.txt:1-3").await;
         let header = extract_header(&read_out);
 
-        let patch = format!(
-            "{header}\nPUT <1:\n+header\n+\nPUT 2.=2:\n+bravo\nPUT >$:\n+footer"
-        );
+        let patch = format!("{header}\nPUT <1:\n+header\n+\nPUT 2.=2:\n+bravo\nPUT >$:\n+footer");
         let edit_out = edit_ok(dir.path(), &store, &patch).await;
         let new_header = extract_header(&edit_out);
         assert!(new_header.starts_with("[lines.txt#"));
@@ -2712,7 +5117,7 @@ mod tests {
         );
 
         // Single-line non-block must be rejected cleanly.
-        let ts_header2 = extract_header(&read_ok(dir.path(), &store, "greeter.ts").await);
+        let ts_header2 = extract_header(&read_ok(dir.path(), &store, "greeter.ts:full").await);
         let err = edit_err(
             dir.path(),
             &store,
@@ -2756,7 +5161,9 @@ mod tests {
 
         // Register @fn survives across calls into a third file, and anonymous CUT/PUT works.
         let src_c = dir.path().join("c.ts");
-        tokio::fs::write(&src_c, "// top\n// bottom\n").await.unwrap();
+        tokio::fs::write(&src_c, "// top\n// bottom\n")
+            .await
+            .unwrap();
         let tag_c = extract_header(&read_ok(dir.path(), &store, "c.ts").await);
         edit_ok(
             dir.path(),
@@ -2806,9 +5213,12 @@ mod tests {
         tokio::fs::write(&file1, "export const a = 1;\n")
             .await
             .unwrap();
-        tokio::fs::write(&file2, "export function count(n: number) { return n + 1; }\n")
-            .await
-            .unwrap();
+        tokio::fs::write(
+            &file2,
+            "export function count(n: number) { return n + 1; }\n",
+        )
+        .await
+        .unwrap();
 
         let store = EditStore::new();
         let tag1 = extract_header(&read_ok(dir.path(), &store, "first.ts:1").await);
@@ -2847,12 +5257,7 @@ mod tests {
         // Only read lines 1-2; lines 3-5 are unseen.
         let tag = extract_header(&read_ok(dir.path(), &store, "doc.txt:1-2").await);
 
-        let unseen_err = edit_err(
-            dir.path(),
-            &store,
-            &format!("{tag}\nPUT 4.=4:\n+edited"),
-        )
-        .await;
+        let unseen_err = edit_err(dir.path(), &store, &format!("{tag}\nPUT 4.=4:\n+edited")).await;
         assert!(unseen_err.to_string().contains("unseen"));
         assert_eq!(tokio::fs::read_to_string(&file).await.unwrap(), original);
 
@@ -2980,11 +5385,20 @@ mod tests {
         assert!(matches!(err, RebarError::Io(_)));
 
         // Section 1 must be rolled back on disk, Section 2 untouched, and store still accepts tag_a.
-        assert_eq!(tokio::fs::read_to_string(&file_a).await.unwrap(), "orig a\n");
-        assert_eq!(tokio::fs::read_to_string(&file_b).await.unwrap(), "orig b\n");
+        assert_eq!(
+            tokio::fs::read_to_string(&file_a).await.unwrap(),
+            "orig a\n"
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(&file_b).await.unwrap(),
+            "orig b\n"
+        );
 
         edit_ok(dir.path(), &store, &format!("{tag_a}\nPUT 1.=1:\n+final a")).await;
-        assert_eq!(tokio::fs::read_to_string(&file_a).await.unwrap(), "final a\n");
+        assert_eq!(
+            tokio::fs::read_to_string(&file_a).await.unwrap(),
+            "final a\n"
+        );
     }
 
     #[tokio::test]
@@ -3148,5 +5562,733 @@ mod tests {
         let parsed_true: EditArgs =
             serde_json::from_str(r#"{"input":"[a#0000]\nREM","diagnostics":true}"#).unwrap();
         assert!(parsed_true.diagnostics);
+    }
+
+    async fn read_err(cwd: &Path, store: &EditStore, path: &str) -> RebarError {
+        run_read(
+            cwd,
+            store,
+            ReadArgs {
+                path: path.to_string(),
+                offset: None,
+                limit: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("run_read should fail")
+    }
+
+    #[tokio::test]
+    async fn outline_rust_typescript_python_go_markdown_and_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EditStore::new();
+
+        // 1. Rust: inner attribute, attributed struct, enum, trait, inherent & trait impls, mod, type/const/static/macro.
+        let rs_src = [
+            "#![allow(dead_code)]",
+            "",
+            "#[derive(Debug)]",
+            "pub struct Foo {",
+            "    val: i32,",
+            "}",
+            "",
+            "pub enum Mode {",
+            "    Fast,",
+            "    Safe,",
+            "}",
+            "",
+            "pub trait Runner {",
+            "    fn run(&self) -> i32;",
+            "}",
+            "",
+            "impl Foo {",
+            "    pub async fn bar(&self, x: usize) -> usize {",
+            "        x + 1",
+            "    }",
+            "}",
+            "",
+            "impl Runner for Foo {",
+            "    fn run(&self) -> i32 {",
+            "        self.val",
+            "    }",
+            "}",
+            "",
+            "mod inner {",
+            "    pub fn x() -> i32 {",
+            "        42",
+            "    }",
+            "}",
+            "",
+            "pub type Alias = Foo;",
+            "pub const LIMIT: usize = 10;",
+            "static COUNTER: usize = 0;",
+            "macro_rules! ping {",
+            "    () => { 1 };",
+            "}",
+            "",
+        ]
+        .join("\n");
+        tokio::fs::write(dir.path().join("lib.rs"), &rs_src)
+            .await
+            .unwrap();
+
+        let rs_out = read_ok(dir.path(), &store, "lib.rs:outline").await;
+        assert!(
+            rs_out.contains("(outline:") && rs_out.contains("40 total lines)"),
+            "unexpected rust outline:\n{rs_out}"
+        );
+        // Attributed struct starts at line 3 (`#[derive(Debug)]`), NOT line 1 (`#![allow(dead_code)]`),
+        // and displays `pub struct Foo {` as its signature.
+        assert!(
+            rs_out.contains("L3-L6 (4 lines) [struct] Foo — pub struct Foo {"),
+            "missing attributed struct in outline:\n{rs_out}"
+        );
+        assert!(rs_out.contains("[enum] Mode"), "{rs_out}");
+        assert!(rs_out.contains("[trait] Runner"), "{rs_out}");
+        assert!(rs_out.contains("[fn] Runner::run"), "{rs_out}");
+        assert!(
+            rs_out.contains("[fn] Foo::bar — pub async fn bar(&self, x: usize) -> usize {"),
+            "{rs_out}"
+        );
+        assert!(rs_out.contains("[fn] Foo::run"), "{rs_out}");
+        assert!(rs_out.contains("[mod] inner"), "{rs_out}");
+        assert!(rs_out.contains("[fn] inner::x"), "{rs_out}");
+        assert!(rs_out.contains("[type] Alias"), "{rs_out}");
+        assert!(rs_out.contains("[const] LIMIT"), "{rs_out}");
+        assert!(rs_out.contains("[static] COUNTER"), "{rs_out}");
+        assert!(rs_out.contains("[macro] ping"), "{rs_out}");
+        assert!(
+            rs_out.contains("Read body: snapshot_read(path: \"lib.rs:3-6\")"),
+            "{rs_out}"
+        );
+
+        // Safety: `:outline` records the tag, but does NOT mark symbol bodies seen, so
+        // `block_edit` refuses overwriting unread lines and unfolding is NOT falsely deduplicated.
+        let rs_tag = rs_out
+            .split_whitespace()
+            .next()
+            .expect("outline must start with [path#TAG]");
+        let unseen = edit_err(
+            dir.path(),
+            &store,
+            &format!("{rs_tag}\nPUT sym:Foo:\n+pub struct Foo;"),
+        )
+        .await;
+        assert!(
+            unseen.to_string().contains("unseen"),
+            "outline must not mark unread body seen, got: {unseen}"
+        );
+        let unfold = read_ok(dir.path(), &store, "lib.rs:3-6").await;
+        assert!(unfold.contains("3:#[derive(Debug)]"));
+        assert!(unfold.contains("4:pub struct Foo {"));
+
+        // 2. TypeScript: exported declarations, class methods, arrow/function consts.
+        let ts_src = [
+            "export interface Config {",
+            "  port: number;",
+            "}",
+            "export type Id = string;",
+            "export enum Status { Ok, Err }",
+            "export class Service {",
+            "  run(x: number): number {",
+            "    return x * 2;",
+            "  }",
+            "}",
+            "export const compute = (n: number) => {",
+            "  return n + 1;",
+            "};",
+            "const localHelper = function() {",
+            "  return 0;",
+            "};",
+            "export const VERSION = 1;",
+            "",
+        ]
+        .join("\n");
+        tokio::fs::write(dir.path().join("service.ts"), &ts_src)
+            .await
+            .unwrap();
+        let ts_out = read_ok(dir.path(), &store, "service.ts:outline").await;
+        assert!(ts_out.contains("[interface] Config"), "{ts_out}");
+        assert!(ts_out.contains("[type] Id"), "{ts_out}");
+        assert!(ts_out.contains("[enum] Status"), "{ts_out}");
+        assert!(ts_out.contains("[class] Service"), "{ts_out}");
+        assert!(ts_out.contains("[method] Service::run"), "{ts_out}");
+        assert!(ts_out.contains("[fn] compute"), "{ts_out}");
+        assert!(ts_out.contains("[fn] localHelper"), "{ts_out}");
+        assert!(!ts_out.contains("VERSION"), "{ts_out}");
+
+        // 3. Python: class + method + decorated function (single entry covering decorator).
+        let py_src = [
+            "class Calc:",
+            "    def add(self, a, b):",
+            "        return a + b",
+            "",
+            "@cache",
+            "def double(x):",
+            "    return x * 2",
+            "",
+        ]
+        .join("\n");
+        tokio::fs::write(dir.path().join("app.py"), &py_src)
+            .await
+            .unwrap();
+        let py_out = read_ok(dir.path(), &store, "app.py:outline").await;
+        assert!(
+            py_out.contains("(outline: 3 symbols, 7 total lines)"),
+            "{py_out}"
+        );
+        assert!(py_out.contains("[class] Calc"), "{py_out}");
+        assert!(py_out.contains("[method] Calc::add"), "{py_out}");
+        assert!(
+            py_out.contains("L5-L7 (3 lines) [fn] double — def double(x):"),
+            "{py_out}"
+        );
+
+        // 4. Go: struct, interface, function, method with pointer receiver.
+        let go_src = [
+            "package main",
+            "",
+            "type Server struct {",
+            "    Port int",
+            "}",
+            "",
+            "func NewServer() *Server {",
+            "    return &Server{Port: 8080}",
+            "}",
+            "",
+            "func (s *Server) Start() error {",
+            "    return nil",
+            "}",
+            "",
+        ]
+        .join("\n");
+        tokio::fs::write(dir.path().join("server.go"), &go_src)
+            .await
+            .unwrap();
+        let go_out = read_ok(dir.path(), &store, "server.go:outline").await;
+        assert!(go_out.contains("[struct] Server"), "{go_out}");
+        assert!(go_out.contains("[fn] NewServer"), "{go_out}");
+        assert!(go_out.contains("[method] Server::Start"), "{go_out}");
+
+        // 5. Markdown: ATX headings with fence awareness.
+        let md_src = "# Guide\nintro\n## Install\n```sh\n# ignored\necho hi\n```\n### macOS\nbrew\n## Usage\nrun\n";
+        tokio::fs::write(dir.path().join("README.md"), md_src)
+            .await
+            .unwrap();
+        let md_out = read_ok(dir.path(), &store, "README.md:outline").await;
+        assert!(
+            md_out.contains("(outline: 4 symbols, 11 total lines)"),
+            "{md_out}"
+        );
+        assert!(md_out.contains("[h1] Guide"), "{md_out}");
+        assert!(md_out.contains("[h2] Guide::Install"), "{md_out}");
+        assert!(md_out.contains("[h3] Guide::Install::macOS"), "{md_out}");
+        assert!(md_out.contains("[h2] Guide::Usage"), "{md_out}");
+        assert!(!md_out.contains("ignored"), "{md_out}");
+
+        // 6. Unsupported plain-text fallback.
+        tokio::fs::write(dir.path().join("notes.txt"), "one\ntwo\nthree\n")
+            .await
+            .unwrap();
+        let txt_out = read_ok(dir.path(), &store, "notes.txt:outline").await;
+        assert!(txt_out.contains("outline unavailable: unsupported language, 3 total lines"));
+        assert!(txt_out.contains("snapshot_read(path: \"notes.txt:1-3\")"));
+
+        // 7. Conflicting and invalid selector combinations fail cleanly with InvalidInput.
+        for bad in [
+            "lib.rs:outline:raw",
+            "lib.rs:raw:outline",
+            "lib.rs:outline:full",
+            "lib.rs:1-5:outline",
+            "lib.rs:outline:1-5",
+            "lib.rs:1-5:outline:budget=1000",
+            "lib.rs:budget=1000",
+            "lib.rs:outline:budget=100",
+            "lib.rs:outline:budget=abc",
+            "lib.rs:raw:full",
+        ] {
+            let err = read_err(dir.path(), &store, bad).await;
+            assert!(
+                matches!(err, RebarError::InvalidInput(_)),
+                "expected InvalidInput for '{bad}', got: {err:?}"
+            );
+        }
+        let offset_err = run_read(
+            dir.path(),
+            &store,
+            ReadArgs {
+                path: "lib.rs:outline".to_string(),
+                offset: Some(1),
+                limit: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("outline with offset must fail");
+        assert!(matches!(offset_err, RebarError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn outline_budget_prioritizes_public_toplevel_and_discloses_omitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut src = String::new();
+        src.push_str("pub struct PublicApi {\n    value: usize,\n}\n\n");
+        src.push_str("pub fn primary_entry(x: usize) -> usize {\n    x + 1\n}\n\n");
+        src.push_str("impl PublicApi {\n");
+        for i in 0..20 {
+            src.push_str(&format!(
+                "    fn internal_helper_{i}(&self, arg_value: usize) -> usize {{\n        self.value + arg_value + {i}\n    }}\n"
+            ));
+        }
+        src.push_str("}\n");
+        tokio::fs::write(dir.path().join("big.rs"), &src)
+            .await
+            .unwrap();
+
+        let store = EditStore::new();
+        let full_outline = read_ok(dir.path(), &store, "big.rs:outline").await;
+        assert!(full_outline.len() > 1000, "full outline should be > 1KB");
+
+        let budgeted = read_ok(dir.path(), &store, "big.rs:outline:budget=420").await;
+        assert!(
+            budgeted.len() <= 420,
+            "budgeted outline ({} bytes) exceeded budget=420:\n{budgeted}",
+            budgeted.len()
+        );
+        assert!(
+            budgeted.contains("[struct] PublicApi"),
+            "top-level pub struct must be prioritized:\n{budgeted}"
+        );
+        assert!(
+            budgeted.contains("[fn] primary_entry"),
+            "top-level pub fn must be prioritized:\n{budgeted}"
+        );
+        assert!(
+            budgeted.contains("omitted=") && budgeted.contains("symbols due to budget=420)"),
+            "must honestly disclose omitted count:\n{budgeted}"
+        );
+        assert!(budgeted.contains("Read body: snapshot_read(path: \"big.rs:"));
+    }
+
+    #[tokio::test]
+    async fn session_dedup_full_raw_disk_change_new_range_and_empty_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sample.rs");
+        let lines: String = (1..=20).map(|i| format!("// line {i}\n")).collect();
+        tokio::fs::write(&file, &lines).await.unwrap();
+
+        let store = EditStore::new();
+
+        // 1. First read emits full content.
+        let first = read_ok(dir.path(), &store, "sample.rs:1-10").await;
+        let header = extract_header(&first);
+        assert!(first.contains("1:// line 1"));
+        assert!(first.contains("10:// line 10"));
+
+        // 2. Repeat read of identical or subset unchanged range returns compact 1-line dedup stub.
+        let repeat = read_ok(dir.path(), &store, "sample.rs:1-10").await;
+        assert_eq!(
+            repeat,
+            format!(
+                "{header} lines 1-10 unchanged since earlier read in this session (pass \"sample.rs:1-10:full\" or \":raw\" to re-emit)."
+            )
+        );
+        let subset = read_ok(dir.path(), &store, "sample.rs:3-5").await;
+        assert_eq!(
+            subset,
+            format!(
+                "{header} lines 3-5 unchanged since earlier read in this session (pass \"sample.rs:3-5:full\" or \":raw\" to re-emit)."
+            )
+        );
+
+        // 3. `:full` forces full re-emission.
+        let forced = read_ok(dir.path(), &store, "sample.rs:1-10:full").await;
+        assert_eq!(forced, first);
+
+        // 4. `:raw` bypasses dedup and omits headers/line numbers.
+        let raw = read_ok(dir.path(), &store, "sample.rs:1-3:raw").await;
+        assert_eq!(raw, "// line 1\n// line 2\n// line 3");
+
+        // 5. Reading a range containing unseen lines (1-20 after 1-10) emits the full requested range.
+        let expanded = read_ok(dir.path(), &store, "sample.rs:1-20").await;
+        assert!(expanded.contains("1:// line 1"));
+        assert!(expanded.contains("20:// line 20"));
+        // Multi-range repeat after all lines are seen deduplicates cleanly.
+        let multi_dedup = read_ok(dir.path(), &store, "sample.rs:1-2,19-20").await;
+        assert_eq!(
+            multi_dedup,
+            format!(
+                "{header} lines 1-2,19-20 unchanged since earlier read in this session (pass \"sample.rs:1-2,19-20:full\" or \":raw\" to re-emit)."
+            )
+        );
+
+        // 6. Modifying file on disk invalidates dedup and emits a fresh tag + content.
+        let modified: String = (1..=20).map(|i| format!("// updated {i}\n")).collect();
+        tokio::fs::write(&file, &modified).await.unwrap();
+        let fresh = read_ok(dir.path(), &store, "sample.rs:1-5").await;
+        let new_header = extract_header(&fresh);
+        assert_ne!(new_header, header);
+        assert!(fresh.contains("1:// updated 1"));
+        assert!(fresh.contains("5:// updated 5"));
+
+        // 7. Empty file dedup: `:outline` does not trigger dedup on first read, second read deduplicates, `:full` re-emits.
+        let empty_file = dir.path().join("empty.txt");
+        tokio::fs::write(&empty_file, "").await.unwrap();
+        let _ = read_ok(dir.path(), &store, "empty.txt:outline").await;
+        let empty_first = read_ok(dir.path(), &store, "empty.txt").await;
+        let empty_header = extract_header(&empty_first);
+        assert_eq!(empty_first, empty_header);
+        let empty_second = read_ok(dir.path(), &store, "empty.txt").await;
+        assert_eq!(
+            empty_second,
+            format!(
+                "{empty_header} (empty file, unchanged since earlier read in this session; pass \"empty.txt:full\" to re-emit)."
+            )
+        );
+        let empty_full = read_ok(dir.path(), &store, "empty.txt:full").await;
+        assert_eq!(empty_full, empty_header);
+    }
+
+    #[tokio::test]
+    async fn block_edit_sym_put_cut_insert_qualified_dot_attributes_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EditStore::new();
+
+        // 1. Rust: attributed struct, impl methods, ambiguous unqualified name, insert before/after, cut/paste register.
+        let rs_path = dir.path().join("lib.rs");
+        let rs_initial = [
+            "#[derive(Debug)]",
+            "pub struct Item {",
+            "    id: u32,",
+            "}",
+            "",
+            "impl Item {",
+            "    pub fn new(id: u32) -> Self {",
+            "        Self { id }",
+            "    }",
+            "",
+            "    pub fn get(&self) -> u32 {",
+            "        self.id",
+            "    }",
+            "}",
+            "",
+            "pub struct Other;",
+            "",
+            "impl Other {",
+            "    pub fn new() -> Self {",
+            "        Self",
+            "    }",
+            "}",
+            "",
+        ]
+        .join("\n");
+        tokio::fs::write(&rs_path, &rs_initial).await.unwrap();
+        let rs_tag = extract_header(&read_ok(dir.path(), &store, "lib.rs").await);
+
+        // Ambiguous unqualified `new` must list both qualified candidates with 1-based line ranges.
+        let ambig = edit_err(
+            dir.path(),
+            &store,
+            &format!("{rs_tag}\nPUT sym:new:\n+    pub fn new() -> Self {{ Self }}"),
+        )
+        .await;
+        let ambig_msg = ambig.to_string();
+        assert!(ambig_msg.contains("Ambiguous symbol 'new'"), "{ambig_msg}");
+        assert!(ambig_msg.contains("Item::new (L7-L9)"), "{ambig_msg}");
+        assert!(ambig_msg.contains("Other::new (L19-L21)"), "{ambig_msg}");
+        assert!(ambig_msg.contains("sym:Item::new"), "{ambig_msg}");
+
+        // Missing symbol error must name the missing symbol and list available symbols.
+        let missing = edit_err(
+            dir.path(),
+            &store,
+            &format!("{rs_tag}\nPUT sym:missing_fn:\n+fn x() {{}}"),
+        )
+        .await;
+        let missing_msg = missing.to_string();
+        assert!(missing_msg.contains("missing_fn"), "{missing_msg}");
+        assert!(missing_msg.contains("Available symbols:"), "{missing_msg}");
+        assert!(missing_msg.contains("Item::new"), "{missing_msg}");
+
+        // Replace attributed struct via `PUT sym:Item:` (must include `#[derive(Debug)]` and not clash with `impl Item`),
+        // replace method using `.` normalization (`PUT sym:Item.get:`),
+        // insert after `Item::new` (`PUT >sym:Item::new:`), and insert before `Other::new` (`PUT <sym:Other::new:`).
+        let edit1_out = edit_ok(
+            dir.path(),
+            &store,
+            &format!(
+                "{rs_tag}\nPUT sym:Item:\n+#[derive(Debug, Clone)]\n+pub struct Item {{\n+    pub id: u64,\n+}}\nPUT >sym:Item::new:\n+    pub fn zero() -> Self {{\n+        Self {{ id: 0 }}\n+    }}\nPUT sym:Item.get:\n+    pub fn get(&self) -> u64 {{\n+        self.id\n+    }}\nPUT <sym:Other::new:\n+    // constructor"
+            ),
+        )
+        .await;
+        let rs_tag2 = extract_header(&edit1_out);
+        let after1 = tokio::fs::read_to_string(&rs_path).await.unwrap();
+        assert!(
+            after1.starts_with("#[derive(Debug, Clone)]\npub struct Item {\n    pub id: u64,\n}")
+        );
+        assert!(after1.contains("pub fn zero() -> Self {"));
+        assert!(after1.contains("pub fn get(&self) -> u64 {"));
+        assert!(after1.contains("    // constructor\n    pub fn new() -> Self {"));
+
+        // CUT sym:Item::zero @moved and paste after Other::new via register.
+        edit_ok(
+            dir.path(),
+            &store,
+            &format!("{rs_tag2}\nCUT sym:Item::zero @moved\nPUT >sym:Other::new @moved"),
+        )
+        .await;
+        let after2 = tokio::fs::read_to_string(&rs_path).await.unwrap();
+        assert!(
+            after2.contains(
+                "    pub fn new() -> Self {\n        Self\n    }\n    pub fn zero() -> Self {"
+            ),
+            "CUT/PUT register via sym: failed:\n{after2}"
+        );
+        assert_eq!(after2.matches("pub fn zero()").count(), 1);
+
+        // 2. Python: `@cache` decorator is replaced with `PUT sym:double:`, and `.` works for `Service.run`.
+        let py_path = dir.path().join("app.py");
+        tokio::fs::write(
+            &py_path,
+            "@cache\ndef double(x):\n    return x * 2\n\nclass Service:\n    def run(self):\n        return 1\n",
+        )
+        .await
+        .unwrap();
+        let py_tag = extract_header(&read_ok(dir.path(), &store, "app.py").await);
+        edit_ok(
+            dir.path(),
+            &store,
+            &format!(
+                "{py_tag}\nPUT sym:double:\n+@lru_cache\n+def double(x):\n+    return x + x\nPUT sym:Service.run:\n+    def run(self):\n+        return 2"
+            ),
+        )
+        .await;
+        assert_eq!(
+            tokio::fs::read_to_string(&py_path).await.unwrap(),
+            "@lru_cache\ndef double(x):\n    return x + x\n\nclass Service:\n    def run(self):\n        return 2\n"
+        );
+
+        // 3. TypeScript: class method + exported arrow const cut/paste.
+        let ts_path = dir.path().join("mod.ts");
+        tokio::fs::write(
+            &ts_path,
+            "export class Api {\n  fetch() {\n    return 1;\n  }\n}\n\nexport const compute = (n: number) => {\n  return n + 1;\n};\n",
+        )
+        .await
+        .unwrap();
+        let ts_tag = extract_header(&read_ok(dir.path(), &store, "mod.ts").await);
+        edit_ok(
+            dir.path(),
+            &store,
+            &format!(
+                "{ts_tag}\nPUT sym:Api::fetch:\n+  fetch() {{\n+    return 42;\n+  }}\nPUT sym:compute:\n+export const compute = (n: number) => n * 10;"
+            ),
+        )
+        .await;
+        assert_eq!(
+            tokio::fs::read_to_string(&ts_path).await.unwrap(),
+            "export class Api {\n  fetch() {\n    return 42;\n  }\n}\n\nexport const compute = (n: number) => n * 10;\n"
+        );
+
+        // 4. Markdown: `PUT sym:Install:` replaces section cleanly.
+        let md_path = dir.path().join("doc.md");
+        tokio::fs::write(
+            &md_path,
+            "# Guide\nintro\n## Install\nold step\n## Usage\nrun it\n",
+        )
+        .await
+        .unwrap();
+        let md_tag = extract_header(&read_ok(dir.path(), &store, "doc.md").await);
+        edit_ok(
+            dir.path(),
+            &store,
+            &format!("{md_tag}\nPUT sym:Install:\n+## Install\n+cargo install rebar-mcp"),
+        )
+        .await;
+        assert_eq!(
+            tokio::fs::read_to_string(&md_path).await.unwrap(),
+            "# Guide\nintro\n## Install\ncargo install rebar-mcp\n## Usage\nrun it\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn truncated_snapshot_read_emits_exact_next_range_continuation_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EditStore::new();
+
+        // 1000-line file truncated at DEFAULT_READ_LIMIT (800) clamps next range to 801-1000.
+        let content_1000: String = (1..=1000).map(|i| format!("line {i}\n")).collect();
+        tokio::fs::write(dir.path().join("big.txt"), &content_1000)
+            .await
+            .unwrap();
+        let out = read_ok(dir.path(), &store, "big.txt").await;
+        assert!(out.contains("200 more lines; showing 1-800 of 1000"));
+        assert!(
+            out.contains("Next: snapshot_read(path: \"big.txt:801-1000\")"),
+            "missing exact next-range hint:\n{}",
+            out.lines().rev().take(4).collect::<Vec<_>>().join("\n")
+        );
+
+        // Follow-up using the exact hinted range works and reads lines 801-1000.
+        let next = read_ok(dir.path(), &store, "big.txt:801-1000").await;
+        assert!(next.contains("801:line 801"));
+        assert!(next.contains("1000:line 1000"));
+
+        // 2000-line file hints 801-1600.
+        let content_2000: String = (1..=2000).map(|i| format!("row {i}\n")).collect();
+        tokio::fs::write(dir.path().join("huge.txt"), &content_2000)
+            .await
+            .unwrap();
+        let out_huge = read_ok(dir.path(), &store, "huge.txt").await;
+        assert!(out_huge.contains("Next: snapshot_read(path: \"huge.txt:801-1600\")"));
+
+        // Explicit offset & limit emits exact next window.
+        let custom_store = EditStore::new();
+        let out_custom = run_read(
+            dir.path(),
+            &custom_store,
+            ReadArgs {
+                path: "big.txt".to_string(),
+                offset: Some(10),
+                limit: Some(25),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .plain_text();
+        assert!(out_custom.contains("Next: snapshot_read(path: \"big.txt:35-59\")"));
+    }
+
+    #[tokio::test]
+    async fn outline_and_sym_additional_languages_and_register_edge_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EditStore::new();
+
+        // C++: namespace, class, method, standalone fn
+        tokio::fs::write(
+            dir.path().join("demo.cpp"),
+            "namespace net {\nclass Client {\npublic:\n    int send(int x) {\n        return x;\n    }\n};\n}\nint top_fn() {\n    return 0;\n}\n",
+        )
+        .await
+        .unwrap();
+        let cpp_out = read_ok(dir.path(), &store, "demo.cpp:outline").await;
+        assert!(cpp_out.contains("[mod] net"), "{cpp_out}");
+        assert!(cpp_out.contains("[class] net::Client"), "{cpp_out}");
+        assert!(cpp_out.contains("net::Client::send"), "{cpp_out}");
+        assert!(cpp_out.contains("[fn] top_fn"), "{cpp_out}");
+
+        // Java: class + annotated method (signature line skips `@Override`, block includes it)
+        tokio::fs::write(
+            dir.path().join("Service.java"),
+            "public class Service {\n    @Override\n    public int run(int x) {\n        return x + 1;\n    }\n}\n",
+        )
+        .await
+        .unwrap();
+        let java_out = read_ok(dir.path(), &store, "Service.java:outline").await;
+        assert!(java_out.contains("[class] Service"), "{java_out}");
+        assert!(
+            java_out.contains("L2-L5 (4 lines) [method] Service::run — public int run(int x) {"),
+            "{java_out}"
+        );
+
+        // C#: namespace + class + method
+        tokio::fs::write(
+            dir.path().join("Worker.cs"),
+            "namespace App {\n    public class Worker {\n        public void Execute() {\n        }\n    }\n}\n",
+        )
+        .await
+        .unwrap();
+        let cs_out = read_ok(dir.path(), &store, "Worker.cs:outline").await;
+        assert!(cs_out.contains("[mod] App"), "{cs_out}");
+        assert!(cs_out.contains("[class] App::Worker"), "{cs_out}");
+        assert!(cs_out.contains("[method] App::Worker::Execute"), "{cs_out}");
+
+        // Ruby: module + class + method
+        tokio::fs::write(
+            dir.path().join("greeter.rb"),
+            "module Core\n  class Greeter\n    def hello\n      'hi'\n    end\n  end\nend\n",
+        )
+        .await
+        .unwrap();
+        let rb_out = read_ok(dir.path(), &store, "greeter.rb:outline").await;
+        assert!(rb_out.contains("[mod] Core"), "{rb_out}");
+        assert!(rb_out.contains("[class] Core::Greeter"), "{rb_out}");
+        assert!(rb_out.contains("[method] Core::Greeter::hello"), "{rb_out}");
+
+        // Swift: struct + func
+        tokio::fs::write(
+            dir.path().join("point.swift"),
+            "public struct Point {\n    public func norm() -> Int {\n        return 0\n    }\n}\n",
+        )
+        .await
+        .unwrap();
+        let swift_out = read_ok(dir.path(), &store, "point.swift:outline").await;
+        assert!(swift_out.contains("[struct] Point"), "{swift_out}");
+        assert!(swift_out.contains("[method] Point::norm"), "{swift_out}");
+
+        // Kotlin: class + fun
+        tokio::fs::write(
+            dir.path().join("Engine.kt"),
+            "class Engine {\n    fun start(): Int {\n        return 1\n    }\n}\n",
+        )
+        .await
+        .unwrap();
+        let kt_out = read_ok(dir.path(), &store, "Engine.kt:outline").await;
+        assert!(kt_out.contains("[class] Engine"), "{kt_out}");
+        assert!(kt_out.contains("[method] Engine::start"), "{kt_out}");
+
+        // PHP: class + method + top-level function
+        tokio::fs::write(
+            dir.path().join("app.php"),
+            "<?php\nclass Router {\n    public function dispatch() {\n        return true;\n    }\n}\nfunction boot() {\n    return 1;\n}\n",
+        )
+        .await
+        .unwrap();
+        let php_out = read_ok(dir.path(), &store, "app.php:outline").await;
+        assert!(php_out.contains("[class] Router"), "{php_out}");
+        assert!(php_out.contains("[method] Router::dispatch"), "{php_out}");
+        assert!(php_out.contains("[fn] boot"), "{php_out}");
+
+        // Empty and comment-only supported source files.
+        tokio::fs::write(dir.path().join("empty.rs"), "")
+            .await
+            .unwrap();
+        let empty_rs = read_ok(dir.path(), &store, "empty.rs:outline").await;
+        assert!(
+            empty_rs.contains("(outline: 0 symbols, 0 total lines)"),
+            "{empty_rs}"
+        );
+        tokio::fs::write(dir.path().join("comments.rs"), "// just a comment\n")
+            .await
+            .unwrap();
+        let comments_rs = read_ok(dir.path(), &store, "comments.rs:outline").await;
+        assert!(
+            comments_rs.contains("(outline: 0 symbols, 1 total lines)"),
+            "{comments_rs}"
+        );
+
+        // Anonymous register CUT sym: + PUT sym: overwrite + PUT <sym: @reg + single-line sym edit.
+        let rs_path = dir.path().join("reg.rs");
+        tokio::fs::write(
+            &rs_path,
+            "pub const VERSION: usize = 1;\n\npub fn alpha() -> i32 {\n    1\n}\n\npub fn beta() -> i32 {\n    2\n}\n",
+        )
+        .await
+        .unwrap();
+        let tag = extract_header(&read_ok(dir.path(), &store, "reg.rs").await);
+        edit_ok(
+            dir.path(),
+            &store,
+            &format!(
+                "{tag}\nPUT sym:VERSION:\n+pub const VERSION: usize = 2;\nCUT sym:alpha\nPUT sym:beta"
+            ),
+        )
+        .await;
+        assert_eq!(
+            tokio::fs::read_to_string(&rs_path).await.unwrap(),
+            "pub const VERSION: usize = 2;\n\n\npub fn alpha() -> i32 {\n    1\n}\n"
+        );
     }
 }

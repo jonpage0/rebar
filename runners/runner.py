@@ -394,6 +394,7 @@ class _ToolBridge:
         id: Optional[Any] = None,
         *,
         query: Optional[str] = None,
+        regex: Optional[bool] = None,
         offset: Optional[int] = None,
         limit: Optional[int] = None,
     ) -> StoredResult:
@@ -408,6 +409,8 @@ class _ToolBridge:
             raise TypeError("result id must be a string, dict, or None")
         if query is not None:
             payload_args["query"] = query
+        if regex is not None:
+            payload_args["regex"] = regex
         if offset is not None:
             payload_args["offset"] = offset
         if limit is not None:
@@ -422,10 +425,11 @@ class _ToolBridge:
         self,
         *,
         query: Optional[str] = None,
+        regex: Optional[bool] = None,
         offset: Optional[int] = None,
         limit: Optional[int] = None,
     ) -> StoredResult:
-        return await self.result("latest", query=query, offset=offset, limit=limit)
+        return await self.result("latest", query=query, regex=regex, offset=offset, limit=limit)
 
     async def results(self) -> list[ResultSummary]:
         res = await self._worker.call_tool("results", {})

@@ -2,24 +2,30 @@
 //!
 //! Records committed multi-file mutations across `block_edit`, `ast_edit(apply: true)`,
 //! and `lsp_rename(apply: true)`, allowing safe reversal with SHA-256 conflict detection,
-//! `dry_run` preview, `force` override, and pre-undo state rollback if an I/O error
-//! occurs mid-apply.
+//! `dry_run` preview, `force` override, pre-undo state rollback if an I/O error occurs
+//! mid-apply, and optional durable disk persistence so `undo` survives server restarts
+//! and CLI recovery.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ffi::OsStr;
 use std::fmt::Write as _;
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::types::{RebarError, RebarResult};
 
 /// Maximum number of recorded transactions retained per workspace journal.
 const MAX_TRANSACTIONS: usize = 100;
+
+/// Maximum total bytes of deduplicated pre-edit blobs persisted on disk per workspace journal.
+const MAX_PERSISTED_BYTES: usize = 64 * 1024 * 1024;
 
 /// Compute the lowercase 64-character hexadecimal SHA-256 digest of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -29,6 +35,70 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{byte:02x}");
     }
     out
+}
+
+fn is_journal_disabled(value: &str) -> bool {
+    let normalized = value.trim();
+    normalized.eq_ignore_ascii_case("0")
+        || normalized.eq_ignore_ascii_case("false")
+        || normalized.eq_ignore_ascii_case("off")
+        || normalized.eq_ignore_ascii_case("no")
+}
+
+fn non_empty_os_path(value: Option<&OsStr>) -> Option<PathBuf> {
+    let raw = value?;
+    if raw.is_empty() || raw.to_str().is_some_and(|text| text.trim().is_empty()) {
+        return None;
+    }
+    Some(PathBuf::from(raw))
+}
+
+fn platform_default_journals_base() -> Option<PathBuf> {
+    dirs::data_local_dir()
+        .map(|d| d.join("rebar").join("journals"))
+        .or_else(|| {
+            dirs::home_dir().map(|h| {
+                h.join(".local")
+                    .join("share")
+                    .join("rebar")
+                    .join("journals")
+            })
+        })
+}
+
+fn resolve_journal_dir_with(
+    workspace_cwd: &Path,
+    journal_env: Option<&str>,
+    dir_env: Option<&OsStr>,
+    default_base: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if journal_env.is_some_and(is_journal_disabled) {
+        return None;
+    }
+    let base = non_empty_os_path(dir_env).or(default_base)?;
+    let canonical = fs::canonicalize(workspace_cwd).unwrap_or_else(|_| workspace_cwd.to_path_buf());
+    let digest = sha256_hex(canonical.to_string_lossy().as_bytes());
+    let workspace_key = &digest[..16];
+    Some(base.join(workspace_key))
+}
+
+/// Resolve the default persistent journal directory for `workspace_cwd`.
+///
+/// Returns `None` when disk persistence is explicitly disabled via `REBAR_JOURNAL`
+/// (`0`, `false`, `off`, or `no`, case-insensitive) or when no base directory can be determined.
+/// Honors `REBAR_JOURNAL_DIR` when set and non-empty as the base directory override; otherwise
+/// defaults to `<data_local_dir>/rebar/journals` (falling back to `~/.local/share/rebar/journals`).
+/// Appends a deterministic 16-hex-character subdirectory derived from the canonicalized
+/// `workspace_cwd` path.
+pub fn default_journal_dir(workspace_cwd: &Path) -> Option<PathBuf> {
+    let journal_env = std::env::var("REBAR_JOURNAL").ok();
+    let dir_env = std::env::var_os("REBAR_JOURNAL_DIR");
+    resolve_journal_dir_with(
+        workspace_cwd,
+        journal_env.as_deref(),
+        dir_env.as_deref(),
+        platform_default_journals_base(),
+    )
 }
 
 /// Single file-level mutation recorded as part of a workspace edit transaction.
@@ -120,36 +190,203 @@ pub struct UndoOutcome {
 }
 
 #[derive(Debug, Clone)]
+enum BeforePayload {
+    /// File did not exist prior to the transaction (created by the transaction).
+    Created,
+    /// Pre-transaction raw bytes kept in memory (in-memory journals or unpersisted fallback).
+    InMemory(Vec<u8>),
+    /// Pre-transaction raw bytes persisted under `<journal_dir>/blobs/<sha256_hex>`.
+    PersistedBlob(String),
+}
+
+#[derive(Debug, Clone)]
+struct JournalMutation {
+    original_path: PathBuf,
+    new_path: Option<PathBuf>,
+    before: BeforePayload,
+    before_mode: Option<u32>,
+    after_hash: Option<String>,
+    deleted: bool,
+}
+
+impl JournalMutation {
+    fn from_in_memory(m: FileMutation) -> Self {
+        let before = match m.before_bytes {
+            Some(bytes) => BeforePayload::InMemory(bytes),
+            None => BeforePayload::Created,
+        };
+        Self {
+            original_path: m.original_path,
+            new_path: m.new_path,
+            before,
+            before_mode: m.before_mode,
+            after_hash: m.after_hash,
+            deleted: m.deleted,
+        }
+    }
+
+    fn is_distinct_move(&self) -> bool {
+        self.new_path
+            .as_deref()
+            .is_some_and(|dest| dest != self.original_path.as_path())
+    }
+
+    fn post_path(&self) -> &Path {
+        if self.is_distinct_move() {
+            self.new_path
+                .as_deref()
+                .unwrap_or(self.original_path.as_path())
+        } else {
+            self.original_path.as_path()
+        }
+    }
+
+    fn blob_hash(&self) -> Option<&str> {
+        match &self.before {
+            BeforePayload::PersistedBlob(hash) => Some(hash.as_str()),
+            BeforePayload::Created | BeforePayload::InMemory(_) => None,
+        }
+    }
+
+    fn to_persisted(&self) -> PersistedMutation {
+        PersistedMutation {
+            original_path: self.original_path.clone(),
+            new_path: self.new_path.clone(),
+            before_blob_hash: self.blob_hash().map(ToString::to_string),
+            before_mode: self.before_mode,
+            after_hash: self.after_hash.clone(),
+            deleted: self.deleted,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct Transaction {
     id: String,
+    seq: u64,
     tool: String,
     summary: String,
     timestamp_unix: u64,
     reverted: bool,
+    mutations: Vec<JournalMutation>,
+    persisted: bool,
+}
+
+#[derive(Debug, Clone)]
+struct HydratedTransaction {
+    id: String,
+    tool: String,
+    summary: String,
     mutations: Vec<FileMutation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedTransaction {
+    id: String,
+    seq: u64,
+    tool: String,
+    summary: String,
+    timestamp_unix: u64,
+    #[serde(default)]
+    reverted: bool,
+    mutations: Vec<PersistedMutation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedMutation {
+    original_path: PathBuf,
+    #[serde(default)]
+    new_path: Option<PathBuf>,
+    #[serde(default)]
+    before_blob_hash: Option<String>,
+    #[serde(default)]
+    before_mode: Option<u32>,
+    #[serde(default)]
+    after_hash: Option<String>,
+    #[serde(default)]
+    deleted: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PersistenceConfig {
+    dir: PathBuf,
+    max_persisted_bytes: usize,
 }
 
 #[derive(Debug, Default)]
 struct JournalInner {
     next_id: u64,
     transactions: VecDeque<Transaction>,
+    blob_sizes: HashMap<String, u64>,
 }
 
-/// Thread-safe per-workspace edit transaction journal.
-#[derive(Debug, Default)]
+/// Thread-safe per-workspace edit transaction journal with optional durable disk persistence.
+#[derive(Debug)]
 pub struct EditJournal {
+    persistence: Option<PersistenceConfig>,
+    max_transactions: usize,
     inner: Mutex<JournalInner>,
 }
 
+impl Default for EditJournal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl EditJournal {
-    /// Create an empty edit journal.
+    /// Create an empty purely in-memory edit journal.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            persistence: None,
+            max_transactions: MAX_TRANSACTIONS,
+            inner: Mutex::new(JournalInner::default()),
+        }
+    }
+
+    /// Open or initialize a disk-persisted edit journal rooted at `journal_dir`.
+    ///
+    /// If `journal_dir` does not yet exist, initializes an empty persistent journal and creates
+    /// the directory lazily on the first recorded transaction. Existing valid `tx_<N>.json`
+    /// records are loaded in ascending `seq` order while stray `.tmp` and corrupt JSON files
+    /// are safely skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RebarError::Io`] if `journal_dir` exists but cannot be read as a directory.
+    pub fn with_persistence(journal_dir: PathBuf) -> RebarResult<Self> {
+        Self::with_persistence_limits(journal_dir, MAX_TRANSACTIONS, MAX_PERSISTED_BYTES)
+    }
+
+    /// Open or initialize a disk-persisted edit journal with explicit retention bounds.
+    pub(crate) fn with_persistence_limits(
+        journal_dir: PathBuf,
+        max_transactions: usize,
+        max_persisted_bytes: usize,
+    ) -> RebarResult<Self> {
+        let inner = load_persisted_journal(&journal_dir, max_transactions)?;
+        Ok(Self {
+            persistence: Some(PersistenceConfig {
+                dir: journal_dir,
+                max_persisted_bytes,
+            }),
+            max_transactions,
+            inner: Mutex::new(inner),
+        })
+    }
+
+    /// Return the disk persistence directory when persistence is enabled, or `None` for
+    /// in-memory journals.
+    pub fn persistence_dir(&self) -> Option<&Path> {
+        self.persistence.as_ref().map(|cfg| cfg.dir.as_path())
     }
 
     /// Record a committed transaction's mutations and return its sequential ID (`"tx_N"`).
     ///
-    /// Returns `None` when `mutations` is empty. Retains at most the latest 100 transactions.
+    /// Returns `None` when `mutations` is empty. Retains at most the configured transaction
+    /// count (default 100) and persisted blob byte budget (default 64 MiB). When disk
+    /// persistence is enabled, non-fatal I/O errors or transactions exceeding the byte budget
+    /// are logged to stderr and retained in memory so edits are never disrupted.
     pub fn record(
         &self,
         tool: impl Into<String>,
@@ -161,23 +398,40 @@ impl EditJournal {
         }
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.next_id += 1;
-        let id = format!("tx_{}", inner.next_id);
+        let seq = inner.next_id;
+        let id = format!("tx_{seq}");
+        let tool = tool.into();
+        let summary = summary.into();
         let timestamp_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
 
-        inner.transactions.push_back(Transaction {
+        let mut tx = Transaction {
             id: id.clone(),
-            tool: tool.into(),
-            summary: summary.into(),
+            seq,
+            tool,
+            summary,
             timestamp_unix,
             reverted: false,
-            mutations,
-        });
-
-        while inner.transactions.len() > MAX_TRANSACTIONS {
-            inner.transactions.pop_front();
+            mutations: mutations
+                .into_iter()
+                .map(JournalMutation::from_in_memory)
+                .collect(),
+            persisted: false,
+        };
+        if let Some(cfg) = &self.persistence {
+            try_persist_transaction(cfg, &mut inner, &mut tx);
         }
+
+        let just_persisted = tx.persisted;
+        inner.transactions.push_back(tx);
+
+        prune_journal(
+            &mut inner,
+            self.max_transactions,
+            self.persistence.as_ref(),
+            just_persisted,
+        );
 
         Some(id)
     }
@@ -264,15 +518,20 @@ impl EditJournal {
                 })?,
         };
 
-        let tx_snapshot = inner.transactions[target_idx].clone();
+        let tx_hydrated = hydrate_transaction(
+            &inner.transactions[target_idx],
+            self.persistence.as_ref().map(|cfg| cfg.dir.as_path()),
+            cwd,
+            canonical_cwd.as_deref(),
+        )?;
 
         // Phase 1: Conflict check across all mutations in reverse recording order
         // before modifying a single file on disk.
-        let conflicts = detect_conflicts(&tx_snapshot, cwd, canonical_cwd.as_deref())?;
+        let conflicts = detect_conflicts(&tx_hydrated, cwd, canonical_cwd.as_deref())?;
         if !conflicts.is_empty() && !args.force {
             let mut msg = format!(
                 "Cannot undo {} cleanly because {} file(s) changed since the transaction:",
-                tx_snapshot.id,
+                tx_hydrated.id,
                 conflicts.len()
             );
             for conflict in &conflicts {
@@ -282,13 +541,13 @@ impl EditJournal {
             return Err(RebarError::StaleSnapshot(msg));
         }
 
-        let plan = build_undo_plan(&tx_snapshot, cwd, canonical_cwd.as_deref());
+        let plan = build_undo_plan(&tx_hydrated, cwd, canonical_cwd.as_deref());
 
         if args.dry_run {
-            let text = format_undo_text(&tx_snapshot, &plan, &conflicts, true, args.force);
+            let text = format_undo_text(&tx_hydrated, &plan, &conflicts, true, args.force);
             return Ok(UndoOutcome {
-                tx_id: tx_snapshot.id,
-                summary: tx_snapshot.summary,
+                tx_id: tx_hydrated.id,
+                summary: tx_hydrated.summary,
                 dry_run: true,
                 restored_paths: plan.restored_paths,
                 deleted_paths: plan.deleted_paths,
@@ -298,15 +557,27 @@ impl EditJournal {
 
         // Phase 2: Capture pre-undo disk state of every affected path, then apply mutations
         // in reverse order with rollback on any filesystem error.
-        let pre_undo_states = capture_pre_undo_states(&tx_snapshot.mutations)?;
-        apply_undo_mutations(&tx_snapshot.mutations, &pre_undo_states, args.force)?;
+        let pre_undo_states = capture_pre_undo_states(&tx_hydrated.mutations)?;
+        apply_undo_mutations(&tx_hydrated.mutations, &pre_undo_states, args.force)?;
 
         inner.transactions[target_idx].reverted = true;
-        let text = format_undo_text(&tx_snapshot, &plan, &conflicts, false, args.force);
+        if let Some(cfg) = &self.persistence {
+            let tx = &inner.transactions[target_idx];
+            if tx.persisted {
+                if let Err(err) = persist_transaction_record(&cfg.dir, tx) {
+                    eprintln!(
+                        "rebar: warning: failed to persist reverted state for {} in {}: {err}",
+                        tx.id,
+                        cfg.dir.display()
+                    );
+                }
+            }
+        }
+        let text = format_undo_text(&tx_hydrated, &plan, &conflicts, false, args.force);
 
         Ok(UndoOutcome {
-            tx_id: tx_snapshot.id,
-            summary: tx_snapshot.summary,
+            tx_id: tx_hydrated.id,
+            summary: tx_hydrated.summary,
             dry_run: false,
             restored_paths: plan.restored_paths,
             deleted_paths: plan.deleted_paths,
@@ -385,7 +656,7 @@ fn read_disk_state(path: &Path) -> RebarResult<DiskState> {
 }
 
 fn detect_conflicts(
-    tx: &Transaction,
+    tx: &HydratedTransaction,
     cwd: &Path,
     canonical_cwd: Option<&Path>,
 ) -> RebarResult<Vec<String>> {
@@ -426,10 +697,7 @@ fn detect_conflicts(
                     conflicts.push(format!("{rel} (missing on disk since {})", tx.id));
                 }
                 DiskState::Other => {
-                    conflicts.push(format!(
-                        "{rel} (no longer a regular file since {})",
-                        tx.id
-                    ));
+                    conflicts.push(format!("{rel} (no longer a regular file since {})", tx.id));
                 }
                 DiskState::File(bytes) => {
                     if sha256_hex(&bytes) != *expected_hash {
@@ -464,7 +732,7 @@ fn detect_conflicts(
     Ok(conflicts)
 }
 
-fn build_undo_plan(tx: &Transaction, cwd: &Path, canonical_cwd: Option<&Path>) -> UndoPlan {
+fn build_undo_plan(tx: &HydratedTransaction, cwd: &Path, canonical_cwd: Option<&Path>) -> UndoPlan {
     let mut restored_paths: Vec<PathBuf> = Vec::new();
     let mut deleted_paths: Vec<PathBuf> = Vec::new();
     let mut action_lines: Vec<String> = Vec::new();
@@ -527,10 +795,7 @@ fn capture_pre_undo_states(
     Ok(saved)
 }
 
-fn capture_one_path(
-    path: &Path,
-    saved: &mut HashMap<PathBuf, SavedDiskState>,
-) -> RebarResult<()> {
+fn capture_one_path(path: &Path, saved: &mut HashMap<PathBuf, SavedDiskState>) -> RebarResult<()> {
     if saved.contains_key(path) {
         return Ok(());
     }
@@ -714,14 +979,17 @@ fn rollback_undo_writes(
 }
 
 fn format_undo_text(
-    tx: &Transaction,
+    tx: &HydratedTransaction,
     plan: &UndoPlan,
     conflicts: &[String],
     dry_run: bool,
     force: bool,
 ) -> String {
     let header = if dry_run {
-        format!("Dry run — would undo {} ({}: {}):", tx.id, tx.tool, tx.summary)
+        format!(
+            "Dry run — would undo {} ({}: {}):",
+            tx.id, tx.tool, tx.summary
+        )
     } else {
         format!("Undid {} ({}: {}):", tx.id, tx.tool, tx.summary)
     };
@@ -730,7 +998,11 @@ fn format_undo_text(
         let _ = write!(&mut out, "\n- {line}");
     }
     if force && !conflicts.is_empty() {
-        let verb = if dry_run { "Would overwrite" } else { "Overwrote" };
+        let verb = if dry_run {
+            "Would overwrite"
+        } else {
+            "Overwrote"
+        };
         let _ = write!(
             &mut out,
             "\nNote: {verb} {} conflicting file(s) due to force: true.",
@@ -747,6 +1019,524 @@ fn display_path(cwd: &Path, canonical_cwd: Option<&Path>, path: &Path) -> String
         .or_else(|| canonical_cwd.and_then(|c| path.strip_prefix(c).ok()))
         .unwrap_or(path);
     rel.to_string_lossy().replace('\\', "/")
+}
+
+fn is_valid_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn parse_tx_filename(name: &str) -> Option<u64> {
+    let rest = name.strip_prefix("tx_")?.strip_suffix(".json")?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let seq = rest.parse::<u64>().ok()?;
+    if seq == 0 || name != format!("tx_{seq}.json") {
+        return None;
+    }
+    Some(seq)
+}
+
+fn tx_file_path(journal_dir: &Path, seq: u64) -> PathBuf {
+    journal_dir.join(format!("tx_{seq}.json"))
+}
+
+fn blobs_dir_path(journal_dir: &Path) -> PathBuf {
+    journal_dir.join("blobs")
+}
+
+fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn write_private_atomic(target: &Path, tmp_prefix: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = target.parent().ok_or_else(|| {
+        std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("target path has no parent directory: {}", target.display()),
+        )
+    })?;
+    let tmp_path = parent.join(format!(".{tmp_prefix}.{}.tmp", Uuid::new_v4()));
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_data()?;
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+        }
+        fs::rename(&tmp_path, target)?;
+        Ok(())
+    })();
+
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_result
+}
+
+fn load_verified_blob(
+    blobs_dir: &Path,
+    hash: &str,
+    tx_id: &str,
+    rel_path: &str,
+) -> RebarResult<Vec<u8>> {
+    if !is_valid_sha256_hex(hash) {
+        return Err(RebarError::External(format!(
+            "Journal blob hash is invalid for {tx_id} ({rel_path}): '{hash}'."
+        )));
+    }
+    let blob_path = blobs_dir.join(hash);
+    let bytes = match fs::read(&blob_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Err(RebarError::External(format!(
+                "Journal blob missing for {tx_id} ({rel_path}): expected {}.",
+                blob_path.display()
+            )));
+        }
+        Err(err) => {
+            return Err(RebarError::External(format!(
+                "Failed to read journal blob for {tx_id} ({rel_path}): {err}"
+            )));
+        }
+    };
+    let actual_hash = sha256_hex(&bytes);
+    if actual_hash != hash {
+        return Err(RebarError::External(format!(
+            "Journal blob corrupted for {tx_id} ({rel_path}): expected SHA-256 {hash}, got {actual_hash}."
+        )));
+    }
+    Ok(bytes)
+}
+
+fn hydrate_transaction(
+    tx: &Transaction,
+    journal_dir: Option<&Path>,
+    cwd: &Path,
+    canonical_cwd: Option<&Path>,
+) -> RebarResult<HydratedTransaction> {
+    let blobs_dir = journal_dir.map(blobs_dir_path);
+    let mut mutations = Vec::with_capacity(tx.mutations.len());
+    for m in &tx.mutations {
+        let before_bytes = match &m.before {
+            BeforePayload::Created => None,
+            BeforePayload::InMemory(bytes) => Some(bytes.clone()),
+            BeforePayload::PersistedBlob(hash) => {
+                let dir = blobs_dir.as_deref().ok_or_else(|| {
+                    RebarError::Internal(format!(
+                        "Persisted blob reference for {} without persistence directory.",
+                        tx.id
+                    ))
+                })?;
+                let rel_path = display_path(cwd, canonical_cwd, &m.original_path);
+                Some(load_verified_blob(dir, hash, &tx.id, &rel_path)?)
+            }
+        };
+        mutations.push(FileMutation {
+            original_path: m.original_path.clone(),
+            new_path: m.new_path.clone(),
+            before_bytes,
+            before_mode: m.before_mode,
+            after_hash: m.after_hash.clone(),
+            deleted: m.deleted,
+        });
+    }
+    Ok(HydratedTransaction {
+        id: tx.id.clone(),
+        tool: tx.tool.clone(),
+        summary: tx.summary.clone(),
+        mutations,
+    })
+}
+
+fn persist_transaction_record(journal_dir: &Path, tx: &Transaction) -> RebarResult<()> {
+    ensure_private_dir(journal_dir)?;
+    let record = PersistedTransaction {
+        id: tx.id.clone(),
+        seq: tx.seq,
+        tool: tx.tool.clone(),
+        summary: tx.summary.clone(),
+        timestamp_unix: tx.timestamp_unix,
+        reverted: tx.reverted,
+        mutations: tx
+            .mutations
+            .iter()
+            .map(JournalMutation::to_persisted)
+            .collect(),
+    };
+    let json_bytes = serde_json::to_vec(&record)?;
+    let target = tx_file_path(journal_dir, tx.seq);
+    let tmp_prefix = format!("tx_{}", tx.seq);
+    write_private_atomic(&target, &tmp_prefix, &json_bytes)?;
+    Ok(())
+}
+
+fn try_persist_transaction(
+    cfg: &PersistenceConfig,
+    inner: &mut JournalInner,
+    tx: &mut Transaction,
+) {
+    let mut unique_blobs: BTreeMap<String, &[u8]> = BTreeMap::new();
+    let mut mutation_hashes: Vec<Option<String>> = Vec::with_capacity(tx.mutations.len());
+
+    for m in &tx.mutations {
+        match &m.before {
+            BeforePayload::InMemory(bytes) => {
+                let hash = sha256_hex(bytes);
+                unique_blobs.entry(hash.clone()).or_insert(bytes.as_slice());
+                mutation_hashes.push(Some(hash));
+            }
+            BeforePayload::Created => mutation_hashes.push(None),
+            BeforePayload::PersistedBlob(hash) => mutation_hashes.push(Some(hash.clone())),
+        }
+    }
+
+    let tx_unique_bytes: usize = unique_blobs
+        .values()
+        .map(|bytes| bytes.len())
+        .fold(0usize, usize::saturating_add);
+    if tx_unique_bytes > cfg.max_persisted_bytes {
+        eprintln!(
+            "rebar: warning: journal transaction {} ({tx_unique_bytes} bytes) exceeds persisted limit ({} bytes); keeping in memory only",
+            tx.id, cfg.max_persisted_bytes
+        );
+        return;
+    }
+
+    let blobs_dir = blobs_dir_path(&cfg.dir);
+    let write_outcome: RebarResult<()> = (|| {
+        ensure_private_dir(&cfg.dir)?;
+        ensure_private_dir(&blobs_dir)?;
+
+        for (hash, bytes) in &unique_blobs {
+            let blob_path = blobs_dir.join(hash);
+            let already_present = fs::metadata(&blob_path)
+                .is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64);
+            if !already_present {
+                write_private_atomic(&blob_path, "blob", bytes)?;
+            }
+        }
+
+        let persisted_mutations = tx
+            .mutations
+            .iter()
+            .zip(&mutation_hashes)
+            .map(|(m, blob_hash)| PersistedMutation {
+                original_path: m.original_path.clone(),
+                new_path: m.new_path.clone(),
+                before_blob_hash: blob_hash.clone(),
+                before_mode: m.before_mode,
+                after_hash: m.after_hash.clone(),
+                deleted: m.deleted,
+            })
+            .collect();
+
+        let record = PersistedTransaction {
+            id: tx.id.clone(),
+            seq: tx.seq,
+            tool: tx.tool.clone(),
+            summary: tx.summary.clone(),
+            timestamp_unix: tx.timestamp_unix,
+            reverted: tx.reverted,
+            mutations: persisted_mutations,
+        };
+        let json_bytes = serde_json::to_vec(&record)?;
+        let target = tx_file_path(&cfg.dir, tx.seq);
+        let tmp_prefix = format!("tx_{}", tx.seq);
+        write_private_atomic(&target, &tmp_prefix, &json_bytes)?;
+        Ok(())
+    })();
+
+    match write_outcome {
+        Ok(()) => {
+            for (hash, bytes) in unique_blobs {
+                inner.blob_sizes.insert(hash, bytes.len() as u64);
+            }
+            for (m, blob_hash) in tx.mutations.iter_mut().zip(mutation_hashes) {
+                if let Some(hash) = blob_hash {
+                    m.before = BeforePayload::PersistedBlob(hash);
+                }
+            }
+            tx.persisted = true;
+        }
+        Err(err) => {
+            eprintln!(
+                "rebar: warning: failed to persist journal transaction {} in {}: {err}; keeping in memory only",
+                tx.id,
+                cfg.dir.display()
+            );
+            gc_unreferenced_blobs(&cfg.dir, &inner.transactions, &mut inner.blob_sizes);
+        }
+    }
+}
+
+fn remove_tx_file_best_effort(journal_dir: &Path, seq: u64) {
+    let path = tx_file_path(journal_dir, seq);
+    if let Err(err) = fs::remove_file(&path) {
+        if err.kind() != ErrorKind::NotFound {
+            eprintln!(
+                "rebar: warning: failed to remove pruned journal record {}: {err}",
+                path.display()
+            );
+        }
+    }
+}
+
+fn collect_referenced_blobs(transactions: &VecDeque<Transaction>) -> HashSet<String> {
+    let mut referenced = HashSet::new();
+    for tx in transactions {
+        if !tx.persisted {
+            continue;
+        }
+        for m in &tx.mutations {
+            if let Some(hash) = m.blob_hash() {
+                referenced.insert(hash.to_string());
+            }
+        }
+    }
+    referenced
+}
+
+fn total_persisted_blob_bytes(
+    transactions: &VecDeque<Transaction>,
+    blob_sizes: &HashMap<String, u64>,
+) -> u64 {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut total: u64 = 0;
+    for tx in transactions {
+        if !tx.persisted {
+            continue;
+        }
+        for m in &tx.mutations {
+            if let Some(hash) = m.blob_hash() {
+                if seen.insert(hash) {
+                    total = total.saturating_add(blob_sizes.get(hash).copied().unwrap_or(0));
+                }
+            }
+        }
+    }
+    total
+}
+
+fn gc_unreferenced_blobs(
+    journal_dir: &Path,
+    transactions: &VecDeque<Transaction>,
+    blob_sizes: &mut HashMap<String, u64>,
+) {
+    let referenced = collect_referenced_blobs(transactions);
+    blob_sizes.retain(|hash, _| referenced.contains(hash));
+
+    let blobs_dir = blobs_dir_path(journal_dir);
+    let Ok(entries) = fs::read_dir(&blobs_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !is_valid_sha256_hex(name) || referenced.contains(name) {
+            continue;
+        }
+        let _ = fs::remove_file(entry.path());
+    }
+}
+
+fn prune_journal(
+    inner: &mut JournalInner,
+    max_transactions: usize,
+    persistence: Option<&PersistenceConfig>,
+    check_byte_cap: bool,
+) {
+    let mut disk_evicted = false;
+
+    while inner.transactions.len() > max_transactions {
+        if let Some(evicted) = inner.transactions.pop_front() {
+            if evicted.persisted {
+                if let Some(cfg) = persistence {
+                    remove_tx_file_best_effort(&cfg.dir, evicted.seq);
+                    disk_evicted = true;
+                }
+            }
+        }
+    }
+
+    let Some(cfg) = persistence else {
+        return;
+    };
+
+    if check_byte_cap || disk_evicted {
+        let limit = cfg.max_persisted_bytes as u64;
+        loop {
+            let total_bytes = total_persisted_blob_bytes(&inner.transactions, &inner.blob_sizes);
+            if total_bytes <= limit {
+                break;
+            }
+            let oldest_persisted = inner.transactions.iter().position(|tx| tx.persisted);
+            let newest_persisted = inner.transactions.iter().rposition(|tx| tx.persisted);
+            let Some(idx) = oldest_persisted else {
+                break;
+            };
+            if Some(idx) == newest_persisted && inner.transactions[idx].seq == inner.next_id {
+                break;
+            }
+            if let Some(evicted) = inner.transactions.remove(idx) {
+                remove_tx_file_best_effort(&cfg.dir, evicted.seq);
+                disk_evicted = true;
+            }
+        }
+    }
+
+    if disk_evicted {
+        gc_unreferenced_blobs(&cfg.dir, &inner.transactions, &mut inner.blob_sizes);
+    }
+}
+
+fn load_persisted_journal(
+    journal_dir: &Path,
+    max_transactions: usize,
+) -> RebarResult<JournalInner> {
+    let entries = match fs::read_dir(journal_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(JournalInner::default()),
+        Err(err) => return Err(RebarError::Io(err)),
+    };
+
+    let mut loaded: Vec<Transaction> = Vec::new();
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(entry) => entry,
+            Err(err) => {
+                eprintln!(
+                    "rebar: warning: skipping unreadable entry in {}: {err}",
+                    journal_dir.display()
+                );
+                continue;
+            }
+        };
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(filename_seq) = parse_tx_filename(name) else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let raw = match fs::read(&path) {
+            Ok(raw) => raw,
+            Err(err) => {
+                eprintln!(
+                    "rebar: warning: skipping unreadable journal record {}: {err}",
+                    path.display()
+                );
+                continue;
+            }
+        };
+        let parsed: PersistedTransaction = match serde_json::from_slice(&raw) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                eprintln!(
+                    "rebar: warning: skipping corrupt journal record {}: {err}",
+                    path.display()
+                );
+                continue;
+            }
+        };
+        if parsed.seq != filename_seq
+            || parsed.id != format!("tx_{}", parsed.seq)
+            || parsed.mutations.is_empty()
+        {
+            eprintln!(
+                "rebar: warning: skipping malformed journal record {}",
+                path.display()
+            );
+            continue;
+        }
+
+        let mutations = parsed
+            .mutations
+            .into_iter()
+            .map(|m| JournalMutation {
+                original_path: m.original_path,
+                new_path: m.new_path,
+                before: match m.before_blob_hash {
+                    Some(hash) => BeforePayload::PersistedBlob(hash),
+                    None => BeforePayload::Created,
+                },
+                before_mode: m.before_mode,
+                after_hash: m.after_hash,
+                deleted: m.deleted,
+            })
+            .collect();
+
+        loaded.push(Transaction {
+            id: parsed.id,
+            seq: parsed.seq,
+            tool: parsed.tool,
+            summary: parsed.summary,
+            timestamp_unix: parsed.timestamp_unix,
+            reverted: parsed.reverted,
+            mutations,
+            persisted: true,
+        });
+    }
+
+    loaded.sort_by_key(|tx| tx.seq);
+    let next_id = loaded.last().map_or(0, |tx| tx.seq);
+
+    if loaded.len() > max_transactions {
+        let excess = loaded.len() - max_transactions;
+        loaded.drain(..excess);
+    }
+
+    let blobs_dir = blobs_dir_path(journal_dir);
+    let mut blob_sizes = HashMap::new();
+    for tx in &loaded {
+        for m in &tx.mutations {
+            if let Some(hash) = m.blob_hash() {
+                if is_valid_sha256_hex(hash) && !blob_sizes.contains_key(hash) {
+                    if let Ok(meta) = fs::metadata(blobs_dir.join(hash)) {
+                        if meta.is_file() {
+                            blob_sizes.insert(hash.to_string(), meta.len());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(JournalInner {
+        next_id,
+        transactions: VecDeque::from(loaded),
+        blob_sizes,
+    })
 }
 
 #[cfg(unix)]
@@ -823,9 +1613,7 @@ mod tests {
             "No recorded edit transactions in this workspace."
         );
 
-        let err = journal
-            .undo(dir.path(), &UndoArgs::default())
-            .unwrap_err();
+        let err = journal.undo(dir.path(), &UndoArgs::default()).unwrap_err();
         assert!(matches!(err, RebarError::NotFound(_)));
     }
 
@@ -1249,5 +2037,909 @@ mod tests {
         assert!(!path_b.exists());
         assert_eq!(outcome.restored_paths, vec![path_a]);
         assert_eq!(outcome.deleted_paths, vec![path_b]);
+    }
+
+    #[test]
+    fn persistent_journal_round_trips_across_restart_with_dry_run_and_unix_mode() {
+        let ws = tempfile::tempdir().unwrap();
+        let store_parent = tempfile::tempdir().unwrap();
+        let journal_dir = store_parent.path().join("workspace-journal");
+
+        assert!(EditJournal::new().persistence_dir().is_none());
+
+        // Opening on a non-existent dir must NOT create the directory lazily until record().
+        let journal = EditJournal::with_persistence(journal_dir.clone()).unwrap();
+        assert_eq!(journal.persistence_dir(), Some(journal_dir.as_path()));
+        assert!(!journal_dir.exists());
+        assert!(journal.list(ws.path()).is_empty());
+        assert_eq!(
+            journal.format_list(ws.path()),
+            "No recorded edit transactions in this workspace."
+        );
+        assert!(matches!(
+            journal.undo(ws.path(), &UndoArgs::default()),
+            Err(RebarError::NotFound(_))
+        ));
+
+        let file = ws.path().join("run.sh");
+        let original = b"#!/bin/sh\necho original\n";
+        let updated = b"#!/bin/sh\necho updated\n";
+        fs::write(&file, updated).unwrap();
+
+        #[cfg(unix)]
+        let before_mode = Some(0o755);
+        #[cfg(not(unix))]
+        let before_mode = None;
+
+        let tx_id = journal
+            .record(
+                "block_edit",
+                "updated run.sh",
+                vec![FileMutation {
+                    original_path: file.clone(),
+                    new_path: None,
+                    before_bytes: Some(original.to_vec()),
+                    before_mode,
+                    after_hash: Some(sha256_hex(updated)),
+                    deleted: false,
+                }],
+            )
+            .unwrap();
+        assert_eq!(tx_id, "tx_1");
+        assert!(journal_dir.join("tx_1.json").is_file());
+        let blob_path = journal_dir.join("blobs").join(sha256_hex(original));
+        assert!(blob_path.is_file());
+
+        // Verify compact JSON record carries all required fields.
+        let tx_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(journal_dir.join("tx_1.json")).unwrap()).unwrap();
+        assert_eq!(tx_json["id"], "tx_1");
+        assert_eq!(tx_json["seq"], 1);
+        assert_eq!(tx_json["tool"], "block_edit");
+        assert_eq!(tx_json["summary"], "updated run.sh");
+        assert!(tx_json["timestamp_unix"].is_u64());
+        assert_eq!(tx_json["reverted"], false);
+        assert_eq!(
+            tx_json["mutations"][0]["before_blob_hash"],
+            sha256_hex(original)
+        );
+        assert_eq!(tx_json["mutations"][0]["deleted"], false);
+
+        // No stray `.tmp` files remain after atomic persistence.
+        for dir_to_check in [&journal_dir, &journal_dir.join("blobs")] {
+            for entry in fs::read_dir(dir_to_check).unwrap() {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                assert!(!name.ends_with(".tmp"), "unexpected tmp file: {name}");
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&journal_dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(journal_dir.join("blobs"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(journal_dir.join("tx_1.json"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(&blob_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        // Simulate server restart by dropping and reloading a fresh EditJournal.
+        drop(journal);
+        let reloaded = EditJournal::with_persistence(journal_dir.clone()).unwrap();
+        let listed = reloaded.list(ws.path());
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "tx_1");
+        assert_eq!(listed[0].tool, "block_edit");
+        assert_eq!(listed[0].summary, "updated run.sh");
+        assert!(!listed[0].reverted);
+        assert_eq!(listed[0].files, vec!["run.sh".to_string()]);
+
+        // Dry run previews without modifying disk or marking reverted.
+        let dry = reloaded
+            .undo(
+                ws.path(),
+                &UndoArgs {
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.tx_id, "tx_1");
+        assert_eq!(dry.restored_paths, vec![file.clone()]);
+        assert_eq!(fs::read(&file).unwrap(), updated);
+        assert!(!reloaded.list(ws.path())[0].reverted);
+
+        // Real undo restores exact original bytes and mode.
+        let outcome = reloaded.undo(ws.path(), &UndoArgs::default()).unwrap();
+        assert!(!outcome.dry_run);
+        assert_eq!(outcome.tx_id, "tx_1");
+        assert_eq!(outcome.restored_paths, vec![file.clone()]);
+        assert_eq!(fs::read(&file).unwrap(), original);
+        assert!(reloaded.list(ws.path())[0].reverted);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+    }
+
+    #[test]
+    fn persistent_journal_preserves_monotonic_ids_across_restart_and_pruning() {
+        let ws = tempfile::tempdir().unwrap();
+        let journal_dir = tempfile::tempdir().unwrap();
+        let f1 = ws.path().join("a.txt");
+        let f2 = ws.path().join("b.txt");
+        let f3 = ws.path().join("c.txt");
+        let f4 = ws.path().join("d.txt");
+        fs::write(&f1, b"a1").unwrap();
+        fs::write(&f2, b"b1").unwrap();
+        fs::write(&f3, b"c1").unwrap();
+        fs::write(&f4, b"d1").unwrap();
+
+        {
+            let journal = EditJournal::with_persistence_limits(
+                journal_dir.path().to_path_buf(),
+                2,
+                MAX_PERSISTED_BYTES,
+            )
+            .unwrap();
+            assert_eq!(
+                journal
+                    .record(
+                        "block_edit",
+                        "edit 1",
+                        vec![FileMutation {
+                            original_path: f1.clone(),
+                            new_path: None,
+                            before_bytes: Some(b"a0".to_vec()),
+                            before_mode: None,
+                            after_hash: Some(sha256_hex(b"a1")),
+                            deleted: false,
+                        }],
+                    )
+                    .as_deref(),
+                Some("tx_1")
+            );
+        }
+
+        // Restart after tx_1: next ID must be tx_2, then tx_3 (which evicts tx_1).
+        {
+            let journal = EditJournal::with_persistence_limits(
+                journal_dir.path().to_path_buf(),
+                2,
+                MAX_PERSISTED_BYTES,
+            )
+            .unwrap();
+            assert_eq!(
+                journal
+                    .record(
+                        "block_edit",
+                        "edit 2",
+                        vec![FileMutation {
+                            original_path: f2.clone(),
+                            new_path: None,
+                            before_bytes: Some(b"b0".to_vec()),
+                            before_mode: None,
+                            after_hash: Some(sha256_hex(b"b1")),
+                            deleted: false,
+                        }],
+                    )
+                    .as_deref(),
+                Some("tx_2")
+            );
+            assert_eq!(
+                journal
+                    .record(
+                        "block_edit",
+                        "edit 3",
+                        vec![FileMutation {
+                            original_path: f3.clone(),
+                            new_path: None,
+                            before_bytes: Some(b"c0".to_vec()),
+                            before_mode: None,
+                            after_hash: Some(sha256_hex(b"c1")),
+                            deleted: false,
+                        }],
+                    )
+                    .as_deref(),
+                Some("tx_3")
+            );
+            assert!(!journal_dir.path().join("tx_1.json").exists());
+        }
+
+        // Restart after pruning: surviving [tx_2, tx_3] -> next ID must be tx_4.
+        {
+            let journal = EditJournal::with_persistence_limits(
+                journal_dir.path().to_path_buf(),
+                2,
+                MAX_PERSISTED_BYTES,
+            )
+            .unwrap();
+            let ids: Vec<String> = journal
+                .list(ws.path())
+                .into_iter()
+                .map(|tx| tx.id)
+                .collect();
+            assert_eq!(ids, vec!["tx_3", "tx_2"]);
+            assert_eq!(
+                journal
+                    .record(
+                        "block_edit",
+                        "edit 4",
+                        vec![FileMutation {
+                            original_path: f4.clone(),
+                            new_path: None,
+                            before_bytes: Some(b"d0".to_vec()),
+                            before_mode: None,
+                            after_hash: Some(sha256_hex(b"d1")),
+                            deleted: false,
+                        }],
+                    )
+                    .as_deref(),
+                Some("tx_4")
+            );
+        }
+    }
+
+    #[test]
+    fn persistent_journal_falls_back_to_in_memory_on_disk_write_io_error() {
+        let ws = tempfile::tempdir().unwrap();
+        let journal_dir = tempfile::tempdir().unwrap();
+        // Block `blobs/` directory creation with a regular file (fails even as root).
+        fs::write(journal_dir.path().join("blobs"), b"blocking file").unwrap();
+
+        let file = ws.path().join("data.txt");
+        fs::write(&file, b"new_data").unwrap();
+
+        let journal = EditJournal::with_persistence(journal_dir.path().to_path_buf()).unwrap();
+        let tx_id = journal
+            .record(
+                "block_edit",
+                "io fallback edit",
+                vec![FileMutation {
+                    original_path: file.clone(),
+                    new_path: None,
+                    before_bytes: Some(b"old_data".to_vec()),
+                    before_mode: None,
+                    after_hash: Some(sha256_hex(b"new_data")),
+                    deleted: false,
+                }],
+            )
+            .unwrap();
+        assert_eq!(tx_id, "tx_1");
+        assert!(!journal_dir.path().join("tx_1.json").exists());
+
+        // Even though persistence failed, in-memory undo still restores the file cleanly.
+        let outcome = journal.undo(ws.path(), &UndoArgs::default()).unwrap();
+        assert_eq!(outcome.tx_id, "tx_1");
+        assert_eq!(fs::read(&file).unwrap(), b"old_data");
+        assert!(journal.list(ws.path())[0].reverted);
+    }
+
+    #[test]
+    fn persistent_journal_persists_reverted_flag_across_restart() {
+        let ws = tempfile::tempdir().unwrap();
+        let journal_dir = tempfile::tempdir().unwrap();
+        let file = ws.path().join("lib.rs");
+        fs::write(&file, b"after").unwrap();
+
+        {
+            let journal = EditJournal::with_persistence(journal_dir.path().to_path_buf()).unwrap();
+            journal.record(
+                "ast_edit",
+                "rewrite lib.rs",
+                vec![FileMutation {
+                    original_path: file.clone(),
+                    new_path: None,
+                    before_bytes: Some(b"before".to_vec()),
+                    before_mode: None,
+                    after_hash: Some(sha256_hex(b"after")),
+                    deleted: false,
+                }],
+            );
+            let outcome = journal.undo(ws.path(), &UndoArgs::default()).unwrap();
+            assert_eq!(outcome.tx_id, "tx_1");
+            assert_eq!(fs::read(&file).unwrap(), b"before");
+        }
+
+        // Reload after restart: tx_1 must still be marked reverted and refuse double-undo.
+        let reloaded = EditJournal::with_persistence(journal_dir.path().to_path_buf()).unwrap();
+        let listed = reloaded.list(ws.path());
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].reverted);
+
+        let err_by_id = reloaded
+            .undo(
+                ws.path(),
+                &UndoArgs {
+                    tx_id: Some("tx_1".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err_by_id, RebarError::InvalidInput(_)));
+
+        let err_latest = reloaded.undo(ws.path(), &UndoArgs::default()).unwrap_err();
+        assert!(matches!(err_latest, RebarError::NotFound(_)));
+    }
+
+    #[test]
+    fn persistent_journal_round_trips_binary_empty_and_created_files() {
+        let ws = tempfile::tempdir().unwrap();
+        let journal_dir = tempfile::tempdir().unwrap();
+        let bin_file = ws.path().join("blob.bin");
+        let empty_file = ws.path().join("empty.dat");
+        let created_file = ws.path().join("brand_new.bin");
+
+        let original_bin: Vec<u8> = (0u8..=255u8)
+            .chain([0x00, 0xFF, 0x80, 0xFE, 0xC3, 0x28, 0xED, 0xA0, 0x80])
+            .collect();
+        let updated_bin: Vec<u8> = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0xFF];
+        fs::write(&bin_file, &updated_bin).unwrap();
+        fs::write(&empty_file, b"now non-empty").unwrap();
+        fs::write(&created_file, [0x00, 0x01, 0xFF]).unwrap();
+
+        {
+            let journal = EditJournal::with_persistence(journal_dir.path().to_path_buf()).unwrap();
+            journal.record(
+                "block_edit",
+                "binary and empty file edits",
+                vec![
+                    FileMutation {
+                        original_path: bin_file.clone(),
+                        new_path: None,
+                        before_bytes: Some(original_bin.clone()),
+                        before_mode: None,
+                        after_hash: Some(sha256_hex(&updated_bin)),
+                        deleted: false,
+                    },
+                    FileMutation {
+                        original_path: empty_file.clone(),
+                        new_path: None,
+                        before_bytes: Some(Vec::new()),
+                        before_mode: None,
+                        after_hash: Some(sha256_hex(b"now non-empty")),
+                        deleted: false,
+                    },
+                    FileMutation {
+                        original_path: created_file.clone(),
+                        new_path: None,
+                        before_bytes: None,
+                        before_mode: None,
+                        after_hash: Some(sha256_hex(&[0x00, 0x01, 0xFF])),
+                        deleted: false,
+                    },
+                ],
+            );
+        }
+
+        let reloaded = EditJournal::with_persistence(journal_dir.path().to_path_buf()).unwrap();
+        let outcome = reloaded.undo(ws.path(), &UndoArgs::default()).unwrap();
+        assert_eq!(outcome.tx_id, "tx_1");
+        assert_eq!(fs::read(&bin_file).unwrap(), original_bin);
+        assert!(empty_file.is_file());
+        assert!(fs::read(&empty_file).unwrap().is_empty());
+        assert!(!created_file.exists());
+    }
+
+    #[test]
+    fn persistent_journal_conflict_detection_blocks_undo_after_restart_until_forced() {
+        let ws = tempfile::tempdir().unwrap();
+        let journal_dir = tempfile::tempdir().unwrap();
+        let file = ws.path().join("main.rs");
+        fs::write(&file, b"after_tx").unwrap();
+
+        {
+            let journal = EditJournal::with_persistence(journal_dir.path().to_path_buf()).unwrap();
+            journal.record(
+                "lsp_rename",
+                "rename symbol",
+                vec![FileMutation {
+                    original_path: file.clone(),
+                    new_path: None,
+                    before_bytes: Some(b"before_tx".to_vec()),
+                    before_mode: None,
+                    after_hash: Some(sha256_hex(b"after_tx")),
+                    deleted: false,
+                }],
+            );
+        }
+
+        // External edit occurs after server restart.
+        fs::write(&file, b"user_newer_edit").unwrap();
+
+        let reloaded = EditJournal::with_persistence(journal_dir.path().to_path_buf()).unwrap();
+        let err = reloaded.undo(ws.path(), &UndoArgs::default()).unwrap_err();
+        assert!(matches!(err, RebarError::StaleSnapshot(_)));
+        assert_eq!(fs::read(&file).unwrap(), b"user_newer_edit");
+        assert!(!reloaded.list(ws.path())[0].reverted);
+
+        // Force override restores original bytes and persists reverted state.
+        let forced = reloaded
+            .undo(
+                ws.path(),
+                &UndoArgs {
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(forced.tx_id, "tx_1");
+        assert_eq!(fs::read(&file).unwrap(), b"before_tx");
+        assert!(reloaded.list(ws.path())[0].reverted);
+    }
+
+    #[test]
+    fn persistent_journal_prunes_by_count_and_bytes_and_preserves_shared_blobs() {
+        // Part 1: Byte-cap pruning removes old tx files and unreferenced blobs while
+        // preserving shared blobs still referenced by newer transactions.
+        let ws = tempfile::tempdir().unwrap();
+        let journal_dir = tempfile::tempdir().unwrap();
+        let f_x = ws.path().join("x.txt");
+        let f_s1 = ws.path().join("s1.txt");
+        let f_s2 = ws.path().join("s2.txt");
+        let f_y = ws.path().join("y.txt");
+        let f_big = ws.path().join("big.txt");
+
+        let blob_x = vec![b'x'; 60];
+        let blob_shared = vec![b's'; 20];
+        let blob_y = vec![b'y'; 50];
+        let blob_big = vec![b'B'; 250];
+
+        fs::write(&f_x, b"x_after").unwrap();
+        fs::write(&f_s1, b"s1_after").unwrap();
+        fs::write(&f_s2, b"s2_after").unwrap();
+        fs::write(&f_y, b"y_after").unwrap();
+        fs::write(&f_big, b"big_after").unwrap();
+
+        let hash_x = sha256_hex(&blob_x);
+        let hash_shared = sha256_hex(&blob_shared);
+        let hash_y = sha256_hex(&blob_y);
+        let hash_big = sha256_hex(&blob_big);
+
+        let journal =
+            EditJournal::with_persistence_limits(journal_dir.path().to_path_buf(), 10, 100)
+                .unwrap();
+
+        // tx_1: 60 + 20 = 80 bytes <= 100.
+        assert_eq!(
+            journal
+                .record(
+                    "block_edit",
+                    "tx1",
+                    vec![
+                        FileMutation {
+                            original_path: f_x.clone(),
+                            new_path: None,
+                            before_bytes: Some(blob_x.clone()),
+                            before_mode: None,
+                            after_hash: Some(sha256_hex(b"x_after")),
+                            deleted: false,
+                        },
+                        FileMutation {
+                            original_path: f_s1.clone(),
+                            new_path: None,
+                            before_bytes: Some(blob_shared.clone()),
+                            before_mode: None,
+                            after_hash: Some(sha256_hex(b"s1_after")),
+                            deleted: false,
+                        },
+                    ],
+                )
+                .as_deref(),
+            Some("tx_1")
+        );
+        assert!(journal_dir.path().join("tx_1.json").is_file());
+        assert!(journal_dir.path().join("blobs").join(&hash_x).is_file());
+        assert!(journal_dir
+            .path()
+            .join("blobs")
+            .join(&hash_shared)
+            .is_file());
+
+        // tx_2 shares blob_shared (20 B) + blob_y (50 B) => combined unique = 130 > 100.
+        // tx_1 must be evicted, blob_x must be GC'd, and shared blob_shared + blob_y MUST remain.
+        assert_eq!(
+            journal
+                .record(
+                    "block_edit",
+                    "tx2",
+                    vec![
+                        FileMutation {
+                            original_path: f_s2.clone(),
+                            new_path: None,
+                            before_bytes: Some(blob_shared.clone()),
+                            before_mode: None,
+                            after_hash: Some(sha256_hex(b"s2_after")),
+                            deleted: false,
+                        },
+                        FileMutation {
+                            original_path: f_y.clone(),
+                            new_path: None,
+                            before_bytes: Some(blob_y.clone()),
+                            before_mode: None,
+                            after_hash: Some(sha256_hex(b"y_after")),
+                            deleted: false,
+                        },
+                    ],
+                )
+                .as_deref(),
+            Some("tx_2")
+        );
+        assert!(!journal_dir.path().join("tx_1.json").exists());
+        assert!(journal_dir.path().join("tx_2.json").is_file());
+        assert!(!journal_dir.path().join("blobs").join(&hash_x).exists());
+        assert!(journal_dir
+            .path()
+            .join("blobs")
+            .join(&hash_shared)
+            .is_file());
+        assert!(journal_dir.path().join("blobs").join(&hash_y).is_file());
+
+        // Oversized single tx (250 B > 100 B cap) must stay in memory, NOT fail, NOT write to
+        // disk, and NOT evict tx_2 from disk.
+        assert_eq!(
+            journal
+                .record(
+                    "block_edit",
+                    "oversized tx3",
+                    vec![FileMutation {
+                        original_path: f_big.clone(),
+                        new_path: None,
+                        before_bytes: Some(blob_big.clone()),
+                        before_mode: None,
+                        after_hash: Some(sha256_hex(b"big_after")),
+                        deleted: false,
+                    }],
+                )
+                .as_deref(),
+            Some("tx_3")
+        );
+        assert!(!journal_dir.path().join("tx_3.json").exists());
+        assert!(!journal_dir.path().join("blobs").join(&hash_big).exists());
+        assert!(journal_dir.path().join("tx_2.json").is_file());
+        // In-memory undo of oversized tx_3 still works cleanly!
+        let undone_big = journal
+            .undo(
+                ws.path(),
+                &UndoArgs {
+                    tx_id: Some("tx_3".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(undone_big.tx_id, "tx_3");
+        assert_eq!(fs::read(&f_big).unwrap(), blob_big);
+
+        // Reloading from disk recovers tx_2 intact with its shared blob and unique blob.
+        drop(journal);
+        let reloaded =
+            EditJournal::with_persistence_limits(journal_dir.path().to_path_buf(), 10, 100)
+                .unwrap();
+        let listed = reloaded.list(ws.path());
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "tx_2");
+        reloaded.undo(ws.path(), &UndoArgs::default()).unwrap();
+        assert_eq!(fs::read(&f_s2).unwrap(), blob_shared);
+        assert_eq!(fs::read(&f_y).unwrap(), blob_y);
+
+        // Part 2: max_transactions pruning also removes old tx files and unreferenced blobs
+        // while keeping shared blobs.
+        let count_dir = tempfile::tempdir().unwrap();
+        let count_journal = EditJournal::with_persistence_limits(
+            count_dir.path().to_path_buf(),
+            2,
+            MAX_PERSISTED_BYTES,
+        )
+        .unwrap();
+        let blob_a = b"only_in_tx1".to_vec();
+        let blob_b = b"only_in_tx2".to_vec();
+        let blob_c = b"only_in_tx3".to_vec();
+        let hash_a = sha256_hex(&blob_a);
+        let hash_b = sha256_hex(&blob_b);
+        let hash_c = sha256_hex(&blob_c);
+
+        count_journal.record(
+            "block_edit",
+            "c1",
+            vec![
+                FileMutation {
+                    original_path: ws.path().join("c1a.txt"),
+                    new_path: None,
+                    before_bytes: Some(blob_a),
+                    before_mode: None,
+                    after_hash: Some(sha256_hex(b"1")),
+                    deleted: false,
+                },
+                FileMutation {
+                    original_path: ws.path().join("c1s.txt"),
+                    new_path: None,
+                    before_bytes: Some(blob_shared.clone()),
+                    before_mode: None,
+                    after_hash: Some(sha256_hex(b"1s")),
+                    deleted: false,
+                },
+            ],
+        );
+        count_journal.record(
+            "block_edit",
+            "c2",
+            vec![FileMutation {
+                original_path: ws.path().join("c2.txt"),
+                new_path: None,
+                before_bytes: Some(blob_b),
+                before_mode: None,
+                after_hash: Some(sha256_hex(b"2")),
+                deleted: false,
+            }],
+        );
+        count_journal.record(
+            "block_edit",
+            "c3",
+            vec![
+                FileMutation {
+                    original_path: ws.path().join("c3.txt"),
+                    new_path: None,
+                    before_bytes: Some(blob_c),
+                    before_mode: None,
+                    after_hash: Some(sha256_hex(b"3")),
+                    deleted: false,
+                },
+                FileMutation {
+                    original_path: ws.path().join("c3s.txt"),
+                    new_path: None,
+                    before_bytes: Some(blob_shared),
+                    before_mode: None,
+                    after_hash: Some(sha256_hex(b"3s")),
+                    deleted: false,
+                },
+            ],
+        );
+
+        assert!(!count_dir.path().join("tx_1.json").exists());
+        assert!(count_dir.path().join("tx_2.json").is_file());
+        assert!(count_dir.path().join("tx_3.json").is_file());
+        assert!(!count_dir.path().join("blobs").join(&hash_a).exists());
+        assert!(count_dir.path().join("blobs").join(&hash_b).is_file());
+        assert!(count_dir.path().join("blobs").join(&hash_c).is_file());
+        assert!(count_dir.path().join("blobs").join(&hash_shared).is_file());
+    }
+
+    #[test]
+    fn persistent_journal_tolerates_corrupt_files_and_rejects_missing_or_corrupt_blobs() {
+        let ws = tempfile::tempdir().unwrap();
+        let journal_dir = tempfile::tempdir().unwrap();
+        let file_a = ws.path().join("a.txt");
+        let file_b = ws.path().join("b.txt");
+        fs::write(&file_a, b"a_after").unwrap();
+        fs::write(&file_b, b"b_after").unwrap();
+
+        let before_a = b"a_before_content";
+        let before_b = b"b_before_content";
+
+        {
+            let journal = EditJournal::with_persistence(journal_dir.path().to_path_buf()).unwrap();
+            journal.record(
+                "block_edit",
+                "edit a",
+                vec![FileMutation {
+                    original_path: file_a.clone(),
+                    new_path: None,
+                    before_bytes: Some(before_a.to_vec()),
+                    before_mode: None,
+                    after_hash: Some(sha256_hex(b"a_after")),
+                    deleted: false,
+                }],
+            );
+            journal.record(
+                "block_edit",
+                "edit b",
+                vec![FileMutation {
+                    original_path: file_b.clone(),
+                    new_path: None,
+                    before_bytes: Some(before_b.to_vec()),
+                    before_mode: None,
+                    after_hash: Some(sha256_hex(b"b_after")),
+                    deleted: false,
+                }],
+            );
+        }
+
+        // Plant stray `.tmp` files, a corrupt partial `tx_999.json`, and a malformed `tx_500.json`.
+        fs::write(
+            journal_dir.path().join(".tx_3.partial.tmp"),
+            b"{\"id\":\"tx_3\"",
+        )
+        .unwrap();
+        fs::write(
+            journal_dir.path().join("blobs").join(".blob.partial.tmp"),
+            b"partial",
+        )
+        .unwrap();
+        fs::write(journal_dir.path().join("tx_999.json"), b"{corrupt json").unwrap();
+        fs::write(
+            journal_dir.path().join("tx_500.json"),
+            br#"{"id":"tx_1","seq":1,"tool":"x","summary":"bad","timestamp_unix":0,"reverted":false,"mutations":[]}"#,
+        )
+        .unwrap();
+
+        // Remove tx_1's blob and corrupt tx_2's blob.
+        let blob_a_path = journal_dir.path().join("blobs").join(sha256_hex(before_a));
+        let blob_b_path = journal_dir.path().join("blobs").join(sha256_hex(before_b));
+        fs::remove_file(&blob_a_path).unwrap();
+        fs::write(&blob_b_path, b"tampered_bytes!!").unwrap();
+
+        // Reload must succeed and expose only valid tx_1 and tx_2 in deterministic order.
+        let reloaded = EditJournal::with_persistence(journal_dir.path().to_path_buf()).unwrap();
+        let ids: Vec<String> = reloaded
+            .list(ws.path())
+            .into_iter()
+            .map(|tx| tx.id)
+            .collect();
+        assert_eq!(ids, vec!["tx_2", "tx_1"]);
+
+        // Missing blob must fail cleanly with External error on dry_run, normal, AND force undo,
+        // leaving file_a completely untouched and tx_1 unreverted.
+        for (dry_run, force) in [(true, false), (false, false), (false, true)] {
+            let err = reloaded
+                .undo(
+                    ws.path(),
+                    &UndoArgs {
+                        tx_id: Some("tx_1".to_string()),
+                        dry_run,
+                        force,
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err();
+            assert!(
+                matches!(&err, RebarError::External(msg) if msg.contains("Journal blob missing")),
+                "expected External missing-blob error, got: {err:?}"
+            );
+            assert_eq!(fs::read(&file_a).unwrap(), b"a_after");
+        }
+        assert!(
+            !reloaded
+                .list(ws.path())
+                .iter()
+                .find(|tx| tx.id == "tx_1")
+                .unwrap()
+                .reverted
+        );
+
+        // Corrupted blob must fail cleanly with External error and leave file_b untouched.
+        let corrupt_err = reloaded
+            .undo(
+                ws.path(),
+                &UndoArgs {
+                    tx_id: Some("tx_2".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&corrupt_err, RebarError::External(msg) if msg.contains("Journal blob corrupted")),
+            "expected External corrupted-blob error, got: {corrupt_err:?}"
+        );
+        assert_eq!(fs::read(&file_b).unwrap(), b"b_after");
+    }
+
+    struct EnvRestoreGuard {
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl EnvRestoreGuard {
+        fn capture(keys: &[&'static str]) -> Self {
+            let saved = keys
+                .iter()
+                .map(|&key| (key, std::env::var_os(key)))
+                .collect();
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvRestoreGuard {
+        fn drop(&mut self) {
+            for (key, value) in &self.saved {
+                match value {
+                    Some(val) => std::env::set_var(key, val),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn default_journal_dir_honors_env_overrides_disable_flags_and_deterministic_hashing() {
+        let ws_a = tempfile::tempdir().unwrap();
+        let ws_b = tempfile::tempdir().unwrap();
+        let default_base = PathBuf::from("/fallback/rebar/journals");
+        let custom_base = PathBuf::from("/custom/journals");
+
+        let canonical_a = fs::canonicalize(ws_a.path()).unwrap();
+        let expected_key_a = &sha256_hex(canonical_a.to_string_lossy().as_bytes())[..16];
+        assert_eq!(expected_key_a.len(), 16);
+
+        // Pure resolver checks: disable flags, custom dir, whitespace fallback, distinct hashes.
+        for disabled in ["0", "false", "FALSE", "off", "no", " No "] {
+            assert_eq!(
+                resolve_journal_dir_with(
+                    ws_a.path(),
+                    Some(disabled),
+                    Some(custom_base.as_os_str()),
+                    Some(default_base.clone()),
+                ),
+                None,
+                "REBAR_JOURNAL={disabled:?} should disable persistence"
+            );
+        }
+
+        assert_eq!(
+            resolve_journal_dir_with(
+                ws_a.path(),
+                Some("1"),
+                Some(custom_base.as_os_str()),
+                Some(default_base.clone()),
+            ),
+            Some(custom_base.join(expected_key_a))
+        );
+
+        assert_eq!(
+            resolve_journal_dir_with(
+                ws_a.path(),
+                None,
+                Some(OsStr::new("   ")),
+                Some(default_base.clone()),
+            ),
+            Some(default_base.join(expected_key_a))
+        );
+
+        let dir_a =
+            resolve_journal_dir_with(ws_a.path(), None, None, Some(default_base.clone())).unwrap();
+        let dir_b =
+            resolve_journal_dir_with(ws_b.path(), None, None, Some(default_base.clone())).unwrap();
+        assert_ne!(dir_a, dir_b);
+
+        // Non-existent path falls back cleanly without failing.
+        let nonexistent = ws_a.path().join("does-not-exist-yet");
+        let expected_missing_key = &sha256_hex(nonexistent.to_string_lossy().as_bytes())[..16];
+        assert_eq!(
+            resolve_journal_dir_with(&nonexistent, None, None, Some(default_base)),
+            Some(PathBuf::from("/fallback/rebar/journals").join(expected_missing_key))
+        );
+
+        // End-to-end check of `default_journal_dir` reading real process environment variables.
+        let _env_guard = EnvRestoreGuard::capture(&["REBAR_JOURNAL", "REBAR_JOURNAL_DIR"]);
+        std::env::remove_var("REBAR_JOURNAL");
+        std::env::set_var("REBAR_JOURNAL_DIR", &custom_base);
+        assert_eq!(
+            default_journal_dir(ws_a.path()),
+            Some(custom_base.join(expected_key_a))
+        );
+
+        std::env::set_var("REBAR_JOURNAL", "0");
+        assert_eq!(default_journal_dir(ws_a.path()), None);
     }
 }
