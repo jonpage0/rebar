@@ -58,6 +58,9 @@ const EXIT_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
 const DIAGNOSTICS_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
 const DIAGNOSTICS_SETTLE_WINDOW: Duration = Duration::from_millis(250);
 const PROGRESS_WAIT_TIMEOUT: Duration = Duration::from_secs(12);
+const FLYCHECK_START_GRACE: Duration = Duration::from_millis(1_200);
+const FLYCHECK_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+const FLYCHECK_POST_END_SETTLE: Duration = Duration::from_millis(120);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_SHUTDOWN_WAIT: Duration = Duration::from_millis(500);
 const PROBE_MAX_STDERR_BYTES: usize = 4_096;
@@ -520,6 +523,78 @@ fn collect_local_node_bin_dirs(root_dir: &Path, cwd: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+/// Locate the native Rust `tsrs` executable packaged inside `@effect/tsgo-<os>-<arch>` under
+/// `node_modules` (supporting both flat npm/yarn/bun and pnpm symlink store layouts).
+///
+/// Running the native `tsrs` binary directly avoids the Node.js `effect-tsgo` wrapper setting
+/// `O_NONBLOCK` on inherited stdin fd 0 before `execve`, which causes `tsrs`'s blocking JSON-RPC
+/// reader to exit with `Resource temporarily unavailable (os error 35)`.
+fn resolve_effect_tsgo_native_tsrs(node_modules_dir: &Path) -> Option<PathBuf> {
+    let platform_pkgs: &[&str] = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        &["tsgo-darwin-arm64"]
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        &["tsgo-darwin-x64"]
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        &["tsgo-linux-x64", "tsgo-linux-x64-musl"]
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        &["tsgo-linux-arm64", "tsgo-linux-arm64-musl"]
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        &["tsgo-win32-x64"]
+    } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+        &["tsgo-win32-arm64"]
+    } else {
+        &[]
+    };
+    if platform_pkgs.is_empty() {
+        return None;
+    }
+
+    let bin_name = if cfg!(windows) { "tsrs.exe" } else { "tsrs" };
+    let direct_scope = node_modules_dir.join("@effect");
+    let mut scope_dirs = Vec::with_capacity(2);
+    if let Ok(canon_pkg) = std::fs::canonicalize(direct_scope.join("tsgo")) {
+        if let Some(pnpm_scope) = canon_pkg.parent() {
+            scope_dirs.push(pnpm_scope.to_path_buf());
+        }
+    }
+    if direct_scope.is_dir() && !scope_dirs.contains(&direct_scope) {
+        scope_dirs.push(direct_scope);
+    }
+
+    for scope_dir in scope_dirs {
+        for pkg in platform_pkgs {
+            let artifacts_dir = scope_dir.join(pkg).join("artifacts").join("tsrs");
+            let Ok(entries) = std::fs::read_dir(&artifacts_dir) else {
+                continue;
+            };
+            let mut version_dirs: Vec<PathBuf> = entries
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            version_dirs.sort();
+            version_dirs.reverse();
+            for ver_dir in version_dirs {
+                let candidate = ver_dir.join(bin_name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_effect_tsgo_tsrs_for_bin_dir(bin_dir: &Path) -> Option<(PathBuf, &'static [&'static str])> {
+    if let Some(node_modules_dir) = bin_dir.parent() {
+        if let Some(native_tsrs) = resolve_effect_tsgo_native_tsrs(node_modules_dir) {
+            return Some((native_tsrs, &["--lsp", "--stdio"]));
+        }
+    }
+    find_local_executable(bin_dir, "effect-tsgo")
+        .map(|p| (p, &["tsrs", "--lsp", "--stdio"] as &[&str]))
+}
+
 #[derive(Debug, Clone)]
 struct AnnotatedTsCandidate {
     candidate: ServerCandidate,
@@ -569,6 +644,26 @@ fn discover_typescript_candidates_with_override(
                 )));
             }
             let (server_id, args, init_opts) = infer_ts_override_path_spec(&resolved);
+            // If override points at `.../node_modules/.bin/effect-tsgo`, prefer the packaged
+            // native `tsrs` binary directly so Node.js doesn't set O_NONBLOCK on stdin.
+            if server_id == "effect-tsgo-tsrs" {
+                if let Some(bin_dir) = resolved.parent() {
+                    if bin_dir.file_name().is_some_and(|n| n == ".bin") {
+                        if let Some(nm_dir) = bin_dir.parent() {
+                            if let Some(native_tsrs) = resolve_effect_tsgo_native_tsrs(nm_dir) {
+                                push_unique(
+                                    server_id,
+                                    native_tsrs,
+                                    &["--lsp", "--stdio"],
+                                    init_opts,
+                                    &format!("override ({TS_SERVER_ENV_VAR})"),
+                                );
+                                return Ok(out);
+                            }
+                        }
+                    }
+                }
+            }
             push_unique(
                 server_id,
                 resolved,
@@ -579,8 +674,24 @@ fn discover_typescript_candidates_with_override(
             return Ok(out);
         }
         TsServerOverride::Named(forced_id) => {
+            if forced_id == "effect-tsgo-tsrs" {
+                for bin_dir in &local_bin_dirs {
+                    if let Some((cmd, args)) = find_effect_tsgo_tsrs_for_bin_dir(bin_dir) {
+                        push_unique(forced_id, cmd, args, json!({}), "project-local");
+                    }
+                }
+                if let Ok(p) = which::which("effect-tsgo") {
+                    push_unique(
+                        forced_id,
+                        p,
+                        &["tsrs", "--lsp", "--stdio"],
+                        json!({}),
+                        "PATH",
+                    );
+                }
+                return Ok(out);
+            }
             let (bin_name, args, init_opts): (&str, &[&str], Value) = match forced_id {
-                "effect-tsgo-tsrs" => ("effect-tsgo", &["tsrs", "--lsp", "--stdio"], json!({})),
                 "tsrs" => ("tsrs", &["--lsp", "--stdio"], json!({})),
                 "tsgo" => ("tsgo", &["--lsp", "--stdio"], json!({})),
                 "tsc-lsp" => ("tsc", &["--lsp", "--stdio"], json!({})),
@@ -610,19 +721,13 @@ fn discover_typescript_candidates_with_override(
     }
 
     // Default priority:
-    // 1. Project-local `effect-tsgo` (`effect-tsgo tsrs --lsp --stdio`)
+    // 1. Project-local `effect-tsgo` native `tsrs` (or `effect-tsgo tsrs --lsp --stdio`)
     // 2. Project-local `tsrs` (`tsrs --lsp --stdio`)
     // 3. `tsrs` on PATH (`tsrs --lsp --stdio`)
     // 4. Existing tsgo / tsc / typescript-language-server chain (project-local -> PATH -> bundled).
     for bin_dir in &local_bin_dirs {
-        if let Some(p) = find_local_executable(bin_dir, "effect-tsgo") {
-            push_unique(
-                "effect-tsgo-tsrs",
-                p,
-                &["tsrs", "--lsp", "--stdio"],
-                json!({}),
-                "project-local",
-            );
+        if let Some((cmd, args)) = find_effect_tsgo_tsrs_for_bin_dir(bin_dir) {
+            push_unique("effect-tsgo-tsrs", cmd, args, json!({}), "project-local");
         }
         if let Some(p) = find_local_executable(bin_dir, "tsrs") {
             push_unique("tsrs", p, &["--lsp", "--stdio"], json!({}), "project-local");
@@ -1602,6 +1707,43 @@ type PendingRequestMap = HashMap<i64, RpcResponseTx>;
 type ClientKey = (String, PathBuf);
 type StartLockMap = HashMap<ClientKey, Arc<Mutex<()>>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingFlycheck {
+    min_completed_seq: u64,
+    require_new_start_after: Option<u64>,
+}
+
+#[derive(Debug, Default)]
+struct ProgressState {
+    active: HashSet<String>,
+    flycheck_active: HashSet<String>,
+    flycheck_started_seq: u64,
+    flycheck_completed_seq: u64,
+    pending_flycheck: Option<PendingFlycheck>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ProgressSnapshot {
+    flycheck_started_seq: u64,
+    flycheck_completed_seq: u64,
+}
+
+#[derive(Debug, Clone)]
+struct DiagnosticsReport {
+    diagnostics: Vec<Diagnostic>,
+    /// Present when the language server was still running a background check (e.g. rust-analyzer
+    /// flycheck / `cargo check`) at timeout, so results may be incomplete.
+    incomplete_reason: Option<String>,
+    /// For Rust workspaces, other files in the same workspace that currently have compile errors
+    /// when the requested file reported no `rustc` errors (Cargo skips downstream targets like
+    /// binaries/tests when the library target fails to compile).
+    workspace_blocking_errors: Vec<(String, usize)>,
+}
+
+fn is_flycheck_progress_token(token: &str) -> bool {
+    token.to_ascii_lowercase().contains("flycheck")
+}
+
 struct LspClient {
     server_id: String,
     command_path: PathBuf,
@@ -1617,7 +1759,7 @@ struct LspClient {
     open_docs: Mutex<HashMap<String, OpenDocState>>,
     server_capabilities: RwLock<Value>,
     dynamic_capabilities: Arc<Mutex<HashMap<String, String>>>,
-    active_progress: Arc<Mutex<HashSet<String>>>,
+    progress: Arc<Mutex<ProgressState>>,
     progress_notify: Arc<Notify>,
     alive: Arc<AtomicBool>,
     reader_task: std::sync::Mutex<Option<JoinHandle<()>>>,
@@ -1696,7 +1838,7 @@ impl LspClient {
         let diagnostics = Arc::new(Mutex::new(DiagnosticsStore::default()));
         let diagnostics_notify = Arc::new(Notify::new());
         let dynamic_capabilities = Arc::new(Mutex::new(HashMap::new()));
-        let active_progress = Arc::new(Mutex::new(HashSet::new()));
+        let progress = Arc::new(Mutex::new(ProgressState::default()));
         let progress_notify = Arc::new(Notify::new());
         let alive = Arc::new(AtomicBool::new(true));
         let stderr_tail = Arc::new(Mutex::new(String::new()));
@@ -1740,7 +1882,7 @@ impl LspClient {
             let diagnostics = Arc::clone(&diagnostics);
             let diagnostics_notify = Arc::clone(&diagnostics_notify);
             let dynamic_capabilities = Arc::clone(&dynamic_capabilities);
-            let active_progress = Arc::clone(&active_progress);
+            let progress = Arc::clone(&progress);
             let progress_notify = Arc::clone(&progress_notify);
             let alive = Arc::clone(&alive);
             let stderr_tail = Arc::clone(&stderr_tail);
@@ -1783,7 +1925,7 @@ impl LspClient {
                             handle_server_notification(
                                 &diagnostics,
                                 &diagnostics_notify,
-                                &active_progress,
+                                &progress,
                                 &progress_notify,
                                 method,
                                 params,
@@ -1859,7 +2001,7 @@ impl LspClient {
             open_docs: Mutex::new(HashMap::new()),
             server_capabilities: RwLock::new(json!({})),
             dynamic_capabilities,
-            active_progress,
+            progress,
             progress_notify,
             alive,
             reader_task: std::sync::Mutex::new(Some(reader_handle)),
@@ -2144,6 +2286,14 @@ impl LspClient {
             .unwrap_or(false)
     }
 
+    async fn progress_snapshot(&self) -> ProgressSnapshot {
+        let state = self.progress.lock().await;
+        ProgressSnapshot {
+            flycheck_started_seq: state.flycheck_started_seq,
+            flycheck_completed_seq: state.flycheck_completed_seq,
+        }
+    }
+
     async fn wait_for_progress_idle(&self, budget: Duration, cancel: &CancellationToken) {
         let deadline = Instant::now() + budget;
         loop {
@@ -2151,7 +2301,7 @@ impl LspClient {
             tokio::pin!(notified);
             let _ = notified.as_mut().enable();
 
-            let is_busy = !self.active_progress.lock().await.is_empty();
+            let is_busy = !self.progress.lock().await.active.is_empty();
             if !is_busy || !self.is_alive() {
                 return;
             }
@@ -2163,6 +2313,190 @@ impl LspClient {
                 _ = cancel.cancelled() => return,
                 _ = &mut notified => {}
                 _ = tokio::time::sleep(remaining) => return,
+            }
+        }
+    }
+
+    async fn mark_rust_flycheck_pending(&self, triggered_by_save: bool) {
+        if self.language_family != LanguageFamily::Rust {
+            return;
+        }
+        let mut st = self.progress.lock().await;
+        let require_new_start_after = if triggered_by_save && !st.flycheck_active.is_empty() {
+            Some(st.flycheck_started_seq)
+        } else {
+            None
+        };
+        st.pending_flycheck = Some(PendingFlycheck {
+            min_completed_seq: st.flycheck_completed_seq,
+            require_new_start_after,
+        });
+    }
+
+    /// Wait for `rust-analyzer` flycheck (`cargo check`) triggered by a save/open to finish so
+    /// compiler-only errors (borrow checker, typeck, unused warnings) are never missed.
+    ///
+    /// Returns `Ok(None)` once flycheck finishes cleanly (or was not running / disabled after the
+    /// start grace window), or `Ok(Some(reason))` if the check is still running at timeout.
+    async fn wait_for_rust_flycheck(
+        &self,
+        before: ProgressSnapshot,
+        expect_new_run: bool,
+        cancel: &CancellationToken,
+    ) -> RebarResult<Option<String>> {
+        self.wait_for_rust_flycheck_with_timeouts(
+            before,
+            expect_new_run,
+            FLYCHECK_START_GRACE,
+            FLYCHECK_WAIT_TIMEOUT,
+            FLYCHECK_POST_END_SETTLE,
+            cancel,
+        )
+        .await
+    }
+
+    async fn wait_for_rust_flycheck_with_timeouts(
+        &self,
+        before: ProgressSnapshot,
+        expect_new_run: bool,
+        start_grace: Duration,
+        wait_timeout: Duration,
+        post_end_settle: Duration,
+        cancel: &CancellationToken,
+    ) -> RebarResult<Option<String>> {
+        let pending_at_entry = self.progress.lock().await.pending_flycheck;
+        let effective_expect = expect_new_run || pending_at_entry.is_some();
+        let target_completed_seq = match pending_at_entry {
+            Some(p) => p.min_completed_seq,
+            None => before.flycheck_completed_seq,
+        };
+        let require_new_start_after = pending_at_entry.and_then(|p| p.require_new_start_after);
+
+        let total_deadline = Instant::now() + wait_timeout;
+        let mut idle_grace_since: Option<Instant> = None;
+        let mut settled_since: Option<Instant> = None;
+
+        loop {
+            if cancel.is_cancelled() {
+                return Err(RebarError::Cancelled("diagnostics cancelled.".to_string()));
+            }
+
+            let notified = self.progress_notify.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+
+            if !self.is_alive() {
+                let tail = compact_probe_output(&self.stderr_tail.lock().await);
+                return Err(RebarError::External(if tail.is_empty() {
+                    format!(
+                        "LSP server '{}' exited before completing cargo check.",
+                        self.server_id
+                    )
+                } else {
+                    format!(
+                        "LSP server '{}' exited before completing cargo check: {tail}",
+                        self.server_id
+                    )
+                }));
+            }
+
+            let (active_empty, flycheck_empty, started_seq, completed_seq) = {
+                let st = self.progress.lock().await;
+                (
+                    st.active.is_empty(),
+                    st.flycheck_active.is_empty(),
+                    st.flycheck_started_seq,
+                    st.flycheck_completed_seq,
+                )
+            };
+
+            let now = Instant::now();
+
+            // Unchanged file and a prior flycheck already finished with nothing running now.
+            if !effective_expect && flycheck_empty && completed_seq > 0 && active_empty {
+                return Ok(None);
+            }
+
+            let start_satisfied = require_new_start_after.is_none_or(|s| started_seq > s);
+            let finished_after_target =
+                flycheck_empty && start_satisfied && completed_seq > target_completed_seq;
+
+            // A flycheck completed after `target_completed_seq` and none is currently active: wait
+            // a brief settle window so cancelled-and-restarted flychecks or in-flight
+            // publishDiagnostics notifications arrive before we read the diagnostics store.
+            if finished_after_target {
+                idle_grace_since = None;
+                match settled_since {
+                    None => settled_since = Some(now),
+                    Some(since) if now.duration_since(since) >= post_end_settle => {
+                        let mut st = self.progress.lock().await;
+                        if st.pending_flycheck == pending_at_entry {
+                            st.pending_flycheck = None;
+                        }
+                        return Ok(None);
+                    }
+                    Some(_) => {}
+                }
+            } else {
+                settled_since = None;
+                let flycheck_in_progress = !flycheck_empty
+                    || (started_seq > before.flycheck_started_seq && start_satisfied);
+                if !flycheck_in_progress && active_empty {
+                    // Server is completely idle and hasn't launched flycheck yet: allow
+                    // `start_grace` for `didSave` -> `flycheck/0 begin`, then proceed
+                    // (handles workspaces with `checkOnSave = false`).
+                    match idle_grace_since {
+                        None => idle_grace_since = Some(now),
+                        Some(since) if now.duration_since(since) >= start_grace => {
+                            let mut st = self.progress.lock().await;
+                            if st.pending_flycheck == pending_at_entry {
+                                st.pending_flycheck = None;
+                            }
+                            return Ok(None);
+                        }
+                        Some(_) => {}
+                    }
+                } else {
+                    // Either flycheck is running or startup indexing (`Fetching`/`cachePriming`)
+                    // is in progress: don't let startup indexing consume the start grace window.
+                    idle_grace_since = None;
+                }
+            }
+
+            if now >= total_deadline {
+                let still_running = !flycheck_empty
+                    || !active_empty
+                    || (started_seq > before.flycheck_started_seq
+                        && completed_seq <= target_completed_seq);
+                if still_running {
+                    return Ok(Some(format!(
+                        "cargo check ({} flycheck) is still running after {}s; results may be incomplete",
+                        self.server_id,
+                        wait_timeout.as_secs()
+                    )));
+                }
+                return Ok(None);
+            }
+
+            let remaining = total_deadline.saturating_duration_since(now);
+            let sleep_dur = if let Some(since) = settled_since {
+                post_end_settle
+                    .saturating_sub(now.duration_since(since))
+                    .min(remaining)
+            } else if let Some(since) = idle_grace_since {
+                start_grace
+                    .saturating_sub(now.duration_since(since))
+                    .min(remaining)
+            } else {
+                Duration::from_millis(100).min(remaining)
+            };
+
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    return Err(RebarError::Cancelled("diagnostics cancelled.".to_string()));
+                }
+                _ = &mut notified => {}
+                _ = tokio::time::sleep(sleep_dur) => {}
             }
         }
     }
@@ -2214,6 +2548,8 @@ impl LspClient {
                 store.pulled.remove(&key);
             }
 
+            self.mark_rust_flycheck_pending(true).await;
+
             self.notify(
                 "textDocument/didChange",
                 json!({
@@ -2244,6 +2580,13 @@ impl LspClient {
             );
             drop(docs);
 
+            let trigger_save_after_open = self.language_family == LanguageFamily::Rust
+                && self.progress.lock().await.flycheck_completed_seq > 0;
+            if self.language_family == LanguageFamily::Rust {
+                self.mark_rust_flycheck_pending(trigger_save_after_open)
+                    .await;
+            }
+
             self.notify(
                 "textDocument/didOpen",
                 json!({
@@ -2257,13 +2600,26 @@ impl LspClient {
             )
             .await?;
 
+            // For Rust (`rust-analyzer`), also notify `didSave` on initial open when a prior
+            // flycheck has already finished so externally modified files trigger a fresh check.
+            if trigger_save_after_open {
+                let save_params = if self.save_includes_text().await {
+                    json!({ "textDocument": { "uri": uri.as_str() }, "text": content })
+                } else {
+                    json!({ "textDocument": { "uri": uri.as_str() } })
+                };
+                let _ = self.notify("textDocument/didSave", save_params).await;
+            }
+
             Ok((uri, version, true))
         }
     }
 
     /// Reconcile every already-open document against current disk contents so external
     /// edits (`block_edit`, `ast_edit`, or user writes) are never shadowed by stale overlays.
-    async fn reconcile_open_docs(&self, exclude_key: Option<&str>) {
+    /// Returns `true` if any open document changed or was closed.
+    async fn reconcile_open_docs(&self, exclude_key: Option<&str>) -> bool {
+        let mut any_changed = false;
         let snapshot: Vec<(String, PathBuf, String, [u8; 32])> = {
             let docs = self.open_docs.lock().await;
             docs.iter()
@@ -2283,12 +2639,14 @@ impl LspClient {
             match tokio::fs::read_to_string(&path).await {
                 Ok(content) => {
                     if sha256_bytes(&content) != prev_hash {
+                        any_changed = true;
                         let _ = self
                             .sync_file_content(&path, &language_id, &content, false)
                             .await;
                     }
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    any_changed = true;
                     if let Ok(uri) = path_to_url(&path) {
                         let _ = self
                             .notify(
@@ -2305,6 +2663,7 @@ impl LspClient {
                 Err(_) => {}
             }
         }
+        any_changed
     }
 
     /// Close any open document at or under `target_path` (`didClose`) and clear its diagnostics.
@@ -2357,19 +2716,78 @@ impl LspClient {
         self.diagnostics.lock().await.revision
     }
 
+    /// Inspect other files in the same Rust workspace for compile errors that can prevent
+    /// `cargo check` from compiling downstream targets (such as binaries/tests when `lib.rs` fails).
+    async fn rust_workspace_blocking_errors(
+        &self,
+        target_key: &str,
+        target_diags: &[Diagnostic],
+        cwd: &Path,
+    ) -> Vec<(String, usize)> {
+        if self.language_family != LanguageFamily::Rust {
+            return Vec::new();
+        }
+        // If `rustc` emitted any diagnostic (error or warning) on the target file itself,
+        // rustc definitely compiled this target.
+        let target_has_rustc_diag = target_diags.iter().any(|d| {
+            d.source
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("rustc"))
+        });
+        if target_has_rustc_diag {
+            return Vec::new();
+        }
+
+        let store = self.diagnostics.lock().await;
+        let mut blocking: Vec<(String, usize)> = Vec::new();
+        for (other_key, rec) in &store.published {
+            if other_key == target_key {
+                continue;
+            }
+            let err_count = rec
+                .diagnostics
+                .iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .count();
+            if err_count > 0 {
+                blocking.push((format_rel_path(Path::new(other_key), cwd), err_count));
+            }
+        }
+        blocking.sort();
+        blocking
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn fetch_diagnostics(
         &self,
         uri: &Url,
         expected_version: i32,
         min_revision: u64,
+        before_progress: ProgressSnapshot,
+        expect_flycheck_run: bool,
+        cwd: &Path,
         cancel: &CancellationToken,
-    ) -> RebarResult<Vec<Diagnostic>> {
+    ) -> RebarResult<DiagnosticsReport> {
         let key = uri_norm_key(uri);
 
-        // Prefer LSP 3.17 pull diagnostics when advertised (e.g. TypeScript 7 `tsc --lsp` / `tsgo`).
+        // For Rust (`rust-analyzer`), `textDocument/diagnostic` only returns native rust-analyzer
+        // diagnostics; `rustc` errors (borrow checker, typeck, warnings) arrive asynchronously via
+        // `textDocument/publishDiagnostics` bracketed by `$/progress` `flycheck` tokens. Wait for
+        // flycheck to finish BEFORE reading published diagnostics or pulling native diagnostics.
+        let mut incomplete_reason = if self.language_family == LanguageFamily::Rust {
+            self.wait_for_rust_flycheck(before_progress, expect_flycheck_run, cancel)
+                .await?
+        } else {
+            None
+        };
+
+        // Prefer LSP 3.17 pull diagnostics when advertised (e.g. TypeScript 7 `tsrs` / `tsgo` / `tsc --lsp`,
+        // and native rust-analyzer diagnostics merged with flycheck's published diagnostics).
         if self.supports_pull_diagnostics().await {
-            self.wait_for_progress_idle(PROGRESS_WAIT_TIMEOUT, cancel)
-                .await;
+            if self.language_family != LanguageFamily::Rust {
+                self.wait_for_progress_idle(PROGRESS_WAIT_TIMEOUT, cancel)
+                    .await;
+            }
 
             let deadline = Instant::now() + DIAGNOSTICS_WAIT_TIMEOUT;
             let mut pull_fallback = false;
@@ -2412,16 +2830,33 @@ impl LspClient {
                                     .unwrap_or_default();
                                 merge_diagnostics(pulled, published)
                             };
-                            return Ok(merged);
+                            let workspace_blocking_errors = self
+                                .rust_workspace_blocking_errors(&key, &merged, cwd)
+                                .await;
+                            return Ok(DiagnosticsReport {
+                                diagnostics: merged,
+                                incomplete_reason,
+                                workspace_blocking_errors,
+                            });
                         } else if kind == "unchanged" {
-                            let store = self.diagnostics.lock().await;
-                            let pulled = store.pulled.get(&key).cloned().unwrap_or_default();
-                            let published = store
-                                .published
-                                .get(&key)
-                                .map(|r| r.diagnostics.clone())
-                                .unwrap_or_default();
-                            return Ok(merge_diagnostics(pulled, published));
+                            let merged = {
+                                let store = self.diagnostics.lock().await;
+                                let pulled = store.pulled.get(&key).cloned().unwrap_or_default();
+                                let published = store
+                                    .published
+                                    .get(&key)
+                                    .map(|r| r.diagnostics.clone())
+                                    .unwrap_or_default();
+                                merge_diagnostics(pulled, published)
+                            };
+                            let workspace_blocking_errors = self
+                                .rust_workspace_blocking_errors(&key, &merged, cwd)
+                                .await;
+                            return Ok(DiagnosticsReport {
+                                diagnostics: merged,
+                                incomplete_reason,
+                                workspace_blocking_errors,
+                            });
                         } else {
                             pull_fallback = true;
                             break;
@@ -2481,7 +2916,13 @@ impl LspClient {
                         .map(|r| r.diagnostics.clone())
                 };
                 if let Some(diags) = maybe_fresh {
-                    return Ok(diags);
+                    let workspace_blocking_errors =
+                        self.rust_workspace_blocking_errors(&key, &diags, cwd).await;
+                    return Ok(DiagnosticsReport {
+                        diagnostics: diags,
+                        incomplete_reason,
+                        workspace_blocking_errors,
+                    });
                 }
                 let tail = compact_probe_output(&self.stderr_tail.lock().await);
                 return Err(RebarError::External(if tail.is_empty() {
@@ -2505,7 +2946,14 @@ impl LspClient {
             if let Some(record) = maybe_record {
                 if record.revision > min_revision {
                     if record.version == Some(expected_version) {
-                        return Ok(record.diagnostics);
+                        let workspace_blocking_errors = self
+                            .rust_workspace_blocking_errors(&key, &record.diagnostics, cwd)
+                            .await;
+                        return Ok(DiagnosticsReport {
+                            diagnostics: record.diagnostics,
+                            incomplete_reason,
+                            workspace_blocking_errors,
+                        });
                     }
                     let now = Instant::now();
                     if last_seen_rev != Some(record.revision) {
@@ -2513,7 +2961,14 @@ impl LspClient {
                         settled_since = Some(now);
                     } else if let Some(since) = settled_since {
                         if now.duration_since(since) >= DIAGNOSTICS_SETTLE_WINDOW {
-                            return Ok(record.diagnostics);
+                            let workspace_blocking_errors = self
+                                .rust_workspace_blocking_errors(&key, &record.diagnostics, cwd)
+                                .await;
+                            return Ok(DiagnosticsReport {
+                                diagnostics: record.diagnostics,
+                                incomplete_reason,
+                                workspace_blocking_errors,
+                            });
                         }
                     }
                 }
@@ -2521,12 +2976,29 @@ impl LspClient {
 
             let now = Instant::now();
             if now >= deadline {
-                let store = self.diagnostics.lock().await;
-                return Ok(store
-                    .published
-                    .get(&key)
-                    .map(|r| r.diagnostics.clone())
-                    .unwrap_or_default());
+                let still_busy = !self.progress.lock().await.active.is_empty();
+                if still_busy && incomplete_reason.is_none() {
+                    incomplete_reason = Some(format!(
+                        "{} check is still running after {}s; results may be incomplete",
+                        self.server_id,
+                        DIAGNOSTICS_WAIT_TIMEOUT.as_secs()
+                    ));
+                }
+                let diags = {
+                    let store = self.diagnostics.lock().await;
+                    store
+                        .published
+                        .get(&key)
+                        .map(|r| r.diagnostics.clone())
+                        .unwrap_or_default()
+                };
+                let workspace_blocking_errors =
+                    self.rust_workspace_blocking_errors(&key, &diags, cwd).await;
+                return Ok(DiagnosticsReport {
+                    diagnostics: diags,
+                    incomplete_reason,
+                    workspace_blocking_errors,
+                });
             }
 
             let sleep_dur = match settled_since {
@@ -2732,7 +3204,7 @@ async fn handle_server_request(
 async fn handle_server_notification(
     diagnostics: &Arc<Mutex<DiagnosticsStore>>,
     diagnostics_notify: &Arc<Notify>,
-    active_progress: &Arc<Mutex<HashSet<String>>>,
+    progress: &Arc<Mutex<ProgressState>>,
     progress_notify: &Arc<Notify>,
     method: &str,
     params: Value,
@@ -2770,16 +3242,35 @@ async fn handle_server_notification(
                 .and_then(Value::as_str);
             match kind {
                 Some("begin") => {
-                    active_progress.lock().await.insert(token);
+                    let mut guard = progress.lock().await;
+                    guard.active.insert(token.clone());
+                    if is_flycheck_progress_token(&token) {
+                        guard.flycheck_active.insert(token);
+                        guard.flycheck_started_seq += 1;
+                    }
+                    drop(guard);
+                    progress_notify.notify_waiters();
                 }
                 Some("end") => {
-                    let mut guard = active_progress.lock().await;
-                    guard.remove(&token);
-                    let empty = guard.is_empty();
-                    drop(guard);
-                    if empty {
-                        progress_notify.notify_waiters();
+                    let mut guard = progress.lock().await;
+                    guard.active.remove(&token);
+                    if is_flycheck_progress_token(&token) {
+                        guard.flycheck_active.remove(&token);
+                        guard.flycheck_completed_seq += 1;
+                        if let Some(pending) = guard.pending_flycheck {
+                            let start_ok = pending
+                                .require_new_start_after
+                                .is_none_or(|s| guard.flycheck_started_seq > s);
+                            if guard.flycheck_active.is_empty()
+                                && start_ok
+                                && guard.flycheck_completed_seq > pending.min_completed_seq
+                            {
+                                guard.pending_flycheck = None;
+                            }
+                        }
                     }
+                    drop(guard);
+                    progress_notify.notify_waiters();
                 }
                 _ => {}
             }
@@ -3681,7 +4172,7 @@ fn format_post_edit_diagnostics(
         format!(" [via {}]", checked_servers.join(", "))
     };
 
-    let mut out = if checked_files == 0 {
+    let mut out = if checked_files == 0 && filtered.is_empty() {
         format!(
             "Diagnostics (post-edit): could not check {} file(s) (0 checked)",
             unchecked.len()
@@ -3700,9 +4191,15 @@ fn format_post_edit_diagnostics(
                 errors += 1;
             }
         }
-        let mut header = format!(
-            "Diagnostics (post-edit): {errors} error(s), {warnings} warning(s) across {checked_files} checked file(s){server_tag}"
-        );
+        let mut header = if checked_files == 0 {
+            format!(
+                "Diagnostics (post-edit): {errors} error(s), {warnings} warning(s) reported so far (0 fully checked){server_tag}"
+            )
+        } else {
+            format!(
+                "Diagnostics (post-edit): {errors} error(s), {warnings} warning(s) across {checked_files} checked file(s){server_tag}"
+            )
+        };
         let shown = filtered.len().min(POST_EDIT_DIAGNOSTICS_LIMIT);
         for (rel, d) in filtered.iter().take(shown) {
             let _ = write!(header, "\n  {}", format_diagnostic_line(d, rel));
@@ -3718,7 +4215,7 @@ fn format_post_edit_diagnostics(
     };
 
     if !unchecked.is_empty() {
-        if checked_files > 0 {
+        if checked_files > 0 || !filtered.is_empty() {
             let _ = write!(
                 out,
                 "\nUnchecked file(s) ({} could not be checked):",
@@ -5710,7 +6207,8 @@ pub async fn run_lsp_detailed_with_budget(
     let target_key = uri_norm_key(&target_uri_preview);
 
     // Sync any other open documents from disk so cross-file queries never see stale overlays.
-    client.reconcile_open_docs(Some(&target_key)).await;
+    let before_reconcile_progress = client.progress_snapshot().await;
+    let reconciled_any = client.reconcile_open_docs(Some(&target_key)).await;
 
     match action {
         "diagnostics" => {
@@ -5719,53 +6217,111 @@ pub async fn run_lsp_detailed_with_budget(
                 c: &LspClient,
                 file: &Path,
                 language_id: &str,
+                before_progress: ProgressSnapshot,
+                reconciled_any: bool,
+                cwd: &Path,
                 cancel: &CancellationToken,
-            ) -> RebarResult<Vec<Diagnostic>> {
+            ) -> RebarResult<DiagnosticsReport> {
                 let pull_supported = c.supports_pull_diagnostics().await;
                 let before_rev = c.diagnostics_revision().await;
-                let (uri, version, _) = c
+                let (uri, version, changed_or_opened) = c
                     .sync_file_from_disk(file, language_id, !pull_supported)
                     .await?;
-                c.fetch_diagnostics(&uri, version, before_rev, cancel).await
+                c.fetch_diagnostics(
+                    &uri,
+                    version,
+                    before_rev,
+                    before_progress,
+                    changed_or_opened || reconciled_any,
+                    cwd,
+                    cancel,
+                )
+                .await
             }
 
-            let mut diags =
-                match sync_and_fetch(&active_client, &target_file, language_id, &cancel).await {
-                    Ok(d) => d,
-                    Err(first_err) if !active_client.is_alive() && !cancel.is_cancelled() => {
-                        // Server crashed mid-check (e.g. tsrs segfault): demote it and retry once on the fallback server.
-                        manager.record_crashed_client(&active_client).await;
-                        match manager
-                            .get_or_start_for_file(&target_file, cwd, &cancel)
-                            .await
+            let mut report = match sync_and_fetch(
+                &active_client,
+                &target_file,
+                language_id,
+                before_reconcile_progress,
+                reconciled_any,
+                cwd,
+                &cancel,
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(first_err) if !active_client.is_alive() && !cancel.is_cancelled() => {
+                    // Server crashed mid-check (e.g. tsrs segfault): demote it and retry once on the fallback server.
+                    manager.record_crashed_client(&active_client).await;
+                    match manager
+                        .get_or_start_for_file(&target_file, cwd, &cancel)
+                        .await
+                    {
+                        Ok((fallback, _))
+                            if fallback.command_path != active_client.command_path =>
                         {
-                            Ok((fallback, _))
-                                if fallback.command_path != active_client.command_path =>
-                            {
-                                active_client = fallback;
-                                sync_and_fetch(&active_client, &target_file, language_id, &cancel)
-                                    .await?
-                            }
-                            _ => return Err(first_err),
+                            active_client = fallback;
+                            let fb_prog = active_client.progress_snapshot().await;
+                            sync_and_fetch(
+                                &active_client,
+                                &target_file,
+                                language_id,
+                                fb_prog,
+                                false,
+                                cwd,
+                                &cancel,
+                            )
+                            .await?
                         }
+                        _ => return Err(first_err),
                     }
-                    Err(err) => return Err(err),
-                };
-            sort_diagnostics(&mut diags);
+                }
+                Err(err) => return Err(err),
+            };
+            sort_diagnostics(&mut report.diagnostics);
 
             let rel_path = format_rel_path(&target_file, cwd);
             let server_id = active_client.server_id.as_str();
-            if diags.is_empty() {
+
+            let blocking_note = if report.workspace_blocking_errors.is_empty() {
+                None
+            } else {
+                let blockers = report
+                    .workspace_blocking_errors
+                    .iter()
+                    .map(|(p, n)| {
+                        let noun = if *n == 1 { "error" } else { "errors" };
+                        format!("{p}: {n} {noun}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Some(blockers)
+            };
+
+            if report.diagnostics.is_empty() {
+                if let Some(reason) = report.incomplete_reason {
+                    return Ok(LspDetailedResult::plain(ToolResult::text(format!(
+                        "{rel_path}: check still running, results may be incomplete ({reason}) (via {server_id})"
+                    ))));
+                }
+                if let Some(blockers) = blocking_note {
+                    return Ok(LspDetailedResult::plain(ToolResult::text(format!(
+                        "{rel_path}: not checked by rustc (via {server_id}) — another target/file in this Rust workspace has compile errors ({blockers}). Fix those errors first and re-check."
+                    ))));
+                }
                 return Ok(LspDetailedResult::plain(ToolResult::text(format!(
                     "{rel_path}: no issues (via {server_id})"
                 ))));
             }
+
+            let diags = &report.diagnostics;
             let total = diags.len();
             let preview_limit = args.limit.unwrap_or(DEFAULT_PREVIEW_ITEMS);
 
             let mut all_lines = Vec::with_capacity(total);
             let mut items = Vec::with_capacity(total);
-            for d in &diags {
+            for d in diags {
                 all_lines.push(format_diagnostic_line(d, &rel_path));
                 let mut item = diagnostic_to_json(d, &rel_path);
                 if let Some(obj) = item.as_object_mut() {
@@ -5774,7 +6330,19 @@ pub async fn run_lsp_detailed_with_budget(
                 items.push(item);
             }
             let header = format!("Diagnostics for {rel_path} (via {server_id}):");
-            let full_text = format!("{header}\n{}", all_lines.join("\n"));
+            let mut status_suffix = String::new();
+            if let Some(reason) = &report.incomplete_reason {
+                let _ = write!(
+                    status_suffix,
+                    "\nNote: check still running, results may be incomplete ({reason})."
+                );
+            } else if let Some(blockers) = &blocking_note {
+                let _ = write!(
+                    status_suffix,
+                    "\nNote: {rel_path} was not checked by rustc because another target/file in this Rust workspace has compile errors ({blockers})."
+                );
+            }
+            let full_text = format!("{header}\n{}{status_suffix}", all_lines.join("\n"));
             let budgeted = render_budgeted_list(
                 Some(&header),
                 &all_lines,
@@ -5783,7 +6351,7 @@ pub async fn run_lsp_detailed_with_budget(
                 "diagnostic(s)",
             );
             let preview_text = if budgeted.truncated {
-                budgeted.preview_text
+                format!("{}{status_suffix}", budgeted.preview_text)
             } else {
                 full_text.clone()
             };
@@ -7411,6 +7979,8 @@ pub async fn collect_post_edit_diagnostics(
         uri: Url,
         version: i32,
         before_rev: u64,
+        before_progress: ProgressSnapshot,
+        changed_or_opened: bool,
     }
 
     let mut failed_roots: HashMap<(LanguageFamily, PathBuf), String> = HashMap::new();
@@ -7445,11 +8015,12 @@ pub async fn collect_post_edit_diagnostics(
 
         let pull_supported = client.supports_pull_diagnostics().await;
         let before_rev = client.diagnostics_revision().await;
+        let before_progress = client.progress_snapshot().await;
         match client
             .sync_file_from_disk(&path, language_id, !pull_supported)
             .await
         {
-            Ok((uri, version, _)) => {
+            Ok((uri, version, changed_or_opened)) => {
                 let client_key = (
                     client.language_family.id().to_string(),
                     client.root_dir.clone(),
@@ -7467,6 +8038,8 @@ pub async fn collect_post_edit_diagnostics(
                     uri,
                     version,
                     before_rev,
+                    before_progress,
+                    changed_or_opened,
                 });
             }
             Err(err) => {
@@ -7482,11 +8055,17 @@ pub async fn collect_post_edit_diagnostics(
         return Some(format_post_edit_diagnostics(0, &[], &unchecked, &[]));
     }
 
+    let mut reconciled_clients: HashSet<(String, PathBuf)> = HashSet::new();
     for client in &active_clients {
         if cancel.is_cancelled() {
             break;
         }
-        client.reconcile_open_docs(None).await;
+        if client.reconcile_open_docs(None).await {
+            reconciled_clients.insert((
+                client.language_family.id().to_string(),
+                client.root_dir.clone(),
+            ));
+        }
     }
 
     let mut checked_files = 0usize;
@@ -7498,53 +8077,87 @@ pub async fn collect_post_edit_diagnostics(
             unchecked.push((target.rel_path, "diagnostics cancelled".to_string()));
             continue;
         }
-        match target
+        let client_key = (
+            target.client.language_family.id().to_string(),
+            target.client.root_dir.clone(),
+        );
+        let expect_flycheck = target.changed_or_opened || reconciled_clients.contains(&client_key);
+
+        let fetch_res = match target
             .client
-            .fetch_diagnostics(&target.uri, target.version, target.before_rev, &cancel)
+            .fetch_diagnostics(
+                &target.uri,
+                target.version,
+                target.before_rev,
+                target.before_progress,
+                expect_flycheck,
+                cwd,
+                &cancel,
+            )
             .await
         {
-            Ok(diags) => {
-                checked_files += 1;
-                checked_servers.insert(target.client.server_id.clone());
-                for d in diags {
-                    collected.push((target.rel_path.clone(), d));
-                }
-            }
+            Ok(rep) => Ok((target.client.server_id.clone(), rep)),
             Err(err) if !target.client.is_alive() && !cancel.is_cancelled() => {
                 // Server crashed mid-check (e.g. tsrs segfault): demote it and retry once on fallback server.
                 manager.record_crashed_client(&target.client).await;
-                let fallback_res = match manager
+                match manager
                     .get_or_start_for_family(target.family, &target.root_dir, cwd, &cancel)
                     .await
                 {
                     Ok(fb) if fb.command_path != target.client.command_path => {
                         let pull = fb.supports_pull_diagnostics().await;
                         let rev = fb.diagnostics_revision().await;
+                        let prog = fb.progress_snapshot().await;
                         match fb
                             .sync_file_from_disk(&target.path, target.language_id, !pull)
                             .await
                         {
-                            Ok((uri, ver, _)) => fb
-                                .fetch_diagnostics(&uri, ver, rev, &cancel)
+                            Ok((uri, ver, changed)) => fb
+                                .fetch_diagnostics(&uri, ver, rev, prog, changed, cwd, &cancel)
                                 .await
-                                .map(|diags| (fb.server_id.clone(), diags)),
+                                .map(|rep| (fb.server_id.clone(), rep)),
                             Err(sync_err) => Err(sync_err),
                         }
                     }
                     Ok(_) => Err(err),
                     Err(_) => Err(err),
-                };
-                match fallback_res {
-                    Ok((fb_server_id, diags)) => {
-                        checked_files += 1;
-                        checked_servers.insert(fb_server_id);
-                        for d in diags {
-                            collected.push((target.rel_path.clone(), d));
-                        }
-                    }
-                    Err(final_err) => {
-                        unchecked.push((target.rel_path, final_err.to_string()));
-                    }
+                }
+            }
+            Err(err) => Err(err),
+        };
+
+        match fetch_res {
+            Ok((server_id, rep)) => {
+                let has_incomplete = rep.incomplete_reason.is_some();
+                let has_blockers = !rep.workspace_blocking_errors.is_empty();
+                for d in &rep.diagnostics {
+                    collected.push((target.rel_path.clone(), d.clone()));
+                }
+                if let Some(reason) = rep.incomplete_reason {
+                    unchecked.push((
+                        target.rel_path.clone(),
+                        format!("check still running, results may be incomplete ({reason})"),
+                    ));
+                } else if has_blockers {
+                    let blockers = rep
+                        .workspace_blocking_errors
+                        .iter()
+                        .map(|(p, n)| {
+                            let noun = if *n == 1 { "error" } else { "errors" };
+                            format!("{p}: {n} {noun}")
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    unchecked.push((
+                        target.rel_path.clone(),
+                        format!("not checked by rustc (blocked by compile errors in {blockers})"),
+                    ));
+                }
+                if !has_incomplete && !has_blockers {
+                    checked_files += 1;
+                    checked_servers.insert(server_id);
+                } else if !rep.diagnostics.is_empty() {
+                    checked_servers.insert(server_id);
                 }
             }
             Err(err) => {
@@ -9571,5 +10184,354 @@ while True:
             "{}",
             with_note.preview_text
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rust_flycheck_wait_catches_async_rustc_diagnostics_and_flags_blocked_targets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = canonicalize_or_normalize(dir.path());
+        std::fs::create_dir_all(cwd.join("src")).unwrap();
+        let lib_rs = cwd.join("src/lib.rs");
+        let main_rs = cwd.join("src/main.rs");
+        std::fs::write(&lib_rs, "pub fn ok() {}\n").unwrap();
+        std::fs::write(&main_rs, "fn main() { let s = String::new(); drop(s); }\n").unwrap();
+
+        let lib_uri = path_to_url(&lib_rs).unwrap();
+        let main_uri = path_to_url(&main_rs).unwrap();
+
+        // Mock rust-analyzer: advertises pull diagnostics (returning [] for rustc-only errors),
+        // and runs async $/progress rust-analyzer/flycheck/0 -> publishDiagnostics -> end on didSave.
+        let mock_ra = cwd.join("mock-rust-analyzer");
+        let script = format!(
+            r#"#!/bin/sh
+python3 -u -c '
+import sys, json, time, threading
+
+LIB_URI = {lib_uri:?}
+MAIN_URI = {main_uri:?}
+lock = threading.Lock()
+docs = {{}}
+
+def read_msg():
+    cl = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line: return None
+        if line in (b"\r\n", b"\n"): break
+        if line.lower().startswith(b"content-length:"):
+            cl = int(line.split(b":", 1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(cl)) if cl else None
+
+def send(obj):
+    b = json.dumps(obj).encode()
+    with lock:
+        sys.stdout.buffer.write(f"Content-Length: {{len(b)}}\r\n\r\n".encode() + b)
+        sys.stdout.buffer.flush()
+
+def run_flycheck(delay_begin, delay_end, hang=False):
+    time.sleep(delay_begin)
+    send({{"jsonrpc":"2.0","method":"$/progress","params":{{"token":"rust-analyzer/flycheck/0","value":{{"kind":"begin","title":"cargo check"}}}}}})
+    if hang:
+        return
+    time.sleep(delay_end)
+    lib_text = docs.get(LIB_URI, "")
+    main_text = docs.get(MAIN_URI, "")
+    if "BROKEN_LIB" in lib_text:
+        send({{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{{"uri":LIB_URI,"diagnostics":[{{"range":{{"start":{{"line":0,"character":0}},"end":{{"line":0,"character":5}}}},"severity":1,"source":"rustc","message":"expected item, found BROKEN_LIB"}}]}}}})
+        # Cargo skips binary target when lib target fails, so rust-analyzer publishes [] for main.rs.
+        send({{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{{"uri":MAIN_URI,"diagnostics":[]}}}})
+    elif "USE_AFTER_MOVE" in main_text:
+        send({{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{{"uri":LIB_URI,"diagnostics":[]}}}})
+        send({{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{{"uri":MAIN_URI,"diagnostics":[{{"range":{{"start":{{"line":0,"character":12}},"end":{{"line":0,"character":13}}}},"severity":1,"source":"rustc","code":"E0382","message":"borrow of moved value: s"}}]}}}})
+    else:
+        send({{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{{"uri":LIB_URI,"diagnostics":[]}}}})
+        send({{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{{"uri":MAIN_URI,"diagnostics":[]}}}})
+    send({{"jsonrpc":"2.0","method":"$/progress","params":{{"token":"rust-analyzer/flycheck/0","value":{{"kind":"end"}}}}}})
+
+while True:
+    m = read_msg()
+    if m is None: break
+    meth = m.get("method")
+    if meth == "initialize":
+        send({{"jsonrpc":"2.0","id":m["id"],"result":{{"capabilities":{{"textDocumentSync":{{"openClose":True,"change":1,"save":{{"includeText":True}}}},"diagnosticProvider":{{"interFileDependencies":True,"workspaceDiagnostics":False}}}}}}}})
+    elif meth == "initialized":
+        threading.Thread(target=run_flycheck, args=(0.05, 0.08), daemon=True).start()
+    elif meth == "textDocument/didOpen":
+        td = m["params"]["textDocument"]
+        docs[td["uri"]] = td["text"]
+    elif meth == "textDocument/didChange":
+        uri = m["params"]["textDocument"]["uri"]
+        docs[uri] = m["params"]["contentChanges"][-1]["text"]
+    elif meth == "textDocument/didSave":
+        uri = m["params"]["textDocument"]["uri"]
+        if "text" in m["params"]:
+            docs[uri] = m["params"]["text"]
+        hang = "HANG_FLYCHECK" in docs.get(uri, "")
+        threading.Thread(target=run_flycheck, args=(0.12, 0.18, hang), daemon=True).start()
+    elif meth == "textDocument/diagnostic":
+        # Pull diagnostics mimics rust-analyzer: empty for rustc-only errors!
+        send({{"jsonrpc":"2.0","id":m["id"],"result":{{"kind":"full","items":[]}}}})
+    elif meth == "shutdown":
+        send({{"jsonrpc":"2.0","id":m["id"],"result":None}})
+    elif meth == "exit":
+        break
+'
+"#,
+            lib_uri = lib_uri.as_str(),
+            main_uri = main_uri.as_str(),
+        );
+        std::fs::write(&mock_ra, script).unwrap();
+        let mut perms = std::fs::metadata(&mock_ra).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock_ra, perms).unwrap();
+
+        let manager = LspManager::new();
+        let candidate = ServerCandidate {
+            server_id: "rust-analyzer".to_string(),
+            command: mock_ra,
+            args: vec![],
+            init_options: json!({}),
+            settings: json!({}),
+        };
+        let key = (LanguageFamily::Rust.id().to_string(), cwd.clone());
+        let client = manager
+            .start_from_candidates(
+                key,
+                LanguageFamily::Rust,
+                &[candidate],
+                &cwd,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        // 1. Initial clean check waits for initial flycheck and reports 0 diagnostics.
+        let before = client.progress_snapshot().await;
+        let rev = client.diagnostics_revision().await;
+        let (uri, ver, changed) = client
+            .sync_file_from_disk(&main_rs, "rust", false)
+            .await
+            .unwrap();
+        let rep0 = client
+            .fetch_diagnostics(
+                &uri,
+                ver,
+                rev,
+                before,
+                changed,
+                &cwd,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(rep0.diagnostics.is_empty());
+        assert!(rep0.incomplete_reason.is_none());
+        assert!(rep0.workspace_blocking_errors.is_empty());
+
+        // 2. Write a rustc-only use-after-move to disk and immediately fetch diagnostics:
+        //    must wait for delayed flycheck (120ms begin + 180ms end) and catch the rustc error on FIRST call!
+        std::fs::write(&main_rs, "fn main() { /* USE_AFTER_MOVE */ }\n").unwrap();
+        let before1 = client.progress_snapshot().await;
+        let rev1 = client.diagnostics_revision().await;
+        let (uri1, ver1, changed1) = client
+            .sync_file_from_disk(&main_rs, "rust", false)
+            .await
+            .unwrap();
+        assert!(changed1);
+        let rep1 = client
+            .fetch_diagnostics(
+                &uri1,
+                ver1,
+                rev1,
+                before1,
+                changed1,
+                &cwd,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep1.diagnostics.len(), 1);
+        assert!(rep1.diagnostics[0]
+            .message
+            .contains("borrow of moved value: s"));
+        assert!(rep1.incomplete_reason.is_none());
+
+        // 3. lsp_rename race: sync_file_from_disk runs BEFORE before_progress snapshot (so expect_new_run=false),
+        //    yet pending_flycheck still forces wait_for_rust_flycheck to catch the cleared diagnostics!
+        std::fs::write(&main_rs, "fn main() {}\n").unwrap();
+        let (uri2, ver2, _) = client
+            .sync_file_from_disk(&main_rs, "rust", false)
+            .await
+            .unwrap();
+        let after_save_prog = client.progress_snapshot().await;
+        let after_save_rev = client.diagnostics_revision().await;
+        let rep2 = client
+            .fetch_diagnostics(
+                &uri2,
+                ver2,
+                after_save_rev,
+                after_save_prog,
+                false,
+                &cwd,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(rep2.diagnostics.is_empty());
+        assert!(rep2.incomplete_reason.is_none());
+
+        // 4. Broken lib.rs blocks cargo from checking main.rs: main.rs publishes [] while lib.rs has 1 error.
+        //    Must report workspace_blocking_errors naming src/lib.rs instead of silently clean!
+        std::fs::write(&lib_rs, "BROKEN_LIB\n").unwrap();
+        let before3 = client.progress_snapshot().await;
+        let _ = client
+            .sync_file_from_disk(&lib_rs, "rust", false)
+            .await
+            .unwrap();
+        let rev3 = client.diagnostics_revision().await;
+        let (uri3, ver3, _) = client
+            .sync_file_from_disk(&main_rs, "rust", false)
+            .await
+            .unwrap();
+        let rep3 = client
+            .fetch_diagnostics(
+                &uri3,
+                ver3,
+                rev3,
+                before3,
+                true,
+                &cwd,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(rep3.diagnostics.is_empty());
+        assert_eq!(
+            rep3.workspace_blocking_errors,
+            vec![("src/lib.rs".to_string(), 1)]
+        );
+
+        // 5. Timeout while flycheck is still active reports explicit incomplete reason (never "no issues").
+        std::fs::write(&main_rs, "fn main() { /* HANG_FLYCHECK */ }\n").unwrap();
+        let before4 = client.progress_snapshot().await;
+        let _ = client
+            .sync_file_from_disk(&main_rs, "rust", false)
+            .await
+            .unwrap();
+        let reason = client
+            .wait_for_rust_flycheck_with_timeouts(
+                before4,
+                true,
+                Duration::from_millis(200),
+                Duration::from_millis(350),
+                Duration::from_millis(40),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|r| r.contains("still running") && r.contains("incomplete")),
+            "expected incomplete timeout reason, got: {reason:?}"
+        );
+
+        manager.shutdown_all().await;
+    }
+
+    #[test]
+    fn format_post_edit_diagnostics_keeps_partial_diagnostics_when_zero_fully_checked() {
+        let diag = Diagnostic {
+            range: Range::new(Position::new(3, 4), Position::new(3, 10)),
+            severity: Some(DiagnosticSeverity::WARNING),
+            source: Some("rust-analyzer".to_string()),
+            message: "unused import".to_string(),
+            ..Diagnostic::default()
+        };
+        let rendered = format_post_edit_diagnostics(
+            0,
+            &[("src/main.rs".to_string(), diag)],
+            &[(
+                "src/main.rs".to_string(),
+                "not checked by rustc (blocked by compile errors in src/lib.rs: 1 error)"
+                    .to_string(),
+            )],
+            &["rust-analyzer".to_string()],
+        );
+        assert!(rendered.contains("0 error(s), 1 warning(s) reported so far (0 fully checked)"));
+        assert!(rendered.contains("src/main.rs:4:5 [warning] [rust-analyzer] unused import"));
+        assert!(rendered
+            .contains("not checked by rustc (blocked by compile errors in src/lib.rs: 1 error)"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_effect_tsgo_native_tsrs_prefers_packaged_binary_over_node_wrapper() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let nm = dir.path().join("node_modules");
+        let bin_dir = nm.join(".bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        // Dummy wrapper shim that should be bypassed when native artifact exists.
+        let shim = bin_dir.join("effect-tsgo");
+        std::fs::write(&shim, "#!/bin/sh\nexit 1\n").unwrap();
+        let mut perms = std::fs::metadata(&shim).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&shim, perms).unwrap();
+
+        let platform_pkg = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            "tsgo-darwin-arm64"
+        } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+            "tsgo-darwin-x64"
+        } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            "tsgo-linux-x64"
+        } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            "tsgo-linux-arm64"
+        } else {
+            return;
+        };
+
+        // Simulate pnpm store symlink layout: node_modules/@effect/tsgo -> ../.pnpm/@effect+tsgo@0.67.1/node_modules/@effect/tsgo
+        let pnpm_scope = nm.join(".pnpm/@effect+tsgo@0.67.1/node_modules/@effect");
+        std::fs::create_dir_all(pnpm_scope.join("tsgo")).unwrap();
+        let native_dir = pnpm_scope
+            .join(platform_pkg)
+            .join("artifacts/tsrs/0.21.0-ts7.1.0-beta");
+        std::fs::create_dir_all(&native_dir).unwrap();
+        let native_bin = native_dir.join("tsrs");
+        std::fs::write(&native_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut nperms = std::fs::metadata(&native_bin).unwrap().permissions();
+        nperms.set_mode(0o755);
+        std::fs::set_permissions(&native_bin, nperms).unwrap();
+
+        std::fs::create_dir_all(nm.join("@effect")).unwrap();
+        std::os::unix::fs::symlink(pnpm_scope.join("tsgo"), nm.join("@effect/tsgo")).unwrap();
+
+        let ordered =
+            discover_typescript_candidates_with_override(dir.path(), dir.path(), None).unwrap();
+        assert_eq!(ordered[0].candidate.server_id, "effect-tsgo-tsrs");
+        assert_eq!(
+            canonicalize_or_normalize(&ordered[0].candidate.command),
+            canonicalize_or_normalize(&native_bin)
+        );
+        assert_eq!(ordered[0].candidate.args, vec!["--lsp", "--stdio"]);
+
+        // Explicit path override pointing to node_modules/.bin/effect-tsgo ALSO resolves native tsrs!
+        let by_path = discover_typescript_candidates_with_override(
+            dir.path(),
+            dir.path(),
+            Some(&shim.display().to_string()),
+        )
+        .unwrap();
+        assert_eq!(by_path[0].candidate.server_id, "effect-tsgo-tsrs");
+        assert_eq!(
+            canonicalize_or_normalize(&by_path[0].candidate.command),
+            canonicalize_or_normalize(&native_bin)
+        );
+        assert_eq!(by_path[0].candidate.args, vec!["--lsp", "--stdio"]);
     }
 }
