@@ -44,10 +44,11 @@ cargo build --release
 # Useful flags:
 #   --clean-legacy         Remove legacy `agy-devkit` / `agy-rebar` plugins, standalone entries, & old rule symlinks
 #   --no-rules             Skip adding/updating the marked rebar rules block in Claude Code's CLAUDE.md and Codex/OpenCode's AGENTS.md (installed by default; removed by `rebar uninstall`)
+#   --no-opencode-plugin   Skip installing the embedded OpenCode server+TUI plugin (~/.config/opencode/plugins/rebar)
 #   --target antigravity   Install only into detected Antigravity profiles
 #   --target claude        Install ~/.local/bin/rebar and register in Claude Code (~/.claude.json & profiles)
 #   --target codex         Install ~/.local/bin/rebar and register in Codex (~/.codex/config.toml)
-#   --target opencode      Install ~/.local/bin/rebar and register in OpenCode (~/.config/opencode/opencode.json)
+#   --target opencode      Install ~/.local/bin/rebar, register in OpenCode (~/.config/opencode/opencode.json), and install the OpenCode plugin
 #   --profile <DIR>        Install into a custom Antigravity config root (e.g. a workspace `.agents` folder)
 #   --symlink              Symlink the binary instead of copying (handy during local dev)
 #
@@ -142,6 +143,31 @@ Optionally include [rules/rebar.md](rules/rebar.md) in your agent rules (`AGENTS
 2. **Verify inside your agent:**
 
    Start a fresh thread in Antigravity, Claude Code, Codex, or OpenCode. Look for `rebar_tools` (Antigravity plugin) or `rebar` (Claude Code / Codex / OpenCode / direct install; in OpenCode Code Mode, Rebar is exposed under `tools["rebar"]`). Ask the agent to open your project, set a Python or JavaScript variable in `eval`, then print it in the next turn. A live second result proves the kernel persisted.
+
+## OpenCode Plugin & Configuration (`rebar config`)
+
+Installing into OpenCode (`rebar install` / `rebar install --target opencode`) embeds and installs a zero-dependency OpenCode v2 server + TUI plugin at `~/.config/opencode/plugins/rebar/` (pass `--no-opencode-plugin` to opt out). Every hook can be configured globally in `~/.config/rebar/config.json` (or per-project in `.rebar/config.json`) via either the `rebar config` CLI or custom OpenCode slash commands:
+
+- **Auto-injected LSP diagnostics (`opencode.auto_diagnostics`):** Runs warm Rebar LSP diagnostics after OpenCode's native `edit`, `write`, and `patch` calls and appends errors directly to the tool output (reusing the session's active Rebar workspace handle). Configurable severity (`error` | `warning` | `all`) and per-patch file cap.
+- **Pre-tool guardrails (`opencode.guardrails.*`):** Detects bulk in-place shell renames (`sed -i` / `perl -pi` on source code) and `edit(replaceAll: true)` identifier renames — configurable in `warn` mode (default, appends `<rebar-guardrail>`) or `block` mode (rejects before execution), or disabled completely.
+- **Session context & compaction preservation (`opencode.session_context.*`):** Preserves the active Rebar `workspace` handle across turns and compaction and injects a 1-line summary of healthy LSP servers for the workspace.
+- **Code Mode tool pinning (`opencode.codemode.pin_tools`):** Pins high-frequency Rebar tools into OpenCode's always-visible Code Mode catalog.
+- **Custom OpenCode slash commands & TUI dialog:**
+  - `/rebar [status|config|toggle|doctor|undo|stats]` — inspect live status or run any subcommand without triggering an LLM turn
+  - `/rebar-config [show|get|set|toggle|reset] [--project]` — configure Rebar live from chat (changes apply immediately)
+  - `/rebar-ui` (and Command Palette `Rebar: Configure Settings`) — interactive TUI toggle picker for all settings
+  - `/rebar-doctor`, `/rebar-undo`, `/rebar-stats` — quick workspace diagnostics, edit rollback, and telemetry
+
+```sh
+rebar config show                              # view effective settings (global + project)
+rebar config toggle diagnostics                # turn auto-injected post-edit diagnostics on/off
+rebar config toggle guardrails                 # turn pre-tool guardrails on/off
+rebar config set guardrails-mode block         # switch guardrails between warn and block
+rebar config set diagnostics-severity warning  # error | warning | all
+rebar config set pin-tools none                # clear or customize pinned Code Mode tools
+rebar config toggle guardrails --project .     # per-project override in .rebar/config.json
+rebar config reset                             # restore defaults
+```
 
 ## Personal Usage Stats & Optional OpenTelemetry
 

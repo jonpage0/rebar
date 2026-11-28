@@ -4,6 +4,10 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 
+use crate::config::{
+    default_global_config_path, format_config_report, get_config_value, load_effective_config,
+    reset_config, resolve_project_config_path, set_config_value, toggle_config_value, ConfigScope,
+};
 use crate::install::{
     format_install_report, format_uninstall_report, inspect_profiles, run_install, run_uninstall,
     DiscoveryRoots, InstallOptions, ProfileStatus, TargetFilter, UninstallOptions,
@@ -67,6 +71,9 @@ pub enum Command {
         /// Compatibility alias (the marked rebar rules block is now installed by default; pass --no-rules to skip).
         #[arg(long, hide = true)]
         with_rules: bool,
+        /// Skip installing the embedded OpenCode server+TUI plugin (~/.config/opencode/plugins/rebar).
+        #[arg(long)]
+        no_opencode_plugin: bool,
         /// Show detected targets and planned actions without modifying any files.
         #[arg(long)]
         dry_run: bool,
@@ -127,6 +134,74 @@ pub enum Command {
         /// Overwrite newer conflicting changes on disk.
         #[arg(long)]
         force: bool,
+        /// Output machine-readable JSON instead of human-readable text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// View or update Rebar configuration (e.g. OpenCode plugin diagnostics, guardrails, and context hooks).
+    Config {
+        #[command(subcommand)]
+        action: Option<ConfigCommand>,
+    },
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum ConfigCommand {
+    /// Show resolved effective configuration (global + optional project override).
+    Show {
+        /// Optional project directory to include `.rebar/config.json` overrides from.
+        #[arg(long, value_name = "DIR")]
+        project: Option<PathBuf>,
+        /// Output machine-readable JSON instead of human-readable text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the global (or project) config file path.
+    Path {
+        /// Print the project override config path for this directory instead of global.
+        #[arg(long, value_name = "DIR")]
+        project: Option<PathBuf>,
+    },
+    /// Read a single configuration setting by key or alias.
+    Get {
+        /// Setting key or alias (e.g. opencode.auto_diagnostics, diagnostics, guardrails-mode).
+        key: String,
+        /// Optional project directory to include `.rebar/config.json` overrides from.
+        #[arg(long, value_name = "DIR")]
+        project: Option<PathBuf>,
+        /// Output machine-readable JSON instead of human-readable text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update a single configuration setting.
+    Set {
+        /// Setting key or alias (e.g. opencode.auto_diagnostics, guardrails-mode, pin-tools).
+        key: String,
+        /// New value (bool, enum, integer, or comma-separated list for pin-tools).
+        value: String,
+        /// Write into `<DIR>/.rebar/config.json` instead of the user-global config file.
+        #[arg(long, value_name = "DIR")]
+        project: Option<PathBuf>,
+        /// Output machine-readable JSON instead of human-readable text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Flip a boolean configuration setting.
+    Toggle {
+        /// Boolean setting key or alias (e.g. diagnostics, guardrails, context, enabled).
+        key: String,
+        /// Write into `<DIR>/.rebar/config.json` instead of the user-global config file.
+        #[arg(long, value_name = "DIR")]
+        project: Option<PathBuf>,
+        /// Output machine-readable JSON instead of human-readable text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reset global config to defaults (or remove a project override file with --project).
+    Reset {
+        /// Remove `<DIR>/.rebar/config.json` instead of resetting the global config file.
+        #[arg(long, value_name = "DIR")]
+        project: Option<PathBuf>,
         /// Output machine-readable JSON instead of human-readable text.
         #[arg(long)]
         json: bool,
@@ -510,6 +585,9 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
             if profile.rules_installed {
                 notes.push("rules block installed".to_string());
             }
+            if profile.opencode_plugin_installed {
+                notes.push("opencode plugin installed".to_string());
+            }
             if notes.is_empty() {
                 let _ = writeln!(
                     out,
@@ -606,6 +684,7 @@ pub async fn run() -> RebarResult<()> {
             clean_legacy,
             no_rules,
             with_rules: _,
+            no_opencode_plugin,
             dry_run,
             no_validate,
             json,
@@ -621,6 +700,7 @@ pub async fn run() -> RebarResult<()> {
                     symlink,
                     clean_legacy,
                     with_rules: !no_rules,
+                    opencode_plugin: !no_opencode_plugin,
                     dry_run,
                     validate: !no_validate,
                 },
@@ -742,6 +822,116 @@ pub async fn run() -> RebarResult<()> {
             }
             Ok(())
         }
+        Command::Config { action } => {
+            let global_path = default_global_config_path().ok_or_else(|| {
+                RebarError::Internal(
+                    "Could not determine global config path; set REBAR_CONFIG_PATH.".to_string(),
+                )
+            })?;
+            let sub = action.unwrap_or(ConfigCommand::Show {
+                project: None,
+                json: false,
+            });
+            match sub {
+                ConfigCommand::Show { project, json } => {
+                    let report = load_effective_config(&global_path, project.as_deref())?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&report)?);
+                    } else {
+                        print!("{}", format_config_report(&report));
+                    }
+                    Ok(())
+                }
+                ConfigCommand::Path { project } => {
+                    let path = match project {
+                        Some(dir) => resolve_project_config_path(&dir),
+                        None => global_path,
+                    };
+                    println!("{}", path.display());
+                    Ok(())
+                }
+                ConfigCommand::Get { key, project, json } => {
+                    let report = load_effective_config(&global_path, project.as_deref())?;
+                    let (canonical, value) = get_config_value(&report.config, &key)?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "key": canonical,
+                                "value": value,
+                            }))?
+                        );
+                    } else {
+                        println!("{canonical} = {value}");
+                    }
+                    Ok(())
+                }
+                ConfigCommand::Set {
+                    key,
+                    value,
+                    project,
+                    json,
+                } => {
+                    let scope = match project {
+                        Some(dir) => ConfigScope::Project(dir),
+                        None => ConfigScope::Global,
+                    };
+                    let outcome = set_config_value(&global_path, &scope, &key, &value)?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&outcome)?);
+                    } else {
+                        println!(
+                            "Updated {} ({}): {} -> {} ({})",
+                            outcome.key,
+                            outcome.scope,
+                            outcome.previous,
+                            outcome.value,
+                            outcome.path
+                        );
+                    }
+                    Ok(())
+                }
+                ConfigCommand::Toggle { key, project, json } => {
+                    let scope = match project {
+                        Some(dir) => ConfigScope::Project(dir),
+                        None => ConfigScope::Global,
+                    };
+                    let outcome = toggle_config_value(&global_path, &scope, &key)?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&outcome)?);
+                    } else {
+                        println!(
+                            "Toggled {} ({}): {} -> {} ({})",
+                            outcome.key,
+                            outcome.scope,
+                            outcome.previous,
+                            outcome.value,
+                            outcome.path
+                        );
+                    }
+                    Ok(())
+                }
+                ConfigCommand::Reset { project, json } => {
+                    let scope = match project {
+                        Some(dir) => ConfigScope::Project(dir),
+                        None => ConfigScope::Global,
+                    };
+                    let (path, message) = reset_config(&global_path, &scope)?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "path": path,
+                                "message": message,
+                            }))?
+                        );
+                    } else {
+                        println!("{message}: {path}");
+                    }
+                    Ok(())
+                }
+            }
+        }
     }
 }
 
@@ -800,6 +990,7 @@ mod tests {
                     clean_legacy: true,
                     no_rules: false,
                     with_rules: false,
+                    no_opencode_plugin: false,
                     dry_run: true,
                     no_validate: false,
                     json: false,
@@ -807,7 +998,8 @@ mod tests {
             );
         }
 
-        let no_rules_cli = Cli::parse_from(["rebar", "install", "--no-rules"]);
+        let no_rules_cli =
+            Cli::parse_from(["rebar", "install", "--no-rules", "--no-opencode-plugin"]);
         assert_eq!(
             no_rules_cli.command,
             Some(Command::Install {
@@ -817,6 +1009,7 @@ mod tests {
                 clean_legacy: false,
                 no_rules: true,
                 with_rules: false,
+                no_opencode_plugin: true,
                 dry_run: false,
                 no_validate: false,
                 json: false,
@@ -833,9 +1026,44 @@ mod tests {
                 clean_legacy: false,
                 no_rules: false,
                 with_rules: true,
+                no_opencode_plugin: false,
                 dry_run: false,
                 no_validate: false,
                 json: false,
+            })
+        );
+
+        let config_toggle = Cli::parse_from(["rebar", "config", "toggle", "diagnostics"]);
+        assert_eq!(
+            config_toggle.command,
+            Some(Command::Config {
+                action: Some(ConfigCommand::Toggle {
+                    key: "diagnostics".to_string(),
+                    project: None,
+                    json: false,
+                }),
+            })
+        );
+
+        let config_set = Cli::parse_from([
+            "rebar",
+            "config",
+            "set",
+            "guardrails-mode",
+            "block",
+            "--project",
+            "/tmp/repo",
+            "--json",
+        ]);
+        assert_eq!(
+            config_set.command,
+            Some(Command::Config {
+                action: Some(ConfigCommand::Set {
+                    key: "guardrails-mode".to_string(),
+                    value: "block".to_string(),
+                    project: Some(PathBuf::from("/tmp/repo")),
+                    json: true,
+                }),
             })
         );
 

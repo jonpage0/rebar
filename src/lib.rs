@@ -1,6 +1,7 @@
 pub mod ast;
 pub mod cli;
 pub mod cochange;
+pub mod config;
 pub mod edit;
 pub mod eval;
 pub mod impact_fallback;

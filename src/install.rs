@@ -23,7 +23,9 @@ const EMBEDDED_RULES_AGENTS_MD: &str = include_str!("../packaging/rules/AGENTS.m
 const EMBEDDED_RULES_MD: &str = include_str!("../rules/rebar.md");
 const EMBEDDED_README_MD: &str = include_str!("../packaging/README.md");
 const EMBEDDED_LOGO_SVG: &str = include_str!("../packaging/assets/logo.svg");
-
+const EMBEDDED_OPENCODE_SHARED_JS: &str = include_str!("../packaging/opencode/shared.js");
+const EMBEDDED_OPENCODE_SERVER_JS: &str = include_str!("../packaging/opencode/server.js");
+const EMBEDDED_OPENCODE_TUI_JS: &str = include_str!("../packaging/opencode/tui.js");
 #[cfg(windows)]
 const BINARY_FILENAME: &str = "rebar.exe";
 #[cfg(not(windows))]
@@ -162,6 +164,7 @@ pub struct InstallOptions {
     pub symlink: bool,
     pub clean_legacy: bool,
     pub with_rules: bool,
+    pub opencode_plugin: bool,
     pub dry_run: bool,
     pub validate: bool,
 }
@@ -187,6 +190,8 @@ pub struct ProfileStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rules_path: Option<String>,
     pub rules_installed: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub opencode_plugin_installed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -205,6 +210,10 @@ pub struct TargetInstallOutcome {
     pub rules_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rules_action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opencode_plugin_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opencode_plugin_action: Option<String>,
     pub warnings: Vec<String>,
 }
 
@@ -228,8 +237,11 @@ pub struct TargetUninstallOutcome {
     pub rules_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rules_action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opencode_plugin_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opencode_plugin_action: Option<String>,
 }
-
 #[derive(Debug, Clone, Serialize)]
 pub struct UninstallReport {
     pub dry_run: bool,
@@ -610,6 +622,7 @@ pub fn inspect_profiles(roots: &DiscoveryRoots) -> Vec<ProfileStatus> {
                     legacy_agents_symlink,
                     rules_path: None,
                     rules_installed: false,
+                    opencode_plugin_installed: false,
                 }
             }
             TargetKind::Claude => {
@@ -632,6 +645,7 @@ pub fn inspect_profiles(roots: &DiscoveryRoots) -> Vec<ProfileStatus> {
                     legacy_agents_symlink: None,
                     rules_path: target.rules_path.map(|p| p.display().to_string()),
                     rules_installed,
+                    opencode_plugin_installed: false,
                 }
             }
             TargetKind::Codex => {
@@ -658,6 +672,7 @@ pub fn inspect_profiles(roots: &DiscoveryRoots) -> Vec<ProfileStatus> {
                     legacy_agents_symlink: None,
                     rules_path: target.rules_path.map(|p| p.display().to_string()),
                     rules_installed,
+                    opencode_plugin_installed: false,
                 }
             }
             TargetKind::Opencode => {
@@ -670,6 +685,7 @@ pub fn inspect_profiles(roots: &DiscoveryRoots) -> Vec<ProfileStatus> {
                     .as_deref()
                     .and_then(|p| fs::read_to_string(p).ok())
                     .is_some_and(|c| has_managed_rules_block(&c));
+                let opencode_plugin_installed = is_opencode_plugin_installed(&target.config_dir);
                 ProfileStatus {
                     kind: target.kind,
                     label: target.label,
@@ -682,6 +698,7 @@ pub fn inspect_profiles(roots: &DiscoveryRoots) -> Vec<ProfileStatus> {
                     legacy_agents_symlink: None,
                     rules_path: target.rules_path.map(|p| p.display().to_string()),
                     rules_installed,
+                    opencode_plugin_installed,
                 }
             }
         })
@@ -1610,6 +1627,8 @@ fn install_antigravity_target(
             cleaned_legacy_agents_symlink: legacy_agents.is_some() && options.clean_legacy,
             rules_path: None,
             rules_action: None,
+            opencode_plugin_path: None,
+            opencode_plugin_action: None,
             warnings,
         });
     }
@@ -1740,6 +1759,8 @@ fn install_antigravity_target(
         cleaned_legacy_agents_symlink,
         rules_path: None,
         rules_action: None,
+        opencode_plugin_path: None,
+        opencode_plugin_action: None,
         warnings,
     })
 }
@@ -1788,6 +1809,8 @@ fn install_claude_target(
             cleaned_legacy_agents_symlink: false,
             rules_path,
             rules_action,
+            opencode_plugin_path: None,
+            opencode_plugin_action: None,
             warnings,
         });
     }
@@ -1819,6 +1842,8 @@ fn install_claude_target(
         cleaned_legacy_agents_symlink: false,
         rules_path,
         rules_action,
+        opencode_plugin_path: None,
+        opencode_plugin_action: None,
         warnings,
     })
 }
@@ -1883,6 +1908,8 @@ fn install_codex_target(
             cleaned_legacy_agents_symlink: false,
             rules_path,
             rules_action,
+            opencode_plugin_path: None,
+            opencode_plugin_action: None,
             warnings,
         });
     }
@@ -1925,8 +1952,114 @@ fn install_codex_target(
         cleaned_legacy_agents_symlink: false,
         rules_path,
         rules_action,
+        opencode_plugin_path: None,
+        opencode_plugin_action: None,
         warnings,
     })
+}
+
+fn opencode_plugin_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join("plugins").join(PLUGIN_NAME)
+}
+
+fn is_opencode_plugin_installed(config_dir: &Path) -> bool {
+    opencode_plugin_dir(config_dir).join("server.js").is_file()
+}
+
+fn opencode_plugin_matches_embedded(plugin_dir: &Path) -> bool {
+    let files = [
+        ("shared.js", EMBEDDED_OPENCODE_SHARED_JS),
+        ("server.js", EMBEDDED_OPENCODE_SERVER_JS),
+        ("tui.js", EMBEDDED_OPENCODE_TUI_JS),
+    ];
+    files.iter().all(|(name, expected)| {
+        fs::read_to_string(plugin_dir.join(name))
+            .map(|actual| actual == *expected)
+            .unwrap_or(false)
+    })
+}
+
+fn install_opencode_plugin_bundle(
+    config_dir: &Path,
+    dry_run: bool,
+) -> RebarResult<(String, String)> {
+    let plugin_dir = opencode_plugin_dir(config_dir);
+    let existed = plugin_dir.exists();
+    let unchanged = existed && opencode_plugin_matches_embedded(&plugin_dir);
+
+    if unchanged {
+        return Ok((plugin_dir.display().to_string(), "unchanged".to_string()));
+    }
+    if dry_run {
+        let act = if existed {
+            "would update"
+        } else {
+            "would install"
+        };
+        return Ok((plugin_dir.display().to_string(), act.to_string()));
+    }
+
+    let plugins_dir = config_dir.join("plugins");
+    fs::create_dir_all(&plugins_dir)?;
+    let stage_dir = plugins_dir.join(format!(".{PLUGIN_NAME}-stage-{}", Uuid::new_v4().simple()));
+    let stage_res = (|| -> RebarResult<()> {
+        fs::create_dir_all(&stage_dir)?;
+        fs::write(stage_dir.join("shared.js"), EMBEDDED_OPENCODE_SHARED_JS)?;
+        fs::write(stage_dir.join("server.js"), EMBEDDED_OPENCODE_SERVER_JS)?;
+        fs::write(stage_dir.join("tui.js"), EMBEDDED_OPENCODE_TUI_JS)?;
+        Ok(())
+    })();
+    if let Err(err) = stage_res {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(err);
+    }
+
+    let backup_dir = if existed {
+        let backup = plugins_dir.join(format!(".{PLUGIN_NAME}-backup-{}", Uuid::new_v4().simple()));
+        if let Err(err) = fs::rename(&plugin_dir, &backup) {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(err.into());
+        }
+        Some(backup)
+    } else {
+        None
+    };
+
+    if let Err(err) = fs::rename(&stage_dir, &plugin_dir) {
+        let _ = fs::remove_dir_all(&stage_dir);
+        if let Some(ref backup) = backup_dir {
+            let _ = fs::rename(backup, &plugin_dir);
+        }
+        return Err(err.into());
+    }
+
+    if let Some(backup) = backup_dir {
+        let _ = fs::remove_dir_all(backup);
+    }
+
+    let act = if existed { "updated" } else { "installed" };
+    Ok((plugin_dir.display().to_string(), act.to_string()))
+}
+
+fn remove_opencode_plugin_bundle(
+    config_dir: &Path,
+    dry_run: bool,
+) -> RebarResult<Option<(String, String)>> {
+    let plugin_dir = opencode_plugin_dir(config_dir);
+    if !plugin_dir.exists() {
+        return Ok(None);
+    }
+    if dry_run {
+        return Ok(Some((
+            plugin_dir.display().to_string(),
+            "would remove".to_string(),
+        )));
+    }
+    fs::remove_dir_all(&plugin_dir)?;
+    Ok(Some((
+        plugin_dir.display().to_string(),
+        "removed".to_string(),
+    )))
 }
 
 fn install_opencode_target(
@@ -1957,6 +2090,13 @@ fn install_opencode_target(
         (None, None)
     };
 
+    let (opencode_plugin_path, opencode_plugin_action) = if options.opencode_plugin {
+        let (p, act) = install_opencode_plugin_bundle(&target.config_dir, options.dry_run)?;
+        (Some(p), Some(act))
+    } else {
+        (None, None)
+    };
+
     if options.dry_run {
         if legacy_mcp && !options.clean_legacy {
             warnings.push(format!(
@@ -1981,6 +2121,8 @@ fn install_opencode_target(
             cleaned_legacy_agents_symlink: false,
             rules_path,
             rules_action,
+            opencode_plugin_path,
+            opencode_plugin_action,
             warnings,
         });
     }
@@ -2012,6 +2154,8 @@ fn install_opencode_target(
         cleaned_legacy_agents_symlink: false,
         rules_path,
         rules_action,
+        opencode_plugin_path,
+        opencode_plugin_action,
         warnings,
     })
 }
@@ -2176,6 +2320,16 @@ pub fn run_uninstall(
             None => (None, None),
         };
 
+        let (opencode_plugin_path, opencode_plugin_action) = if target.kind == TargetKind::Opencode
+        {
+            match remove_opencode_plugin_bundle(&target.config_dir, options.dry_run)? {
+                Some((p, act)) => (Some(p), Some(act)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+
         outcomes.push(TargetUninstallOutcome {
             kind: target.kind,
             label: target.label.clone(),
@@ -2183,6 +2337,8 @@ pub fn run_uninstall(
             action,
             rules_path,
             rules_action,
+            opencode_plugin_path,
+            opencode_plugin_action,
         });
     }
 
@@ -2255,6 +2411,11 @@ pub fn format_install_report(report: &InstallReport) -> String {
         if let (Some(ref rp), Some(ref act)) = (&item.rules_path, &item.rules_action) {
             let _ = writeln!(out, "    - rules block ({act}): {rp}");
         }
+        if let (Some(ref pp), Some(ref act)) =
+            (&item.opencode_plugin_path, &item.opencode_plugin_action)
+        {
+            let _ = writeln!(out, "    - opencode plugin ({act}): {pp}");
+        }
         for warning in &item.warnings {
             let _ = writeln!(out, "    ! {warning}");
         }
@@ -2290,6 +2451,11 @@ pub fn format_uninstall_report(report: &UninstallReport) -> String {
             );
             if let (Some(ref rp), Some(ref act)) = (&item.rules_path, &item.rules_action) {
                 let _ = writeln!(out, "    - rules block ({act}): {rp}");
+            }
+            if let (Some(ref pp), Some(ref act)) =
+                (&item.opencode_plugin_path, &item.opencode_plugin_action)
+            {
+                let _ = writeln!(out, "    - opencode plugin ({act}): {pp}");
             }
         }
     }
@@ -2471,6 +2637,7 @@ url = "https://mcp.posthog.com/mcp"
                 symlink: false,
                 clean_legacy: false,
                 with_rules: false,
+                opencode_plugin: true,
                 dry_run: true,
                 validate: false,
             },
@@ -2492,6 +2659,7 @@ url = "https://mcp.posthog.com/mcp"
                 symlink: false,
                 clean_legacy: true,
                 with_rules: false,
+                opencode_plugin: true,
                 dry_run: false,
                 validate: false,
             },
@@ -2553,6 +2721,7 @@ url = "https://mcp.posthog.com/mcp"
                 symlink: false,
                 clean_legacy: false,
                 with_rules: false,
+                opencode_plugin: true,
                 dry_run: false,
                 validate: false,
             },
@@ -2638,6 +2807,7 @@ command = "other"
                 symlink: true,
                 clean_legacy: false,
                 with_rules: false,
+                opencode_plugin: true,
                 dry_run: false,
                 validate: false,
             },
@@ -2689,6 +2859,7 @@ command = "other"
                 symlink: false,
                 clean_legacy: false,
                 with_rules: true,
+                opencode_plugin: true,
                 dry_run: true,
                 validate: false,
             },
@@ -2715,6 +2886,7 @@ command = "other"
                 symlink: false,
                 clean_legacy: false,
                 with_rules: true,
+                opencode_plugin: true,
                 dry_run: false,
                 validate: false,
             },
@@ -2748,6 +2920,7 @@ command = "other"
                 symlink: false,
                 clean_legacy: false,
                 with_rules: true,
+                opencode_plugin: true,
                 dry_run: false,
                 validate: false,
             },
@@ -2841,6 +3014,7 @@ command = "other"
                 symlink: false,
                 clean_legacy: true,
                 with_rules: false,
+                opencode_plugin: true,
                 dry_run: false,
                 validate: false,
             },
@@ -2915,6 +3089,7 @@ command = "other"
                 symlink: false,
                 clean_legacy: true,
                 with_rules: true,
+                opencode_plugin: true,
                 dry_run: true,
                 validate: false,
             },
@@ -2924,11 +3099,16 @@ command = "other"
         assert_eq!(dry.targets[0].kind, TargetKind::Opencode);
         assert_eq!(dry.targets[0].action, "would install");
         assert_eq!(dry.targets[0].rules_action.as_deref(), Some("would add"));
+        assert_eq!(
+            dry.targets[0].opencode_plugin_action.as_deref(),
+            Some("would install")
+        );
         assert!(dry.targets[0].cleaned_legacy_mcp);
         assert!(!has_opencode_mcp_entry(&opencode_json, PLUGIN_NAME));
+        assert!(!opencode.join("plugins/rebar").exists());
         assert_eq!(fs::read_to_string(&agents_md).unwrap(), personal_agents);
 
-        // 2. Real install registers rebar, cleans legacy, adds rules, preserves plugins/dig/0600.
+        // 2. Real install registers rebar, cleans legacy, adds rules, installs server+TUI plugin, preserves plugins/dig/0600.
         let installed = run_install(
             &roots,
             &fake_bin,
@@ -2938,6 +3118,7 @@ command = "other"
                 symlink: false,
                 clean_legacy: true,
                 with_rules: true,
+                opencode_plugin: true,
                 dry_run: false,
                 validate: false,
             },
@@ -2946,7 +3127,13 @@ command = "other"
         assert_eq!(installed.targets[0].action, "installed");
         assert!(installed.targets[0].cleaned_legacy_mcp);
         assert_eq!(installed.targets[0].rules_action.as_deref(), Some("added"));
-
+        assert_eq!(
+            installed.targets[0].opencode_plugin_action.as_deref(),
+            Some("installed")
+        );
+        assert!(opencode.join("plugins/rebar/shared.js").is_file());
+        assert!(opencode.join("plugins/rebar/server.js").is_file());
+        assert!(opencode.join("plugins/rebar/tui.js").is_file());
         let doc: Value =
             serde_json::from_str(&fs::read_to_string(&opencode_json).unwrap()).unwrap();
         assert_eq!(doc["plugins"][0], "opencode-claude-auth@3.0.0");
@@ -2974,7 +3161,7 @@ command = "other"
         assert!(profiles[0].plugin_installed);
         assert!(!profiles[0].plugin_disabled_in_config);
         assert!(profiles[0].rules_installed);
-
+        assert!(profiles[0].opencode_plugin_installed);
         // 3. Re-install preserves user-customized keys (e.g. codemode: false, disabled: true) and warns if disabled.
         let mut customized = doc;
         customized["mcp"]["servers"]["rebar"]["codemode"] = Value::Bool(false);
@@ -2998,6 +3185,7 @@ command = "other"
                 symlink: false,
                 clean_legacy: false,
                 with_rules: true,
+                opencode_plugin: true,
                 dry_run: false,
                 validate: false,
             },
@@ -3005,6 +3193,10 @@ command = "other"
         .unwrap();
         assert_eq!(rerun.targets[0].action, "updated");
         assert_eq!(rerun.targets[0].rules_action.as_deref(), Some("unchanged"));
+        assert_eq!(
+            rerun.targets[0].opencode_plugin_action.as_deref(),
+            Some("unchanged")
+        );
         assert!(rerun.targets[0]
             .warnings
             .iter()
@@ -3033,6 +3225,11 @@ command = "other"
             uninstalled.targets[0].rules_action.as_deref(),
             Some("removed")
         );
+        assert_eq!(
+            uninstalled.targets[0].opencode_plugin_action.as_deref(),
+            Some("removed")
+        );
+        assert!(!opencode.join("plugins/rebar").exists());
         let doc_final: Value =
             serde_json::from_str(&fs::read_to_string(&opencode_json).unwrap()).unwrap();
         assert!(doc_final["mcp"]["servers"].get("rebar").is_none());
