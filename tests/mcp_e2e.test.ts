@@ -1213,3 +1213,83 @@ test('durable edit journal survives MCP server restart, supports offline rebar u
     await rm(journalDir, { recursive: true, force: true });
   }
 }, 30_000);
+
+test('path-based and omitted workspace auto-reuse, snapshot_read range+limit tolerance, and block_edit context echo', async () => {
+  const repoRoot = await mkdtemp(join(tmpdir(), 'rebar-auto-ws-'));
+  const ledgerPath = join(repoRoot, 'usage.jsonl');
+  try {
+    const gitDir = join(repoRoot, '.git');
+    const srcDir = join(repoRoot, 'packages', 'core', 'src');
+    await mkdir(gitDir, { recursive: true });
+    await mkdir(srcDir, { recursive: true });
+    const target = join(srcDir, 'calc.ts');
+    await writeFile(
+      target,
+      [
+        'export const a = 1;',
+        'export const b = 2;',
+        'export const c = 3;',
+        'export const d = 4;',
+        'export const e = 5;',
+        '',
+      ].join('\n'),
+    );
+
+    await withServer(
+      async ({ call }) => {
+        // 1. Omitted workspace on snapshot_read with absolute path + redundant limit matching inline range.
+        const readOut = await call('snapshot_read', {
+          path: `${target}:1-5:full`,
+          limit: 5,
+        });
+        const header = readOut.split('\n')[0]!;
+        expect(header).toMatch(/^\[packages\/core\/src\/calc\.ts#[A-F0-9]{4}\]$/i);
+
+        // 2. Passing absolute directory path as workspace to block_edit reuses the inferred workspace and echoes 2-line N| context.
+        const editOut = await call('block_edit', {
+          workspace: repoRoot,
+          input: `${header}\nPUT 3.=3:\n+export const c = 30;`,
+        });
+        expect(editOut).toContain('1|export const a = 1;');
+        expect(editOut).toContain('2|export const b = 2;');
+        expect(editOut).toContain('3:export const c = 30;');
+        expect(editOut).toContain('4|export const d = 4;');
+        expect(editOut).toContain('5|export const e = 5;');
+
+        // 3. Omitted workspace on ast_grep finds the edited node cleanly.
+        const grepOut = await call('ast_grep', {
+          path: target,
+          pat: 'export const c = $V',
+        });
+        expect(grepOut).toContain('30');
+
+        // 4. Undo and close_workspace both accept the absolute directory path directly.
+        const undoOut = await call('undo', { workspace: repoRoot });
+        expect(undoOut).toContain('Undid tx_1');
+        expect(await readFile(target, 'utf8')).toContain('export const c = 3;');
+
+        const closeOut = await call('close_workspace', { workspace: repoRoot });
+        expect(closeOut).toBe('Closed.');
+      },
+      { env: { REBAR_STATS: '1', REBAR_STATS_FILE: ledgerPath } },
+    );
+
+    const statsOut = Bun.spawnSync([BIN, 'stats', '--json'], {
+      cwd: REPO_ROOT,
+      env: buildServerEnv({ REBAR_STATS: '1', REBAR_STATS_FILE: ledgerPath }),
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    expect(statsOut.exitCode).toBe(0);
+    const stats = JSON.parse(statsOut.stdout.toString()) as {
+      total_calls: number;
+      error_calls: number;
+      workspaces: Array<{ workspace: string; calls: number }>;
+    };
+    expect(stats.total_calls).toBe(5);
+    expect(stats.error_calls).toBe(0);
+    expect(stats.workspaces[0]?.calls).toBe(5);
+  } finally {
+    await rm(repoRoot, { recursive: true, force: true });
+  }
+}, 30_000);

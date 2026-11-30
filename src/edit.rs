@@ -24,6 +24,10 @@ const DEFAULT_READ_LIMIT: usize = 800;
 /// Maximum preview lines shown per modified hunk in `block_edit` output.
 const MAX_HUNK_PREVIEW_LINES: usize = 40;
 
+/// Number of unchanged surrounding context lines echoed above and below each `block_edit` hunk
+/// so ±1 line-boundary clips are immediately visible even on non-LSP files.
+const HUNK_CONTEXT_LINES: usize = 2;
+
 /// Minimum byte budget allowed for `:outline:budget=N`.
 const MIN_OUTLINE_BUDGET_BYTES: usize = 256;
 
@@ -399,6 +403,13 @@ fn canonicalize_with_existing_ancestor(lex: &Path) -> PathBuf {
     }
 }
 
+/// Lexically normalize `path` and canonicalize its nearest existing ancestor so symlinked
+/// prefixes (such as macOS `/var` -> `/private/var`) resolve consistently even before a file exists.
+pub(crate) fn canonicalize_existing_or_ancestor(path: &Path) -> PathBuf {
+    let lex = normalize_lexical_path(path);
+    canonicalize_with_existing_ancestor(&lex)
+}
+
 fn normalize_destination_path(canonical_cwd: &Path, raw: &str) -> PathBuf {
     let lex = normalize_lexical_path(&resolve_candidate_path(canonical_cwd, raw));
     canonicalize_with_existing_ancestor(&lex)
@@ -689,6 +700,77 @@ fn parse_path_selector(cwd: &Path, spec: &str) -> RebarResult<ParsedPathSelector
     })
 }
 
+/// Extract the underlying file path from a `snapshot_read` selector string without requiring a
+/// workspace `cwd` (peeling trailing `:raw`, `:full`, `:outline`, `:budget=N`, and line-range
+/// suffixes unless the verbatim path already exists as a file on disk).
+pub(crate) fn extract_read_selector_path(spec: &str) -> String {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if Path::new(trimmed).is_file() {
+        return trimmed.to_string();
+    }
+    let mut base = trimmed;
+    for _ in 0..4 {
+        let Some(colon_idx) = base.rfind(':') else {
+            break;
+        };
+        if colon_idx == 1 && base.as_bytes()[0].is_ascii_alphabetic() {
+            break;
+        }
+        let suffix = &base[colon_idx + 1..];
+        let prefix = &base[..colon_idx];
+        if prefix.is_empty() {
+            break;
+        }
+        if suffix.eq_ignore_ascii_case("raw")
+            || suffix.eq_ignore_ascii_case("full")
+            || suffix.eq_ignore_ascii_case("outline")
+            || strip_prefix_ascii_case(suffix, "budget=").is_some()
+            || looks_like_range_segment(suffix)
+        {
+            base = prefix;
+        } else {
+            break;
+        }
+    }
+    base.to_string()
+}
+
+/// Validate `offset`/`limit` when combined with an inline path range selector.
+///
+/// Tolerates redundant values that agree with the resolved range (e.g., `file.md:1-33:full` with
+/// `limit: 33` or `offset: 1, limit: 50`) so batch callers do not burn a retry round-trip, while
+/// rejecting conflicting `offset` or truncating `limit` values explicitly.
+fn validate_inline_range_with_offset_limit(
+    ranges: &[(usize, usize)],
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> RebarResult<()> {
+    let total_selected: usize = ranges.iter().map(|&(s, e)| e - s + 1).sum();
+    if let Some(off) = offset {
+        let offset_matches = match ranges {
+            [] => off == 1,
+            [(start, _)] => *start == off,
+            _ => false,
+        };
+        if !offset_matches {
+            return Err(RebarError::InvalidInput(format!(
+                "Cannot combine an inline path range selector with conflicting offset ({off}); omit offset/limit when using inline path ranges."
+            )));
+        }
+    }
+    if let Some(lim) = limit {
+        if lim < total_selected {
+            return Err(RebarError::InvalidInput(format!(
+                "Cannot combine an inline path range selector ({total_selected} lines) with a smaller limit ({lim}); omit offset/limit when using inline path ranges."
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn resolve_ranges(specs: &[RangeSpec], total_lines: usize) -> RebarResult<Vec<(usize, usize)>> {
     if total_lines == 0 {
         for spec in specs {
@@ -814,18 +896,6 @@ pub async fn run_read_for_caller(
     }
 
     let selector = parse_path_selector(cwd, &args.path)?;
-    if matches!(selector.mode, ReadMode::Outline { .. })
-        && (args.offset.is_some() || args.limit.is_some())
-    {
-        return Err(RebarError::InvalidInput(
-            "Cannot combine :outline with offset/limit arguments.".to_string(),
-        ));
-    }
-    if selector.ranges.is_some() && (args.offset.is_some() || args.limit.is_some()) {
-        return Err(RebarError::InvalidInput(
-            "Cannot combine an inline path range selector with offset/limit arguments.".to_string(),
-        ));
-    }
     if args.offset == Some(0) {
         return Err(RebarError::InvalidInput(
             "offset must be >= 1 (1-based line number).".to_string(),
@@ -833,6 +903,13 @@ pub async fn run_read_for_caller(
     }
     if args.limit == Some(0) {
         return Err(RebarError::InvalidInput("limit must be >= 1.".to_string()));
+    }
+    if matches!(selector.mode, ReadMode::Outline { .. })
+        && (args.offset.is_some() || args.limit.is_some())
+    {
+        return Err(RebarError::InvalidInput(
+            "Cannot combine :outline with offset/limit arguments.".to_string(),
+        ));
     }
 
     let candidate = resolve_candidate_path(cwd, &selector.file_path);
@@ -856,7 +933,11 @@ pub async fn run_read_for_caller(
 
     let mut truncated_note: Option<String> = None;
     let ranges: Vec<(usize, usize)> = if let Some(ref specs) = selector.ranges {
-        resolve_ranges(specs, total_lines)?
+        let resolved = resolve_ranges(specs, total_lines)?;
+        if args.offset.is_some() || args.limit.is_some() {
+            validate_inline_range_with_offset_limit(&resolved, args.offset, args.limit)?;
+        }
+        resolved
     } else if total_lines == 0 {
         if let Some(offset) = args.offset {
             if offset > 1 {
@@ -1027,6 +1108,22 @@ fn parse_section_header(trimmed: &str) -> Option<RebarResult<(String, String)>> 
         ))));
     }
     Some(Ok((path.to_string(), tag.to_ascii_uppercase())))
+}
+
+/// Extract the file path from the first `[path#TAG]` section header in a `block_edit` payload,
+/// if present and syntactically valid.
+pub(crate) fn extract_first_edit_section_path(input: &str) -> Option<String> {
+    for line in input.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        return match parse_section_header(trimmed) {
+            Some(Ok((path, _tag))) => Some(path),
+            _ => None,
+        };
+    }
+    None
 }
 
 fn parse_register_name(token: &str) -> RebarResult<String> {
@@ -4082,10 +4179,13 @@ enum RollbackEntry {
     },
 }
 
-#[derive(Debug)]
-struct HunkOutput {
-    new_start: usize, // 1-based
-    new_end: usize,   // 1-based inclusive
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HunkOutput {
+    /// Newly inserted or replaced 1-based inclusive line span in `new_lines`.
+    Edited { start: usize, end: usize },
+    /// Deletion or cut seam anchored at the 1-based line position in `new_lines`
+    /// where the removed lines began (equals `new_lines.len() + 1` when deleted at EOF).
+    Deleted { at_line: usize },
 }
 
 fn ensure_lines_seen(
@@ -4199,9 +4299,9 @@ fn apply_hunks(
                 }
             }
             if new_lines.len() >= start_new {
-                hunks.push(HunkOutput {
-                    new_start: start_new,
-                    new_end: new_lines.len(),
+                hunks.push(HunkOutput::Edited {
+                    start: start_new,
+                    end: new_lines.len(),
                 });
             }
         }
@@ -4215,10 +4315,12 @@ fn apply_hunks(
                 new_seen.insert(new_lines.len());
             }
             if !span.replacement.is_empty() {
-                hunks.push(HunkOutput {
-                    new_start: start_new,
-                    new_end: new_lines.len(),
+                hunks.push(HunkOutput::Edited {
+                    start: start_new,
+                    end: new_lines.len(),
                 });
+            } else {
+                hunks.push(HunkOutput::Deleted { at_line: start_new });
             }
             line_idx = span.end; // advance past inclusive 1-based end
             span_idx += 1;
@@ -4241,9 +4343,9 @@ fn apply_hunks(
             }
         }
         if new_lines.len() >= start_new {
-            hunks.push(HunkOutput {
-                new_start: start_new,
-                new_end: new_lines.len(),
+            hunks.push(HunkOutput::Edited {
+                start: start_new,
+                end: new_lines.len(),
             });
         }
     }
@@ -4272,15 +4374,38 @@ fn format_modified_section(
         out.push(note.clone());
     }
 
-    if !hunks.is_empty() {
-        let mut ranges: Vec<(usize, usize)> = hunks
-            .iter()
-            .filter(|h| h.new_end >= h.new_start && h.new_start >= 1)
-            .map(|h| (h.new_start, h.new_end.min(new_lines.len())))
-            .collect();
-        ranges.sort_unstable();
+    if !hunks.is_empty() && !new_lines.is_empty() {
+        let total = new_lines.len();
+        let mut edited_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut display_ranges: Vec<(usize, usize)> = Vec::new();
+
+        for &hunk in hunks {
+            match hunk {
+                HunkOutput::Edited { start, end } if start >= 1 && end >= start => {
+                    let clamped_end = end.min(total);
+                    if start <= clamped_end {
+                        edited_ranges.push((start, clamped_end));
+                        let ctx_start = start.saturating_sub(HUNK_CONTEXT_LINES).max(1);
+                        let ctx_end = clamped_end.saturating_add(HUNK_CONTEXT_LINES).min(total);
+                        display_ranges.push((ctx_start, ctx_end));
+                    }
+                }
+                HunkOutput::Deleted { at_line } => {
+                    let ctx_start = at_line.saturating_sub(HUNK_CONTEXT_LINES).max(1);
+                    let ctx_end = at_line
+                        .saturating_add(HUNK_CONTEXT_LINES.saturating_sub(1))
+                        .min(total);
+                    if ctx_start <= ctx_end {
+                        display_ranges.push((ctx_start, ctx_end));
+                    }
+                }
+                HunkOutput::Edited { .. } => {}
+            }
+        }
+
+        display_ranges.sort_unstable();
         let mut merged: Vec<(usize, usize)> = Vec::new();
-        for (s, e) in ranges {
+        for (s, e) in display_ranges {
             if let Some(last) = merged.last_mut() {
                 if s <= last.1 + 1 {
                     last.1 = last.1.max(e);
@@ -4289,6 +4414,15 @@ fn format_modified_section(
             }
             merged.push((s, e));
         }
+
+        let format_line = |line_no: usize| -> String {
+            let is_edited = edited_ranges
+                .iter()
+                .any(|&(s, e)| line_no >= s && line_no <= e);
+            let sep = if is_edited { ':' } else { '|' };
+            format!("{line_no}{sep}{}", new_lines[line_no - 1])
+        };
+
         for (idx, (s, e)) in merged.iter().enumerate() {
             if idx > 0 {
                 out.push("...".to_string());
@@ -4296,20 +4430,20 @@ fn format_modified_section(
             let count = e - s + 1;
             if count <= MAX_HUNK_PREVIEW_LINES {
                 for line_no in *s..=*e {
-                    out.push(format!("{line_no}:{}", new_lines[line_no - 1]));
+                    out.push(format_line(line_no));
                 }
             } else {
                 let head = MAX_HUNK_PREVIEW_LINES / 2;
                 let tail = MAX_HUNK_PREVIEW_LINES - head;
                 for line_no in *s..(*s + head) {
-                    out.push(format!("{line_no}:{}", new_lines[line_no - 1]));
+                    out.push(format_line(line_no));
                 }
                 out.push(format!(
                     "... ({} lines omitted)",
                     count - MAX_HUNK_PREVIEW_LINES
                 ));
                 for line_no in (*e - tail + 1)..=*e {
-                    out.push(format!("{line_no}:{}", new_lines[line_no - 1]));
+                    out.push(format_line(line_no));
                 }
             }
         }
@@ -6880,5 +7014,210 @@ mod tests {
             swift_outline.contains("L1-L4 (4 lines) [fn] top"),
             "{swift_outline}"
         );
+    }
+
+    #[tokio::test]
+    async fn snapshot_read_tolerates_redundant_offset_limit_with_inline_range_and_rejects_conflicts(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.md");
+        tokio::fs::write(&file, "l1\nl2\nl3\nl4\nl5\nl6\n")
+            .await
+            .unwrap();
+
+        let store = EditStore::new();
+
+        // Exact redundant limit matching inline range (`:1-3:full` + `limit: 3`) succeeds.
+        let ok_exact = run_read(
+            dir.path(),
+            &store,
+            ReadArgs {
+                path: "notes.md:1-3:full".to_string(),
+                offset: None,
+                limit: Some(3),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .plain_text();
+        assert!(ok_exact.contains("1:l1"), "{ok_exact}");
+        assert!(ok_exact.contains("3:l3"), "{ok_exact}");
+        assert!(!ok_exact.contains("4:l4"), "{ok_exact}");
+
+        // Matching offset + generous non-truncating limit also succeeds.
+        let ok_match = run_read(
+            dir.path(),
+            &store,
+            ReadArgs {
+                path: "notes.md:2-4:full".to_string(),
+                offset: Some(2),
+                limit: Some(20),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .plain_text();
+        assert!(ok_match.contains("2:l2"), "{ok_match}");
+        assert!(ok_match.contains("4:l4"), "{ok_match}");
+
+        // Multi-range + non-truncating limit succeeds; multi-range + offset fails.
+        let ok_multi = run_read(
+            dir.path(),
+            &store,
+            ReadArgs {
+                path: "notes.md:1-2,5-6:full".to_string(),
+                offset: None,
+                limit: Some(4),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .plain_text();
+        assert!(
+            ok_multi.contains("1:l1") && ok_multi.contains("6:l6"),
+            "{ok_multi}"
+        );
+
+        let err_multi_offset = run_read(
+            dir.path(),
+            &store,
+            ReadArgs {
+                path: "notes.md:1-2,5-6:full".to_string(),
+                offset: Some(1),
+                limit: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_multi_offset.to_string().contains("conflicting offset"),
+            "{err_multi_offset}"
+        );
+
+        // Smaller (truncating) limit is rejected rather than silently truncating the inline range.
+        let err_small = run_read(
+            dir.path(),
+            &store,
+            ReadArgs {
+                path: "notes.md:2-5:full".to_string(),
+                offset: None,
+                limit: Some(2),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_small.to_string().contains("smaller limit"),
+            "{err_small}"
+        );
+
+        // Conflicting offset is rejected.
+        let err_offset = run_read(
+            dir.path(),
+            &store,
+            ReadArgs {
+                path: "notes.md:2-4:full".to_string(),
+                offset: Some(1),
+                limit: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_offset.to_string().contains("conflicting offset"),
+            "{err_offset}"
+        );
+
+        // :outline + offset/limit and 0 values remain rejected.
+        let err_outline = run_read(
+            dir.path(),
+            &store,
+            ReadArgs {
+                path: "notes.md:outline".to_string(),
+                offset: None,
+                limit: Some(10),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_outline.to_string().contains(":outline"),
+            "{err_outline}"
+        );
+
+        let err_zero = run_read(
+            dir.path(),
+            &store,
+            ReadArgs {
+                path: "notes.md:1-3".to_string(),
+                offset: None,
+                limit: Some(0),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err_zero.to_string().contains(">= 1"), "{err_zero}");
+    }
+
+    #[tokio::test]
+    async fn block_edit_echoes_two_lines_of_surrounding_context_for_edits_and_deletions() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sample.ts");
+        let initial = (1..=10)
+            .map(|i| format!("const line{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        tokio::fs::write(&file, initial).await.unwrap();
+
+        let store = EditStore::new();
+        let tag1 = extract_header(&read_ok(dir.path(), &store, "sample.ts").await);
+
+        // Replacing lines 5-6 echoes lines 3-4 (`|`), 5-6 (`:`), and 7-8 (`|`).
+        let out1 = edit_ok(
+            dir.path(),
+            &store,
+            &format!("{tag1}\nPUT 5.=6:\n+const line5 = 50;\n+const line6 = 60;"),
+        )
+        .await;
+        assert!(out1.contains("3|const line3 = 3;"), "{out1}");
+        assert!(out1.contains("4|const line4 = 4;"), "{out1}");
+        assert!(out1.contains("5:const line5 = 50;"), "{out1}");
+        assert!(out1.contains("6:const line6 = 60;"), "{out1}");
+        assert!(out1.contains("7|const line7 = 7;"), "{out1}");
+        assert!(out1.contains("8|const line8 = 8;"), "{out1}");
+        assert!(!out1.contains("2|"), "{out1}");
+        assert!(!out1.contains("9|"), "{out1}");
+
+        // Deleting lines 5-6 echoes the 2 lines before and 2 lines after the deletion seam.
+        let tag2 = extract_header(&out1);
+        let out2 = edit_ok(dir.path(), &store, &format!("{tag2}\nCUT 5.=6")).await;
+        assert!(out2.contains("3|const line3 = 3;"), "{out2}");
+        assert!(out2.contains("4|const line4 = 4;"), "{out2}");
+        assert!(out2.contains("5|const line7 = 7;"), "{out2}");
+        assert!(out2.contains("6|const line8 = 8;"), "{out2}");
+        assert!(!out2.contains("2|"), "{out2}");
+        assert!(!out2.contains("7|"), "{out2}");
+
+        // Boundary edits at BOF and EOF clamp cleanly without panicking.
+        let tag3 = extract_header(&out2);
+        let out3 = edit_ok(
+            dir.path(),
+            &store,
+            &format!("{tag3}\nPUT 1.=1:\n+const first = 1;\nPUT 8.=8:\n+const last = 10;"),
+        )
+        .await;
+        assert!(out3.contains("1:const first = 1;"), "{out3}");
+        assert!(out3.contains("2|const line2 = 2;"), "{out3}");
+        assert!(out3.contains("7|const line9 = 9;"), "{out3}");
+        assert!(out3.contains("8:const last = 10;"), "{out3}");
     }
 }

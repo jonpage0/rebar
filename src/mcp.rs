@@ -9,7 +9,7 @@
 //! diagnostics are emitted to stderr.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,7 +21,8 @@ use tokio::sync::{Mutex, Notify, RwLock};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::lsp::{LspManager, LSP_READONLY_ACTIONS};
+use crate::edit;
+use crate::lsp::{self, LspManager, LSP_READONLY_ACTIONS};
 use crate::results;
 use crate::stats::{self, StatsRecorder, UsageEvent};
 use crate::types::{ContentItem, McpTool, RebarError, RebarResult, ToolResult};
@@ -31,7 +32,7 @@ pub const SERVER_NAME: &str = "rebar";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 pub const SERVER_INSTRUCTIONS: &str = "\
-Use rebar whenever accuracy depends on language semantics, syntax structure, or safe rollback. Open a workspace once (`open_workspace`, or `snapshot_read` with `root`) and reuse the returned `workspace` handle across turns.\n\
+Use rebar whenever accuracy depends on language semantics, syntax structure, or safe rollback. Pass a `workspace` handle (`open_workspace`, or `snapshot_read` with `root`), pass an absolute project directory path directly as `workspace` (auto-reuses any open workspace for that path), or omit `workspace` when targeting an absolute `file`/`path`.\n\
 \n\
 Situation -> required rebar tool:\n\
 - Renaming a symbol (function, type, method, field, variable) -> `lsp_rename` (preview first, inspect any coverage-guard warnings for unlisted files, then `apply: true` with `diagnostics: true`; pass `force: true` only after verifying unlisted mentions are unrelated); never blind text search-and-replace or regex scripts.\n\
@@ -40,7 +41,7 @@ Situation -> required rebar tool:\n\
 - Finding a code pattern (calls to a function, an expression, or a syntax shape, ignoring comments/strings) -> `ast_grep`, not text grep or regex.\n\
 - Making the same structural change across many call sites (swapping/adding arguments, migrating an API call, wrapping expressions) -> `ast_edit` (preview first, then `apply: true` with `diagnostics: true`), not a script or regex.\n\
 - After editing code files -> check touched files with `lsp` (`action: \"diagnostics\"`) or `diagnostics: true` on `block_edit`/`ast_edit`/`lsp_rename` before reporting done.\n\
-- Reading large files or applying large/block/symbol/multi-file edits -> `snapshot_read` (`:outline`, line ranges) + `block_edit` (`PUT N*:`, `PUT sym:Name:`, `CUT`/`PUT`); keep your harness's native file tools for routine small reads, small single-hunk edits, and creating new files.\n\
+- Reading large code files or applying whole-block/symbol/multi-file edits -> `snapshot_read` (`:outline`, line ranges) + `block_edit` (prefer `PUT N*:`, `PUT sym:Name:`, `CUT`/`PUT` over raw `PUT N.=M:` line ranges). Keep your harness's native file tools for small/medium surgical edits, creating new files, and routine `.sql`/`.md`/config/plain-text reads and edits.\n\
 - Reversing a bad multi-file edit -> `undo` (`list`, `dry_run`, `tx_id`) instead of `git checkout`.\n\
 - Stateful multi-step analysis or inspecting oversized `res_N` outputs -> `eval` (`py`/`js`) with `await tool.result(\"res_N\", ...)`.\n\
 \n\
@@ -80,13 +81,22 @@ pub fn schema_footprint() -> SchemaFootprint {
 }
 
 const HANDLE_DESCRIPTION: &str =
-    "Handle returned by the first snapshot_read or open_workspace in this conversation.";
+    "Workspace handle from open_workspace/snapshot_read, or an absolute directory path (auto-reuses an open workspace). Optional when targeting an absolute file/path.";
+const REQUIRED_WORKSPACE_DESCRIPTION: &str =
+    "Workspace handle from open_workspace/snapshot_read, or an absolute directory path (auto-reuses an open workspace).";
 const EOF_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn handle_schema() -> Value {
     json!({
         "type": "string",
         "description": HANDLE_DESCRIPTION
+    })
+}
+
+fn required_workspace_schema() -> Value {
+    json!({
+        "type": "string",
+        "description": REQUIRED_WORKSPACE_DESCRIPTION
     })
 }
 
@@ -100,7 +110,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
     vec![
         McpTool::new(
             "open_workspace",
-            "Call first when starting with `lsp`, `lsp_rename`, `ast_grep`, `ast_edit`, or `eval` (if reading a file first, pass `root` to `snapshot_read` instead). Opens a workspace handle to reuse across turns.",
+            "Explicitly open an isolated workspace handle (with its own eval kernels and snapshot cache) to reuse across turns. Optional for quick one-off lookups: other tools also accept an absolute directory path in `workspace` or infer the repo root from an absolute `file`/`path`.",
             json!({
                 "type": "object",
                 "properties": {
@@ -124,7 +134,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
             json!({
                 "type": "object",
                 "properties": {
-                    "workspace": handle_schema(),
+                    "workspace": required_workspace_schema(),
                     "language": {
                         "type": "string",
                         "enum": ["py", "js"],
@@ -201,7 +211,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
                         "description": "Include git co-change partners for action: \"impact\" (default true)."
                     }
                 },
-                "required": ["workspace", "action"],
+                "required": ["action"],
                 "additionalProperties": false
             }),
         ),
@@ -241,20 +251,20 @@ pub fn builtin_catalog() -> Vec<McpTool> {
                         "description": "Optional number of context lines around each match."
                     }
                 },
-                "required": ["workspace", "pat"],
+                "required": ["pat"],
                 "additionalProperties": false
             }),
         ),
         McpTool::new(
             "snapshot_read",
-            "Use when reading large files via AST/Markdown outline folding (`path:outline`, `path:outline:budget=N`), reading disjoint line ranges (`path:1-20,80-100`, `path:-30`), or obtaining a verified `[path#TAG]` snapshot required before `block_edit`. Unchanged already-read ranges auto-deduplicate to a 1-line ref (pass `:full` or `:raw` to re-emit). Pass `root` on an initial call to open a workspace and read together.",
+            "Use when reading large files via AST/Markdown outline folding (`path:outline`, `path:outline:budget=N`), reading disjoint line ranges (`path:1-20,80-100`, `path:-30`), or obtaining a verified `[path#TAG]` snapshot required before `block_edit`. Keep native file tools for routine small reads and routine `.sql`/`.md`/plain-text files. Unchanged already-read ranges auto-deduplicate to a 1-line ref (pass `:full` or `:raw` to re-emit). Pass `workspace` (handle or absolute dir), pass `root` to explicitly open a new handle, or omit both when `path` is absolute.",
             json!({
                 "type": "object",
                 "properties": {
                     "workspace": handle_schema(),
                     "root": {
                         "type": "string",
-                        "description": "Absolute project directory, only when no workspace handle exists yet. Supply root or workspace, never both."
+                        "description": "Absolute project directory to explicitly open a new workspace handle and read in one call. Supply root or workspace, never both."
                     },
                     "path": {
                         "type": "string",
@@ -264,12 +274,12 @@ pub fn builtin_catalog() -> Vec<McpTool> {
                     "offset": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "Optional 1-based starting line number."
+                        "description": "Optional 1-based starting line number (omit when using inline :N-M path ranges)."
                     },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "Optional maximum number of lines to return."
+                        "description": "Optional maximum number of lines to return (omit when using inline :N-M path ranges)."
                     }
                 },
                 "required": ["path"],
@@ -278,7 +288,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
         ),
         McpTool::new(
             "block_edit",
-            "Use for large range replacements (`PUT N.=M:`), whole AST/Markdown block edits (`PUT N*:`), symbol-named edits (`PUT sym:Name:` / `PUT sym:Type::method:`), multi-file batches, or cross-file moves (`CUT N* @reg` / `CUT sym:Name @reg` -> `PUT <M @reg`) against a `snapshot_read` tag without re-emitting large target blocks. Pass `diagnostics: true` to check touched files immediately. Keep native file edit tools for small single-hunk edits and creating new files. Ops after `[path#TAG]`: `PUT N.=M:` / `PUT N*:` / `PUT sym:Name:` (replace), `PUT <N:` / `PUT >N:` / `PUT >N*:` / `PUT <sym:Name:` / `PUT >sym:Name:` (insert before/after; `<1` BOF, `>$` EOF) with `+line` body; `CUT` and register paste `@reg`; `REM` (delete file); `MV DEST` (rename/move).",
+            "Use for whole AST/Markdown block edits (`PUT N*:`), symbol-named edits (`PUT sym:Name:` / `PUT sym:Type::method:`), large contiguous replacements (`PUT N.=M:`), multi-file batches, or cross-file moves (`CUT N* @reg` / `CUT sym:Name @reg` -> `PUT <M @reg`) against a `snapshot_read` tag without re-emitting large target blocks. Prefer `PUT N*:` / `PUT sym:Name:` over raw `PUT N.=M:` line ranges to avoid ±1 boundary clips, and keep native file edit tools for small/medium surgical edits, creating new files, and routine `.sql`/`.md` edits. Responses echo 2 surrounding context lines (`N|`) around each hunk; pass `diagnostics: true` to check touched files immediately. Ops after `[path#TAG]`: `PUT N*:` / `PUT sym:Name:` / `PUT N.=M:` (replace), `PUT <N:` / `PUT >N:` / `PUT >N*:` / `PUT <sym:Name:` / `PUT >sym:Name:` (insert before/after; `<1` BOF, `>$` EOF) with `+line` body; `CUT` and register paste `@reg`; `REM` (delete file); `MV DEST` (rename/move).",
             json!({
                 "type": "object",
                 "properties": {
@@ -293,7 +303,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
                         "description": "When applying edits, run post-edit LSP diagnostics on touched files and append errors/warnings or unchecked-file reasons in the same response."
                     }
                 },
-                "required": ["workspace", "input"],
+                "required": ["input"],
                 "additionalProperties": false
             }),
         ),
@@ -334,7 +344,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
                         "description": "When applying edits, run post-edit LSP diagnostics on touched files and append errors/warnings or unchecked-file reasons in the same response."
                     }
                 },
-                "required": ["workspace", "path", "pat", "out"],
+                "required": ["path", "pat", "out"],
                 "additionalProperties": false
             }),
         ),
@@ -362,7 +372,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
                         "description": "When true alongside apply: true, proceed even if the workspace coverage guard finds unlisted same-language files containing the symbol in code (use only after confirming those mentions are unrelated same-name symbols)."
                     }
                 },
-                "required": ["workspace", "file", "line", "symbol", "new_name"],
+                "required": ["file", "line", "symbol", "new_name"],
                 "additionalProperties": false
             }),
         ),
@@ -372,7 +382,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
             json!({
                 "type": "object",
                 "properties": {
-                    "workspace": handle_schema(),
+                    "workspace": required_workspace_schema(),
                     "tx_id": {
                         "type": "string",
                         "description": "Specific transaction ID to revert (e.g. \"tx_1\"). Defaults to the latest non-reverted transaction."
@@ -400,7 +410,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
             json!({
                 "type": "object",
                 "properties": {
-                    "workspace": handle_schema()
+                    "workspace": required_workspace_schema()
                 },
                 "required": ["workspace"],
                 "additionalProperties": false
@@ -480,6 +490,8 @@ impl Drop for ActiveTaskGuard {
 pub struct McpServer {
     catalog: Vec<McpTool>,
     scopes: Arc<RwLock<HashMap<String, Arc<WorkspaceScope>>>>,
+    path_scopes: Arc<RwLock<HashMap<PathBuf, String>>>,
+    auto_open_lock: Arc<Mutex<()>>,
     lsp_manager: Arc<LspManager>,
     stopping: Arc<AtomicBool>,
     shutdown_token: CancellationToken,
@@ -510,6 +522,8 @@ impl McpServer {
         Arc::new(Self {
             catalog: builtin_catalog(),
             scopes: Arc::new(RwLock::new(HashMap::new())),
+            path_scopes: Arc::new(RwLock::new(HashMap::new())),
+            auto_open_lock: Arc::new(Mutex::new(())),
             lsp_manager: Arc::new(LspManager::new()),
             stopping: Arc::new(AtomicBool::new(false)),
             shutdown_token: CancellationToken::new(),
@@ -656,6 +670,7 @@ impl McpServer {
 
         let active_scopes: Vec<Arc<WorkspaceScope>> = {
             let mut guard = self.scopes.write().await;
+            self.path_scopes.write().await.clear();
             guard.drain().map(|(_, s)| s).collect()
         };
 
@@ -759,10 +774,12 @@ impl McpServer {
                 let started = Instant::now();
                 let ts = stats::unix_timestamp_secs();
                 let sub_action = stats::extract_sub_action(name, &arguments);
-                let mut workspace = self.resolve_call_workspace(name, &arguments).await;
+                let fallback_workspace = self.resolve_call_workspace(name, &arguments).await;
 
-                let call_res = self.call_tool(name, arguments, cancel).await;
+                let (call_res, resolved_workspace) =
+                    self.call_tool_with_workspace(name, arguments, cancel).await;
                 let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                let mut workspace = resolved_workspace.or(fallback_workspace);
 
                 let (tool_result, ok, error_kind) = match call_res {
                     Ok(res) => {
@@ -776,15 +793,15 @@ impl McpServer {
                     }
                 };
 
-                if let Some(opened_id) = tool_result
-                    .structured_content
-                    .as_ref()
-                    .and_then(|v| v.get("workspace"))
-                    .and_then(Value::as_str)
-                {
-                    if let Some(scope) = self.scopes.read().await.get(opened_id) {
-                        if let Some(base) = stats::workspace_basename(scope.cwd()) {
-                            workspace = Some(base);
+                if workspace.is_none() {
+                    if let Some(opened_id) = tool_result
+                        .structured_content
+                        .as_ref()
+                        .and_then(|v| v.get("workspace"))
+                        .and_then(Value::as_str)
+                    {
+                        if let Some(scope) = self.scopes.read().await.get(opened_id) {
+                            workspace = stats::workspace_basename(scope.cwd());
                         }
                     }
                 }
@@ -827,9 +844,12 @@ impl McpServer {
     }
 
     async fn resolve_call_workspace(&self, name: &str, args: &Value) -> Option<String> {
-        if let Some(ws_id) = args.get("workspace").and_then(Value::as_str) {
-            if let Some(scope) = self.scopes.read().await.get(ws_id) {
+        if let Some(ws_spec) = args.get("workspace").and_then(Value::as_str) {
+            if let Some(scope) = self.scopes.read().await.get(ws_spec) {
                 return stats::workspace_basename(scope.cwd());
+            }
+            if Path::new(ws_spec).is_absolute() {
+                return stats::workspace_basename(Path::new(ws_spec));
             }
         }
         let dir_arg = match name {
@@ -837,23 +857,233 @@ impl McpServer {
             "snapshot_read" => args.get("root").and_then(Value::as_str),
             _ => None,
         };
-        dir_arg.and_then(|dir| stats::workspace_basename(Path::new(dir)))
+        if let Some(base) = dir_arg.and_then(|dir| stats::workspace_basename(Path::new(dir))) {
+            return Some(base);
+        }
+        let args_obj = args.as_object()?;
+        let inferred_target = extract_inferred_target_path(name, args_obj)?;
+        let root = lsp::infer_workspace_root_for_path(Path::new(&inferred_target));
+        stats::workspace_basename(&root)
     }
 
-    /// Execute `tools/call` dispatch with one-step `snapshot_read(root, path)` cold open.
+    async fn preview_bytes_for_current_client(&self) -> usize {
+        let info = self.client_info.read().await;
+        results::preview_bytes_for_client(info.as_ref().map(|(n, _)| n.as_str()))
+    }
+
+    /// Reuse an already-open workspace for `dir_path`'s canonical directory, or atomically open
+    /// and register one so warm LSP servers, snapshots, and journals are shared across calls.
+    async fn get_or_open_workspace_by_dir(
+        &self,
+        dir_path: &str,
+        cancel: &CancellationToken,
+    ) -> RebarResult<Arc<WorkspaceScope>> {
+        let raw = Path::new(dir_path);
+        if !raw.is_absolute() {
+            return Err(RebarError::InvalidInput(
+                "Use the absolute workspace directory.".to_string(),
+            ));
+        }
+        let canonical_dir = tokio::fs::canonicalize(raw).await.map_err(|err| {
+            RebarError::NotFound(format!("Cannot open workspace '{dir_path}': {err}"))
+        })?;
+        let meta = tokio::fs::metadata(&canonical_dir).await?;
+        if !meta.is_dir() {
+            return Err(RebarError::InvalidInput(
+                "Workspace is not a directory.".to_string(),
+            ));
+        }
+
+        // Fast path: reuse an existing open scope mapped to this canonical directory.
+        if let Some(existing) = self.find_open_scope_for_canonical_dir(&canonical_dir).await {
+            return Ok(existing);
+        }
+
+        let _open_guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err(RebarError::Cancelled("Open cancelled.".to_string()));
+            }
+            guard = self.auto_open_lock.lock() => guard,
+        };
+
+        if let Some(existing) = self.find_open_scope_for_canonical_dir(&canonical_dir).await {
+            return Ok(existing);
+        }
+
+        let preview_bytes = self.preview_bytes_for_current_client().await;
+        let canonical_str = canonical_dir.to_string_lossy();
+        let scope = Arc::new(
+            WorkspaceScope::open_with_options(
+                canonical_str.as_ref(),
+                Arc::clone(&self.lsp_manager),
+                WorkspaceOptions {
+                    preview_bytes,
+                    persist_journal: self.persist_journals,
+                },
+            )
+            .await?,
+        );
+
+        let scope_id = scope.id().to_string();
+        let scope_cwd = scope.cwd().to_path_buf();
+        {
+            let mut scopes_guard = self.scopes.write().await;
+            if self.stopping.load(Ordering::SeqCst) || cancel.is_cancelled() {
+                drop(scopes_guard);
+                scope.close().await;
+                return Err(RebarError::Cancelled("Open cancelled.".to_string()));
+            }
+            scopes_guard.insert(scope_id.clone(), Arc::clone(&scope));
+            self.path_scopes.write().await.insert(scope_cwd, scope_id);
+        }
+
+        Ok(scope)
+    }
+
+    async fn find_open_scope_for_canonical_dir(
+        &self,
+        canonical_dir: &Path,
+    ) -> Option<Arc<WorkspaceScope>> {
+        let mapped_id = self.path_scopes.read().await.get(canonical_dir).cloned();
+        if let Some(id) = mapped_id {
+            if let Some(scope) = self.scopes.read().await.get(&id).cloned() {
+                if scope.cwd() == canonical_dir {
+                    return Some(scope);
+                }
+            }
+        }
+        let scopes_guard = self.scopes.read().await;
+        scopes_guard
+            .values()
+            .find(|scope| scope.cwd() == canonical_dir)
+            .cloned()
+    }
+
+    /// Resolve an open or auto-opened workspace for an absolute target file/directory when
+    /// `workspace` was omitted. Prefers the deepest already-open workspace containing the target
+    /// before inferring the repository/project root on disk.
+    async fn resolve_scope_for_inferred_path(
+        &self,
+        raw_target: &str,
+        cancel: &CancellationToken,
+    ) -> RebarResult<Arc<WorkspaceScope>> {
+        let target_path = Path::new(raw_target);
+        let norm_target = edit::canonicalize_existing_or_ancestor(target_path);
+        let start_dir = if norm_target.is_dir() {
+            norm_target
+        } else {
+            norm_target
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or(norm_target)
+        };
+
+        let matching_existing = {
+            let scopes_guard = self.scopes.read().await;
+            let path_guard = self.path_scopes.read().await;
+            let mut best: Option<(usize, bool, Arc<WorkspaceScope>)> = None;
+            for (id, scope) in scopes_guard.iter() {
+                if start_dir.starts_with(scope.cwd()) {
+                    let depth = scope.cwd().components().count();
+                    let is_primary = path_guard.get(scope.cwd()).is_some_and(|p| p == id);
+                    let replace = match &best {
+                        None => true,
+                        Some((best_depth, best_primary, _)) => {
+                            depth > *best_depth
+                                || (depth == *best_depth && is_primary && !*best_primary)
+                        }
+                    };
+                    if replace {
+                        best = Some((depth, is_primary, Arc::clone(scope)));
+                    }
+                }
+            }
+            best.map(|(_, _, s)| s)
+        };
+        if let Some(scope) = matching_existing {
+            return Ok(scope);
+        }
+
+        let inferred_root = lsp::infer_workspace_root_for_path(target_path);
+        let root_str = inferred_root.to_string_lossy();
+        self.get_or_open_workspace_by_dir(root_str.as_ref(), cancel)
+            .await
+    }
+
+    async fn remove_scope_by_id_or_dir(&self, workspace_spec: &str) -> Option<Arc<WorkspaceScope>> {
+        let mut scopes_guard = self.scopes.write().await;
+        let mut path_guard = self.path_scopes.write().await;
+
+        let removed_id = if scopes_guard.contains_key(workspace_spec) {
+            Some(workspace_spec.to_string())
+        } else if Path::new(workspace_spec).is_absolute() {
+            let canonical = tokio::fs::canonicalize(workspace_spec)
+                .await
+                .unwrap_or_else(|_| {
+                    edit::canonicalize_existing_or_ancestor(Path::new(workspace_spec))
+                });
+            path_guard
+                .get(&canonical)
+                .filter(|id| scopes_guard.contains_key(id.as_str()))
+                .cloned()
+                .or_else(|| {
+                    scopes_guard
+                        .iter()
+                        .find(|(_, s)| s.cwd() == canonical)
+                        .map(|(id, _)| id.clone())
+                })
+        } else {
+            None
+        };
+
+        let id = removed_id?;
+        let scope = scopes_guard.remove(&id)?;
+        let cwd = scope.cwd().to_path_buf();
+        if path_guard.get(&cwd).is_some_and(|mapped| mapped == &id) {
+            if let Some(replacement_id) = scopes_guard
+                .iter()
+                .find(|(_, s)| s.cwd() == cwd)
+                .map(|(other_id, _)| other_id.clone())
+            {
+                path_guard.insert(cwd, replacement_id);
+            } else {
+                path_guard.remove(&cwd);
+            }
+        }
+        Some(scope)
+    }
+
+    /// Execute `tools/call` dispatch directly (test convenience wrapper around
+    /// [`Self::call_tool_with_workspace`]).
+    #[cfg(test)]
     async fn call_tool(
         &self,
         name: &str,
         arguments: Value,
         cancel: CancellationToken,
     ) -> RebarResult<ToolResult> {
+        self.call_tool_with_workspace(name, arguments, cancel)
+            .await
+            .0
+    }
+
+    async fn call_tool_with_workspace(
+        &self,
+        name: &str,
+        arguments: Value,
+        cancel: CancellationToken,
+    ) -> (RebarResult<ToolResult>, Option<String>) {
         let mut args_map = match arguments {
             Value::Object(map) => map,
             Value::Null => Map::new(),
             _ => {
-                return Err(RebarError::InvalidInput(
-                    "Tool arguments must be a JSON object.".to_string(),
-                ));
+                return (
+                    Err(RebarError::InvalidInput(
+                        "Tool arguments must be a JSON object.".to_string(),
+                    )),
+                    None,
+                );
             }
         };
 
@@ -864,9 +1094,12 @@ impl McpServer {
 
         let first_read = name == "snapshot_read" && has_root;
         if has_root && (!first_read || has_workspace) {
-            return Err(RebarError::InvalidInput(
-                "Use root only for an initial snapshot_read, instead of workspace.".to_string(),
-            ));
+            return (
+                Err(RebarError::InvalidInput(
+                    "Use root only for an initial snapshot_read, instead of workspace.".to_string(),
+                )),
+                None,
+            );
         }
 
         if name == "open_workspace" || first_read {
@@ -874,42 +1107,51 @@ impl McpServer {
                 root_val
             } else {
                 if workspace_val.is_some() {
-                    return Err(RebarError::InvalidInput(
-                        "Unexpected open_workspace argument: workspace".to_string(),
-                    ));
+                    return (
+                        Err(RebarError::InvalidInput(
+                            "Unexpected open_workspace argument: workspace".to_string(),
+                        )),
+                        None,
+                    );
                 }
                 let path = args_map.remove("path");
                 if !args_map.is_empty() {
                     let extra: Vec<&str> = args_map.keys().map(String::as_str).collect();
-                    return Err(RebarError::InvalidInput(format!(
-                        "Unexpected open_workspace arguments: {}",
-                        extra.join(", ")
-                    )));
+                    return (
+                        Err(RebarError::InvalidInput(format!(
+                            "Unexpected open_workspace arguments: {}",
+                            extra.join(", ")
+                        ))),
+                        None,
+                    );
                 }
                 path
             };
 
             let Some(directory) = directory_val.as_ref().and_then(Value::as_str) else {
-                return Err(RebarError::InvalidInput(
-                    "Missing workspace directory.".to_string(),
-                ));
+                return (
+                    Err(RebarError::InvalidInput(
+                        "Missing workspace directory.".to_string(),
+                    )),
+                    None,
+                );
             };
 
-            let preview_bytes = {
-                let info = self.client_info.read().await;
-                results::preview_bytes_for_client(info.as_ref().map(|(n, _)| n.as_str()))
+            let preview_bytes = self.preview_bytes_for_current_client().await;
+            let scope = match WorkspaceScope::open_with_options(
+                directory,
+                Arc::clone(&self.lsp_manager),
+                WorkspaceOptions {
+                    preview_bytes,
+                    persist_journal: self.persist_journals,
+                },
+            )
+            .await
+            {
+                Ok(s) => Arc::new(s),
+                Err(err) => return (Err(err), stats::workspace_basename(Path::new(directory))),
             };
-            let scope = Arc::new(
-                WorkspaceScope::open_with_options(
-                    directory,
-                    Arc::clone(&self.lsp_manager),
-                    WorkspaceOptions {
-                        preview_bytes,
-                        persist_journal: self.persist_journals,
-                    },
-                )
-                .await?,
-            );
+            let ws_base = stats::workspace_basename(scope.cwd());
 
             let read_result = if first_read {
                 match scope
@@ -918,16 +1160,19 @@ impl McpServer {
                 {
                     Ok(res) if res.is_error => {
                         scope.close().await;
-                        return Ok(ToolResult {
-                            content: res.content,
-                            is_error: true,
-                            structured_content: None,
-                        });
+                        return (
+                            Ok(ToolResult {
+                                content: res.content,
+                                is_error: true,
+                                structured_content: None,
+                            }),
+                            ws_base,
+                        );
                     }
                     Ok(res) => Some(res),
                     Err(err) => {
                         scope.close().await;
-                        return Err(err);
+                        return (Err(err), ws_base);
                     }
                 }
             } else {
@@ -935,68 +1180,174 @@ impl McpServer {
             };
 
             let scope_id = scope.id().to_string();
+            let scope_cwd = scope.cwd().to_path_buf();
             {
                 let mut guard = self.scopes.write().await;
                 if self.stopping.load(Ordering::SeqCst) || cancel.is_cancelled() {
                     drop(guard);
                     scope.close().await;
-                    return Err(RebarError::Cancelled("Open cancelled.".to_string()));
+                    return (
+                        Err(RebarError::Cancelled("Open cancelled.".to_string())),
+                        ws_base,
+                    );
                 }
                 guard.insert(scope_id.clone(), scope);
+                self.path_scopes
+                    .write()
+                    .await
+                    .insert(scope_cwd, scope_id.clone());
             }
 
             let structured = json!({ "workspace": scope_id });
-            let mut content = vec![ContentItem::text(serde_json::to_string(&structured)?)];
+            let mut content = vec![ContentItem::text(
+                match serde_json::to_string(&structured) {
+                    Ok(s) => s,
+                    Err(err) => return (Err(err.into()), ws_base),
+                },
+            )];
             if let Some(read_res) = read_result {
                 content.extend(read_res.content);
             }
-            return Ok(ToolResult::with_structured(content, structured));
+            return (
+                Ok(ToolResult::with_structured(content, structured)),
+                ws_base,
+            );
         }
 
-        let Some(workspace_id) = workspace_val.as_ref().and_then(Value::as_str) else {
-            return Err(RebarError::InvalidInput(
-                "Pass your existing workspace handle, or start with snapshot_read(root, path) or open_workspace(path)."
-                    .to_string(),
-            ));
+        let workspace_spec = match workspace_val {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s),
+            Some(_) => {
+                return (
+                    Err(RebarError::InvalidInput(
+                        "workspace must be a non-empty workspace handle or absolute directory path."
+                            .to_string(),
+                    )),
+                    None,
+                );
+            }
         };
 
         if name == "close_workspace" {
+            let Some(ws_spec) = workspace_spec else {
+                return (
+                    Err(RebarError::InvalidInput(
+                        "Pass your existing workspace handle or absolute directory path to close_workspace."
+                            .to_string(),
+                    )),
+                    None,
+                );
+            };
             if !args_map.is_empty() {
                 let extra: Vec<&str> = args_map.keys().map(String::as_str).collect();
-                return Err(RebarError::InvalidInput(format!(
-                    "Unexpected close_workspace arguments: {}",
-                    extra.join(", ")
-                )));
+                return (
+                    Err(RebarError::InvalidInput(format!(
+                        "Unexpected close_workspace arguments: {}",
+                        extra.join(", ")
+                    ))),
+                    None,
+                );
             }
-            let scope = self.scopes.write().await.remove(workspace_id);
-            let Some(scope) = scope else {
-                return Err(RebarError::NotFound(
-                    "Unknown workspace handle. Use open_workspace; previous kernel state is not available on a new handle."
-                        .to_string(),
-                ));
+            let Some(scope) = self.remove_scope_by_id_or_dir(&ws_spec).await else {
+                return (
+                    Err(RebarError::NotFound(
+                        "Unknown workspace handle. Use open_workspace; previous kernel state is not available on a new handle."
+                            .to_string(),
+                    )),
+                    None,
+                );
             };
+            let ws_base = stats::workspace_basename(scope.cwd());
             scope.close().await;
-            return Ok(ToolResult::text("Closed."));
+            return (Ok(ToolResult::text("Closed.")), ws_base);
         }
 
-        let scope = {
-            let guard = self.scopes.read().await;
-            guard.get(workspace_id).cloned()
-        };
-        let Some(scope) = scope else {
-            return Err(RebarError::NotFound(
-                "Unknown workspace handle. Use open_workspace; previous kernel state is not available on a new handle."
-                    .to_string(),
-            ));
+        let scope = if let Some(ws_spec) = workspace_spec {
+            let existing = {
+                let guard = self.scopes.read().await;
+                guard.get(&ws_spec).cloned()
+            };
+            if let Some(scope) = existing {
+                scope
+            } else if Path::new(&ws_spec).is_absolute() {
+                match self.get_or_open_workspace_by_dir(&ws_spec, &cancel).await {
+                    Ok(scope) => scope,
+                    Err(err) => return (Err(err), stats::workspace_basename(Path::new(&ws_spec))),
+                }
+            } else {
+                return (
+                    Err(RebarError::NotFound(
+                        "Unknown workspace handle. Use open_workspace; previous kernel state is not available on a new handle."
+                            .to_string(),
+                    )),
+                    None,
+                );
+            }
+        } else if let Some(inferred_target) = extract_inferred_target_path(name, &args_map) {
+            match self
+                .resolve_scope_for_inferred_path(&inferred_target, &cancel)
+                .await
+            {
+                Ok(scope) => scope,
+                Err(err) => {
+                    let root = lsp::infer_workspace_root_for_path(Path::new(&inferred_target));
+                    return (Err(err), stats::workspace_basename(&root));
+                }
+            }
+        } else {
+            return (
+                Err(RebarError::InvalidInput(
+                    "Pass a workspace handle or absolute directory path in `workspace`, pass an absolute file/path, or start with snapshot_read(root, path) or open_workspace(path)."
+                        .to_string(),
+                )),
+                None,
+            );
         };
 
-        let result = scope.call(name, Value::Object(args_map), cancel).await?;
-        Ok(ToolResult {
-            content: result.content,
-            is_error: result.is_error,
-            structured_content: result.structured_content,
-        })
+        let ws_base = stats::workspace_basename(scope.cwd());
+        let result = match scope.call(name, Value::Object(args_map), cancel).await {
+            Ok(res) => res,
+            Err(err) => return (Err(err), ws_base),
+        };
+        (
+            Ok(ToolResult {
+                content: result.content,
+                is_error: result.is_error,
+                structured_content: result.structured_content,
+            }),
+            ws_base,
+        )
     }
+}
+
+/// Extract an absolute target file or directory path from tool arguments when `workspace` is
+/// omitted, so one-off lookups and cross-repo edits can bind directly to the enclosing project.
+fn extract_inferred_target_path(name: &str, args: &Map<String, Value>) -> Option<String> {
+    let candidate = match name {
+        "lsp" | "lsp_rename" => args
+            .get("file")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "*")
+            .map(ToString::to_string),
+        "snapshot_read" | "read" => args
+            .get("path")
+            .and_then(Value::as_str)
+            .map(edit::extract_read_selector_path)
+            .filter(|s| !s.is_empty()),
+        "ast_grep" | "ast_edit" => args
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        "block_edit" | "edit" => args
+            .get("input")
+            .and_then(Value::as_str)
+            .and_then(edit::extract_first_edit_section_path),
+        _ => None,
+    }?;
+    Path::new(&candidate).is_absolute().then_some(candidate)
 }
 
 fn extract_trace_context(params: &Map<String, Value>) -> Option<stats::TraceContext> {
@@ -1775,5 +2126,239 @@ mod tests {
 
         drop(client_write);
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn path_based_and_inferred_workspace_auto_reuse_shares_snapshots_and_records_stats() {
+        let base = tempfile::tempdir().unwrap();
+        let ledger = base.path().join("usage.jsonl");
+        let repo = base.path().join("auto-repo");
+        let file = repo.join("packages/app/src/main.ts");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &file,
+            "const a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4;\nconst e = 5;\n",
+        )
+        .unwrap();
+
+        let (server_in, mut client_write) = duplex(64 * 1024);
+        let (client_in, server_out) = duplex(64 * 1024);
+        let mut client_read = BufReader::new(client_in);
+
+        let server = McpServer::new_with_stats(StatsRecorder::with_path(Some(ledger.clone())));
+        let server_task = tokio::spawn({
+            let server = Arc::clone(&server);
+            async move {
+                server
+                    .run_io(BufReader::new(server_in), server_out)
+                    .await
+                    .unwrap();
+            }
+        });
+
+        // 1. Check schema required fields: workspace is optional on path-bearing tools, required on eval/undo/close_workspace.
+        let listed = send_and_recv(
+            &mut client_write,
+            &mut client_read,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+        )
+        .await;
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        for optional_ws in [
+            "lsp",
+            "ast_grep",
+            "ast_edit",
+            "lsp_rename",
+            "block_edit",
+            "snapshot_read",
+        ] {
+            let tool = tools.iter().find(|t| t["name"] == optional_ws).unwrap();
+            let req = tool["inputSchema"]["required"].as_array().unwrap();
+            assert!(
+                !req.iter().any(|v| v == "workspace"),
+                "{optional_ws} should allow omitting workspace: {req:?}"
+            );
+        }
+        for required_ws in ["eval", "undo", "close_workspace"] {
+            let tool = tools.iter().find(|t| t["name"] == required_ws).unwrap();
+            let req = tool["inputSchema"]["required"].as_array().unwrap();
+            assert!(
+                req.iter().any(|v| v == "workspace"),
+                "{required_ws} should keep workspace required: {req:?}"
+            );
+        }
+
+        // 2. Omitted workspace on snapshot_read with absolute path + redundant limit auto-infers `auto-repo`.
+        let abs_file = file.to_string_lossy().to_string();
+        let abs_repo = repo.to_string_lossy().to_string();
+        let read_resp = send_and_recv(
+            &mut client_write,
+            &mut client_read,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "snapshot_read",
+                    "arguments": {
+                        "path": format!("{abs_file}:1-5:full"),
+                        "limit": 5
+                    }
+                }
+            }),
+        )
+        .await;
+        assert!(read_resp["result"].get("isError").is_none(), "{read_resp}");
+        let read_text = read_resp["result"]["content"][0]["text"].as_str().unwrap();
+        let header = read_text.lines().next().unwrap().to_string();
+        assert!(
+            header.starts_with("[packages/app/src/main.ts#"),
+            "expected repo-relative header from inferred .git root, got: {header}"
+        );
+        assert_eq!(server.scopes.read().await.len(), 1);
+
+        // 3. Passing absolute dir path as `workspace` to block_edit reuses the exact same scope and cached snapshot!
+        let edit_resp = send_and_recv(
+            &mut client_write,
+            &mut client_read,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "block_edit",
+                    "arguments": {
+                        "workspace": abs_repo,
+                        "input": format!("{header}\nPUT 3.=3:\n+const c = 30;")
+                    }
+                }
+            }),
+        )
+        .await;
+        assert!(edit_resp["result"].get("isError").is_none(), "{edit_resp}");
+        let edit_text = edit_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(edit_text.contains("1|const a = 1;"), "{edit_text}");
+        assert!(edit_text.contains("2|const b = 2;"), "{edit_text}");
+        assert!(edit_text.contains("3:const c = 30;"), "{edit_text}");
+        assert!(edit_text.contains("4|const d = 4;"), "{edit_text}");
+        assert!(edit_text.contains("5|const e = 5;"), "{edit_text}");
+        assert_eq!(server.scopes.read().await.len(), 1);
+
+        // 4. Omitted workspace on block_edit with absolute path in [path#TAG] reuses the exact same scope!
+        let new_tag = edit_text
+            .lines()
+            .next()
+            .unwrap()
+            .rsplit('#')
+            .next()
+            .unwrap()
+            .trim_end_matches(']');
+        let edit2_resp = send_and_recv(
+            &mut client_write,
+            &mut client_read,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "block_edit",
+                    "arguments": {
+                        "input": format!("[{abs_file}#{new_tag}]\nPUT 3.=3:\n+const c = 300;")
+                    }
+                }
+            }),
+        )
+        .await;
+        assert!(
+            edit2_resp["result"].get("isError").is_none(),
+            "{edit2_resp}"
+        );
+        assert!(std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("const c = 300;"));
+        assert_eq!(server.scopes.read().await.len(), 1);
+
+        // 5. Omitted workspace on ast_grep with absolute path reuses the same scope.
+        let grep_resp = send_and_recv(
+            &mut client_write,
+            &mut client_read,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "ast_grep",
+                    "arguments": {
+                        "path": abs_file,
+                        "pat": "const c = $V"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert!(grep_resp["result"].get("isError").is_none(), "{grep_resp}");
+        assert!(grep_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("300"));
+        assert_eq!(server.scopes.read().await.len(), 1);
+
+        // 6. Omitted workspace with relative file path fails cleanly with InvalidInput.
+        let rel_err = send_and_recv(
+            &mut client_write,
+            &mut client_read,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "lsp",
+                    "arguments": {
+                        "action": "diagnostics",
+                        "file": "packages/app/src/main.ts"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(rel_err["result"]["isError"], true);
+
+        // 7. Closing by absolute directory path closes the auto-reused scope cleanly.
+        let close_resp = send_and_recv(
+            &mut client_write,
+            &mut client_read,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "close_workspace",
+                    "arguments": { "workspace": abs_repo }
+                }
+            }),
+        )
+        .await;
+        assert!(
+            close_resp["result"].get("isError").is_none(),
+            "{close_resp}"
+        );
+        assert_eq!(close_resp["result"]["content"][0]["text"], "Closed.");
+        assert!(server.scopes.read().await.is_empty());
+
+        drop(client_write);
+        server_task.await.unwrap();
+
+        // 8. Usage ledger accurately recorded workspace="auto-repo" for inferred & path-based calls.
+        let ledger_text = std::fs::read_to_string(&ledger).unwrap();
+        let events: Vec<Value> = ledger_text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let ok_events: Vec<&Value> = events.iter().filter(|e| e["ok"] == true).collect();
+        assert_eq!(ok_events.len(), 5, "events: {events:?}");
+        for ev in ok_events {
+            assert_eq!(ev["workspace"], "auto-repo", "event: {ev}");
+        }
     }
 }

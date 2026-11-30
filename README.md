@@ -10,11 +10,11 @@ Your agent harness keeps its own loop and permissions. The server runs as your O
 
 `rebar` exposes ten local coding tools over standard stdio MCP (`2024-11-05`, `2025-03-26`, `2025-06-18`):
 
-- `open_workspace`, `close_workspace` — manage isolated workspace handles, snapshots, registers, edit transaction journals, stored result handles, and persistent eval kernels
+- `open_workspace`, `close_workspace` — manage isolated workspace handles, snapshots, registers, edit transaction journals, stored result handles, and persistent eval kernels (other tools also accept an absolute directory path directly in `workspace` or infer the enclosing repo root from an absolute `file`/`path`)
 - `lsp`, `lsp_rename` — cross-file semantic navigation, diagnostics, blast-radius `impact` analysis, and shadow-safe previewable symbol renames
 - `ast_grep`, `ast_edit` — structural syntax search and previewable AST rewrites
 - `eval` — persistent stateful Python (`py`) and JavaScript/Bun (`js`) kernels with in-cell `tool.lsp`, `tool.ast_grep`, `tool.snapshot_read` (`tool.read`), and `tool.result` / `tool.results` bridges
-- `snapshot_read`, `block_edit` — verified `[path#TAG]` range/tail reads and stale-safe edits for large line ranges (`PUT N.=M:`), whole AST/Markdown blocks (`PUT N*:`), multi-file batches, and cross-file cut-and-move (`CUT N* @reg` → `PUT <M @reg`) without re-emitting large target blocks
+- `snapshot_read`, `block_edit` — verified `[path#TAG]` range/tail/outline reads and stale-safe edits preferring AST/Markdown blocks (`PUT N*:`, `PUT sym:Name:`), multi-file batches, and cross-file cut-and-move (`CUT N* @reg` → `PUT <M @reg`) with 2-line surrounding boundary context (`N|`) in every response
 - `undo` — list, dry-run, and conflict-checked rollback of committed `tx_N` transactions from `block_edit`, `ast_edit`, and `lsp_rename` without `git checkout`
 
 ### Highlights (v0.4.0)

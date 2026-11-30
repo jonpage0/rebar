@@ -482,6 +482,85 @@ fn find_project_root_for_family(family: LanguageFamily, target_file: &Path, cwd:
     }
 }
 
+/// Infer the enclosing repository or project root for an absolute file or directory path
+/// when a caller omits `workspace`.
+///
+/// Walks upward from `target` (or its parent directory when `target` is a file), stopping at
+/// a `.git` boundary (including worktree `.git` files) and never promoting `$HOME` or `/`
+/// unless `target` itself is that directory. Outside a git repository, prefers the outermost
+/// monorepo/workspace root (`pnpm-workspace.yaml`, `package.json` `workspaces`, `Cargo.toml`
+/// `[workspace]`, `go.work`, etc.), then the nearest project marker, and finally `start_dir`.
+pub(crate) fn infer_workspace_root_for_path(target: &Path) -> PathBuf {
+    const PROJECT_MARKERS: &[&str] = &[
+        "Cargo.toml",
+        "package.json",
+        "tsconfig.json",
+        "jsconfig.json",
+        "pyproject.toml",
+        "pyrightconfig.json",
+        "ty.toml",
+        "go.work",
+        "go.mod",
+        "build.zig",
+        "CMakeLists.txt",
+        "compile_commands.json",
+        "Makefile",
+    ];
+
+    let norm_target = crate::edit::canonicalize_existing_or_ancestor(target);
+    let start_dir = if norm_target.is_dir() {
+        norm_target
+    } else {
+        norm_target
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or(norm_target)
+    };
+    let canonical_home =
+        dirs::home_dir().map(|h| crate::edit::canonicalize_existing_or_ancestor(&h));
+
+    let mut git_root: Option<PathBuf> = None;
+    let mut monorepo_root: Option<PathBuf> = None;
+    let mut nearest_marker: Option<PathBuf> = None;
+    let mut current = start_dir.as_path();
+
+    loop {
+        let is_fs_root = current.parent().is_none_or(|p| p == current);
+        let is_home_ancestor = current != start_dir.as_path()
+            && canonical_home
+                .as_deref()
+                .is_some_and(|home| home == current);
+        if is_fs_root || is_home_ancestor {
+            break;
+        }
+
+        if nearest_marker.is_none() && has_any_marker(current, PROJECT_MARKERS) {
+            nearest_marker = Some(current.to_path_buf());
+        }
+        let is_cargo_ws = {
+            let cargo = current.join("Cargo.toml");
+            cargo.is_file() && cargo_toml_is_workspace(&cargo)
+        };
+        if is_ts_monorepo_root(current) || is_cargo_ws || current.join("go.work").is_file() {
+            monorepo_root = Some(current.to_path_buf());
+        }
+        if current.join(".git").exists() {
+            git_root = Some(current.to_path_buf());
+            break;
+        }
+
+        match current.parent() {
+            Some(parent) if parent != current => current = parent,
+            _ => break,
+        }
+    }
+
+    git_root
+        .or(monorepo_root)
+        .or(nearest_marker)
+        .unwrap_or(start_dir)
+}
+
 /// Find the nearest directory containing `tsconfig.json` or `jsconfig.json` from `file_path`
 /// upward, stopping at `stop_dir` (inclusive).
 fn nearest_ts_config_dir(file_path: &Path, stop_dir: &Path) -> Option<PathBuf> {
@@ -12022,5 +12101,65 @@ while True:
             .contains("FinalToken"));
 
         manager.shutdown_all().await;
+    }
+
+    #[test]
+    fn infer_workspace_root_respects_git_worktree_monorepo_markers_and_fallbacks() {
+        let base = tempfile::tempdir().unwrap();
+        let base_canon = std::fs::canonicalize(base.path()).unwrap();
+
+        // 1. Git repository (.git dir) wins over nested package.json.
+        let git_repo = base_canon.join("git-repo");
+        let git_file = git_repo.join("packages/app/src/index.ts");
+        std::fs::create_dir_all(git_repo.join(".git")).unwrap();
+        std::fs::create_dir_all(git_file.parent().unwrap()).unwrap();
+        std::fs::write(git_repo.join("packages/app/package.json"), "{}").unwrap();
+        std::fs::write(&git_file, "export const x = 1;\n").unwrap();
+        assert_eq!(infer_workspace_root_for_path(&git_file), git_repo);
+
+        // 2. Git worktree (.git file) stops cleanly at the worktree root.
+        let wt_repo = base_canon.join("wt-repo");
+        let wt_file = wt_repo.join("src/lib.rs");
+        std::fs::create_dir_all(wt_file.parent().unwrap()).unwrap();
+        std::fs::write(wt_repo.join(".git"), "gitdir: /tmp/fake\n").unwrap();
+        std::fs::write(&wt_file, "pub fn hi() {}\n").unwrap();
+        assert_eq!(infer_workspace_root_for_path(&wt_file), wt_repo);
+
+        // 3. Non-git TS monorepo resolves to outermost pnpm-workspace.yaml root.
+        let mono = base_canon.join("ts-mono");
+        let mono_file = mono.join("packages/web/src/app.ts");
+        std::fs::create_dir_all(mono_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            mono.join("pnpm-workspace.yaml"),
+            "packages:\n  - packages/*\n",
+        )
+        .unwrap();
+        std::fs::write(mono.join("packages/web/package.json"), "{}").unwrap();
+        std::fs::write(&mono_file, "export const y = 2;\n").unwrap();
+        assert_eq!(infer_workspace_root_for_path(&mono_file), mono);
+
+        // 4. Non-git Cargo workspace resolves to outermost [workspace] root.
+        let cargo_ws = base_canon.join("cargo-ws");
+        let cargo_file = cargo_ws.join("crates/core/src/lib.rs");
+        std::fs::create_dir_all(cargo_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            cargo_ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            cargo_ws.join("crates/core/Cargo.toml"),
+            "[package]\nname = \"core\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(&cargo_file, "pub fn ok() {}\n").unwrap();
+        assert_eq!(infer_workspace_root_for_path(&cargo_file), cargo_ws);
+
+        // 5. Plain directory with no markers falls back to file's parent directory.
+        let plain = base_canon.join("plain-dir");
+        let plain_file = plain.join("script.py");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(&plain_file, "print(1)\n").unwrap();
+        assert_eq!(infer_workspace_root_for_path(&plain_file), plain);
     }
 }
