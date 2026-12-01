@@ -27,12 +27,31 @@ Your agent harness keeps its own loop and permissions. The server runs as your O
 
 ## Install
 
-### Option 1: One-Command Auto-Install for Antigravity, Claude Code, Codex, & OpenCode (recommended)
+### Option 1: One-Command Release Install (macOS & Linux, Private or Public Repo)
 
-The `rebar` binary embeds the entire Antigravity plugin bundle (`plugin.json`, `mcp_config.json`, `assets/logo.svg`, `rules/AGENTS.md`, `bin/launch.sh`) and registers itself cleanly in every detected agent harness:
+Downloads the matching prebuilt binary (`darwin-arm64`, `darwin-x64`, `linux-x64`, or `linux-arm64`) from the GitHub Release, verifies its SHA-256 against `checksums.sha256`, installs `~/.local/bin/rebar`, and runs `rebar install` to configure all detected harnesses (**Antigravity**, **Claude Code**, **Codex**, and **OpenCode**):
 
 ```sh
-# Build from source (or download a prebuilt binary from GitHub Releases):
+# With `gh` authenticated (works for private and public repos):
+gh release download v0.4.0 --repo jonpage0/rebar --pattern install.sh --output - | sh
+
+# Or install the latest release directly via GitHub API / `gh`:
+gh api repos/jonpage0/rebar/contents/scripts/install.sh -H "Accept: application/vnd.github.raw" | sh
+
+# Headless Linux/VPS without `gh` (using GH_TOKEN):
+GH_TOKEN=<token> curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+  -H "Accept: application/vnd.github.raw" \
+  https://api.github.com/repos/jonpage0/rebar/contents/scripts/install.sh | sh
+
+# Pass flags through to `rebar install` (e.g. preview or binary-only):
+gh release download v0.4.0 --repo jonpage0/rebar --pattern install.sh --output - | sh -s -- --dry-run
+gh release download v0.4.0 --repo jonpage0/rebar --pattern install.sh --output - | sh -s -- --binary-only
+```
+
+Or build from source and run `rebar install` directly (the `rebar` binary embeds the entire Antigravity plugin bundle `plugin.json`, `mcp_config.json`, `assets/logo.svg`, `rules/AGENTS.md`, `bin/launch.sh`, plus the OpenCode plugin):
+
+```sh
+# Build from source (or install via `cargo install --git https://github.com/jonpage0/rebar --tag v0.4.0`):
 cargo build --release
 
 # Preview all detected Antigravity, Claude Code, Codex, & OpenCode profiles first:
@@ -83,17 +102,17 @@ agy plugin validate --strict ./rebar
 agy plugin install ./rebar
 ```
 
-Or validate/install via the GitHub Release's `marketplace.json` URL (for example, `https://github.com/jonpage/rebar/releases/download/v0.4.0/marketplace.json`).
+Or validate/install via the GitHub Release's `marketplace.json` URL (for example, `https://github.com/jonpage0/rebar/releases/download/v0.4.0/marketplace.json`).
 
 If a release's `checksums.sha256` (matching `packaging/plugin.json`'s `version`) has been committed into `packaging/checksums.sha256`, you can also install directly from GitHub:
 
 ```sh
-agy plugin install https://github.com/jonpage/rebar/tree/main/packaging
+agy plugin install https://github.com/jonpage0/rebar/tree/main/packaging
 ```
 
 Without a committed `packaging/checksums.sha256` (or bundled `bin/rebar`), `bin/launch.sh` intentionally fails closed rather than executing an unverified download; install from a GitHub Release offline ZIP, universal ZIP, or release `marketplace.json` instead.
 
-> Note: If you publish or fork this repository under a different GitHub owner/org, update `jonpage/rebar` in `packaging/plugin.json` and `packaging/bin/launch.sh` (or set `REBAR_REPO=<owner>/<repo>` when packing). At runtime, `bin/launch.sh` also honors `REBAR_REPO` and `REBAR_RELEASE_BASE_URL` overrides (for internal mirrors or local testing).
+> Note: If you publish or fork this repository under a different GitHub owner/org, update `jonpage0/rebar` in `packaging/plugin.json` and `packaging/bin/launch.sh` (or set `REBAR_REPO=<owner>/<repo>` when packing). At runtime, `bin/launch.sh` also honors `REBAR_REPO`, `REBAR_RELEASE_BASE_URL`, `GH_TOKEN`/`GITHUB_TOKEN`, and authenticated `gh` CLI (for private releases).
 
 ### Option 4: Direct Binary Install (`cargo` or Homebrew prefix)
 

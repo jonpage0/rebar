@@ -124,9 +124,11 @@ jobs:
             --dist-dir release-assets \
             --skip-validate
           rm -f release-assets/binary-checksums.sha256
+          cp scripts/install.sh release-assets/install.sh
+          chmod 0755 release-assets/install.sh
           (
             cd release-assets
-            LC_ALL=C sha256sum rebar-"${version}"-* marketplace.json > checksums.sha256
+            LC_ALL=C sha256sum rebar-"${version}"-* marketplace.json install.sh > checksums.sha256
           )
 
       - name: Create or update GitHub Release

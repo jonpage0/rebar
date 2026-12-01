@@ -17,7 +17,7 @@ Modes:
 
 Options:
   --version <version>                Override plugin version (default: packaging/plugin.json)
-  --repo <owner/repo>                Override GitHub repo slug (default: $REBAR_REPO or jonpage/rebar)
+  --repo <owner/repo>                Override GitHub repo slug (default: $REBAR_REPO or jonpage0/rebar)
   --dist-dir <dir>                   Output directory for archives & marketplace.json (default: <repo>/dist)
   --out-dir <dir>                    Also copy the assembled plugin directory to <dir>
   --validate-marketplace             Also run `agy plugin validate --strict` on marketplace.json
@@ -50,7 +50,7 @@ target=""
 binary_path=""
 checksums_file=""
 version="${REBAR_VERSION:-}"
-repo="${REBAR_REPO:-jonpage/rebar}"
+repo="${REBAR_REPO:-jonpage0/rebar}"
 dist_dir="${repo_root}/dist"
 out_dir=""
 skip_validate=0
@@ -243,10 +243,10 @@ cat > "${plugin_dir}/mcp_config.json" <<'EOF'
 }
 EOF
 
-if [ "$repo" = "jonpage/rebar" ]; then
+if [ "$repo" = "jonpage0/rebar" ]; then
   cp -- "$template_launcher" "${plugin_dir}/bin/launch.sh"
 else
-  sed "s|jonpage/rebar|${repo}|g" "$template_launcher" > "${plugin_dir}/bin/launch.sh"
+  sed "s|jonpage0/rebar|${repo}|g" "$template_launcher" > "${plugin_dir}/bin/launch.sh"
 fi
 chmod 0755 "${plugin_dir}/bin/launch.sh"
 

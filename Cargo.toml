@@ -2,9 +2,9 @@
 name = "rebar-mcp"
 version = "0.4.0"
 edition = "2021"
-description = "Structural Rust reinforcement for AI coding agents (Antigravity, Claude Code, Codex): persistent Python/JS eval, LSP navigation/impact/rename, AST search/rewrite, snapshot-verified block edits, transactional undo, and usage stats."
+description = "Structural Rust reinforcement for AI coding agents (Antigravity, Claude Code, Codex, OpenCode): persistent Python/JS eval, LSP navigation/impact/rename, AST search/rewrite, snapshot-verified block edits, transactional undo, and usage stats."
 homepage = "https://rebar.fm"
-repository = "https://github.com/jonpage/rebar"
+repository = "https://github.com/jonpage0/rebar"
 
 [lib]
 name = "rebar_mcp"

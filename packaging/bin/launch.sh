@@ -118,7 +118,7 @@ if [ "${#expected_sha}" -ne 64 ]; then
 fi
 
 # 6. Download binary into a temporary file on the same filesystem as the cache.
-repo="${REBAR_REPO:-jonpage/rebar}"
+repo="${REBAR_REPO:-jonpage0/rebar}"
 if [ -n "${REBAR_RELEASE_BASE_URL:-}" ]; then
   base_url="${REBAR_RELEASE_BASE_URL%/}"
 else
@@ -129,6 +129,50 @@ download_url="${base_url}/${asset_name}"
 mkdir -p -- "$cache_dir"
 tmp_file="${cache_dir}/.rebar-${version}.$$.tmp"
 trap 'if [ -n "${tmp_file:-}" ]; then rm -f -- "$tmp_file"; fi' EXIT HUP INT TERM
+
+download_private_release_asset() {
+  # Support private GitHub Releases via authenticated `gh` CLI or GH_TOKEN/GITHUB_TOKEN API.
+  token="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
+  if command -v gh >/dev/null 2>&1 && { [ -n "$token" ] || gh auth status >/dev/null 2>&1; }; then
+    gh release download "v${version}" \
+      --repo "$repo" \
+      --pattern "$asset_name" \
+      --output "$tmp_file" \
+      --clobber >&2
+    return $?
+  fi
+  if [ -n "$token" ] && command -v curl >/dev/null 2>&1; then
+    meta_file="${cache_dir}/.rebar-${version}.$$.meta.json"
+    curl -fsSL --retry 3 \
+      -H "Authorization: Bearer ${token}" \
+      -H "Accept: application/vnd.github+json" \
+      -H "X-GitHub-Api-Version: 2022-11-28" \
+      --output "$meta_file" \
+      "https://api.github.com/repos/${repo}/releases/tags/v${version}" >&2 || {
+        rm -f -- "$meta_file"
+        return 1
+      }
+    asset_api_url=$(awk -v name="$asset_name" '
+      /"url":[[:space:]]*"https:\/\/api\.github\.com\/repos\/[^"]*\/releases\/assets\/[0-9]+"/ {
+        u = $0; sub(/.*"url":[[:space:]]*"/, "", u); sub(/".*/, "", u); last_url = u
+      }
+      /"name":[[:space:]]*"/ {
+        n = $0; sub(/.*"name":[[:space:]]*"/, "", n); sub(/".*/, "", n)
+        if (n == name && last_url != "") { print last_url; exit }
+      }
+    ' "$meta_file")
+    rm -f -- "$meta_file"
+    [ -n "$asset_api_url" ] || return 1
+    curl -fsSL --retry 3 \
+      -H "Authorization: Bearer ${token}" \
+      -H "Accept: application/octet-stream" \
+      -H "X-GitHub-Api-Version: 2022-11-28" \
+      --output "$tmp_file" \
+      "$asset_api_url" >&2
+    return $?
+  fi
+  return 1
+}
 
 log "downloading ${asset_name} from ${download_url}"
 case "$download_url" in
@@ -143,12 +187,20 @@ case "$download_url" in
     cp -- "$src_path" "$tmp_file"
     ;;
   *)
-    if command -v curl >/dev/null 2>&1; then
-      curl -fsSL --retry 3 --output "$tmp_file" "$download_url" >&2
-    elif command -v wget >/dev/null 2>&1; then
-      wget -qO "$tmp_file" "$download_url" >&2
-    else
-      die "neither curl nor wget is available to download ${download_url}"
+    downloaded=0
+    if [ -z "${REBAR_RELEASE_BASE_URL:-}" ] && { [ -n "${GH_TOKEN:-${GITHUB_TOKEN:-}}" ] || { command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; }; }; then
+      if download_private_release_asset; then
+        downloaded=1
+      fi
+    fi
+    if [ "$downloaded" -eq 0 ]; then
+      if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --retry 3 --output "$tmp_file" "$download_url" >&2
+      elif command -v wget >/dev/null 2>&1; then
+        wget -qO "$tmp_file" "$download_url" >&2
+      else
+        die "neither curl nor wget is available to download ${download_url}"
+      fi
     fi
     ;;
 esac
