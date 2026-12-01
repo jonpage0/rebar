@@ -18,11 +18,11 @@ jobs:
         include:
           - rust_target: aarch64-apple-darwin
             target: darwin-arm64
-            os: macos-14
+            os: macos-15
             cross_linux_arm64: false
           - rust_target: x86_64-apple-darwin
             target: darwin-x64
-            os: macos-14
+            os: macos-15
             cross_linux_arm64: false
           - rust_target: x86_64-unknown-linux-gnu
             target: linux-x64
