@@ -1,17 +1,17 @@
 ---
 name: rebar
-description: Reference for Rebar block_edit patch syntax and advanced eval bridge options. Use only when these details are needed.
+description: Optional syntax reference for block_edit and advanced eval after choosing Rebar.
 ---
 
 # Rebar reference
 
-Use ordinary tools for simple work. The tool descriptions cover routine searches, renames and undo.
+Rebar is optional. Native tools usually suffice for routine changes, searches and one-off analysis. The examples below apply only to operations you've chosen to perform with Rebar.
 
 ## Workspace and verification
 
 Reuse a workspace handle or absolute directory. An absolute file or path can identify its workspace. Keep the same workspace for saved results, plans, snapshots and kernels.
 
-For an indexed hit from another checkout, use `lsp` with `action:"locate"`, destination `workspace`, relative `file`, SHA-256 `version` and `symbol`. An optional `start_byte` is a UTF-8 offset. Check references or impact when changing a shared contract. For diagnostics use one file or an explicit `files` batch of up to 64. A wildcard checks cached files only. Report partial coverage. Standalone Swift and iOS fallbacks need Xcode or project tests.
+For an indexed hit from another checkout, `lsp` can verify the destination with `action:"locate"`, destination `workspace`, relative `file`, SHA-256 `version` and `symbol`. An optional `start_byte` is a UTF-8 offset. References and impact can clarify an ambiguous dependency. Diagnostics accept one file or an explicit `files` batch of up to 64. A wildcard checks cached files only. Report partial coverage. Standalone Swift and iOS fallbacks need Xcode or project tests.
 
 ## Guarded changes
 

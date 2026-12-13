@@ -14,11 +14,13 @@ Rebar adds 11 local MCP tools for code navigation, syntax search, persistent com
 - **Transactional undo (`undo`):** Durable SHA-256 conflict-checked rollback of committed `tx_N` multi-file edits without `git checkout` (also available offline via `rebar undo`).
 - **Persistent kernels & workspace lifecycle (`eval`, `open_workspace`, `close_workspace`):** Stateful Python (`py`) and JavaScript/Bun (`js`) kernels with `tool.lsp` / `tool.ast_grep` / `tool.read` bridges and searchable `res_N` output handles.
 
-- **Review and retrieval** — Preview `ast_edit` or `lsp_rename`, read the diff via `result_read`, and repeat with the returned `plan_id` and `apply: true`. Use `lsp` with `action: "locate"` to validate indexed code in the active worktree. Batch diagnostics with `files`.
+- **Review and retrieval** — For `ast_edit` or `lsp_rename`, preview first, inspect the diff via `result_read` and repeat with the returned `plan_id` and `apply: true`. The `lsp` tool can verify indexed code in the active worktree with `action: "locate"` or batch diagnostics with `files`.
 
 ## When to reach for Rebar
 
-Use native tools for routine tasks. For a public JS or TypeScript rename use `include_reexports: true` on the declaration to review related exports and callers together. To reverse an in-place edit while keeping newer changes on separate lines, use `undo` with `tx_id` and `preserve_edits: true`. Overlapping or ambiguous edits stop the reversal.
+Rebar is optional. Native tools usually suffice for routine edits, reads, searches and one-off analysis. Skip duplicate checks. A running language server can speed up repeated checks. Saved results can avoid rescanning unchanged inputs.
+
+For ambiguous JS or TypeScript names, `include_reexports: true` on a declaration can bring related exports and callers into one reviewed rename. For an eligible in-place edit, `undo` with `tx_id` and `preserve_edits: true` can keep newer changes on separate lines. Overlapping or ambiguous edits stop the reversal.
 
 For repeated analysis, `ast_grep` with `captures: true` saves each named syntax node's type, text and relative UTF-8 byte range. Use `result_read` for pages or `(await tool.result("res_1")).items` inside `eval` with the actual saved ID.
 

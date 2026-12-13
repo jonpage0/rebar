@@ -20,7 +20,8 @@ const EMBEDDED_PLUGIN_JSON: &str = include_str!("../packaging/plugin.json");
 const EMBEDDED_MCP_CONFIG_JSON: &str = include_str!("../packaging/mcp_config.json");
 const EMBEDDED_LAUNCH_SH: &str = include_str!("../packaging/bin/launch.sh");
 const EMBEDDED_RULES_MD: &str = include_str!("../rules/rebar.md");
-const CLAUDE_TOOL_HINT: &str = "If a chosen Rebar tool is deferred, load just that tool with `ToolSearch` (for example, `select:mcp__rebar__lsp_rename`).";
+const CLAUDE_TOOL_HINT: &str =
+    "If a chosen Rebar tool is deferred, `ToolSearch` can load it on demand. No preload is needed.";
 const EMBEDDED_SKILL_MD: &str = include_str!("../skills/rebar/SKILL.md");
 const EMBEDDED_README_MD: &str = include_str!("../packaging/README.md");
 const EMBEDDED_LOGO_SVG: &str = include_str!("../packaging/assets/logo.svg");
@@ -3147,8 +3148,9 @@ command = "other"
         assert!(claude_after.starts_with(personal_claude.trim_end()));
         assert!(claude_after.contains(RULES_BLOCK_START));
         assert!(claude_after.contains("ToolSearch"));
-        assert!(claude_after.contains("select:mcp__rebar__lsp"));
-        assert!(claude_after.contains("lsp_rename"));
+        assert!(claude_after.contains(CLAUDE_TOOL_HINT));
+        assert!(!claude_after.contains("select:mcp__rebar__"));
+        assert!(claude_after.contains(EMBEDDED_RULES_MD.trim()));
         assert!(claude_after.contains(RULES_BLOCK_END));
 
         let codex_after = fs::read_to_string(codex.join("AGENTS.md")).unwrap();
@@ -3156,11 +3158,11 @@ command = "other"
         assert!(codex_after.contains(RULES_BLOCK_START));
         assert!(codex_after.contains(RULES_BLOCK_END));
         assert!(codex_after.contains(&render_managed_rules_block(EMBEDDED_RULES_MD)));
+        assert!(codex_after.contains("Rebar (optional)"));
         assert!(codex_after.contains("Use native tools for routine edits"));
+        assert!(!codex_after.contains("Choose Rebar when"));
         assert!(!codex_after.contains("ToolSearch"));
         assert!(!codex_after.contains("After code edits run"));
-        assert!(claude_after.contains(CLAUDE_TOOL_HINT));
-        assert!(claude_after.contains(EMBEDDED_RULES_MD.trim()));
 
         assert!(alt_claude.join("CLAUDE.md").is_file());
 

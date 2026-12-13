@@ -85,10 +85,10 @@ rebar update --check   # check for a newer release without modifying anything
 <details>
 <summary>Install a specific release or a private fork</summary>
 
-Pin both the installer and the binary to v0.6.0.
+Pin both the installer and the binary to v0.6.1.
 
 ```sh
-curl -fsSL https://github.com/jonpage0/rebar/releases/download/v0.6.0/install.sh | sh -s -- --version v0.6.0
+curl -fsSL https://github.com/jonpage0/rebar/releases/download/v0.6.1/install.sh | sh -s -- --version v0.6.1
 ```
 
 If you fork Rebar as a private repository, `install.sh` and `rebar update` automatically use authenticated `gh` CLI (`gh auth login`) or `GH_TOKEN` / `GITHUB_TOKEN`:
@@ -115,7 +115,7 @@ cargo build --release --locked
 Or install the binary directly via Cargo:
 
 ```sh
-cargo install --locked --git https://github.com/jonpage0/rebar --tag v0.6.0
+cargo install --locked --git https://github.com/jonpage0/rebar --tag v0.6.1
 "$HOME/.cargo/bin/rebar" install
 ```
 
@@ -198,7 +198,7 @@ Rebar exposes **11 local MCP tools** over stdio MCP (`2024-11-05`, `2025-03-26`,
 
 ### Verified lookups and saved results
 
-- When an index points to another checkout, use `lsp` with `action: "locate"`. Pass a destination workspace, relative document path in `file`, SHA-256 in `version`, optional UTF-8 `start_byte` and a `symbol`. Matching offsets become one-based LSP positions. Changed bytes trigger live symbol lookup when requested. Multiple declarations are reported separately.
+- When an index points to another checkout, `lsp` with `action: "locate"` can verify the file. Pass a destination workspace, relative document path in `file`, SHA-256 in `version`, optional UTF-8 `start_byte` and a `symbol`. Matching offsets become one-based LSP positions. Changed bytes trigger live symbol lookup when requested. Multiple declarations are reported separately.
 - `lsp` diagnostics accepts a single `file` or an explicit batch of 1–64 `files`. The wildcard covers cached files. A call can succeed while the report still contains errors or unchecked files.
 - `impact` collects up to 200 static locations independently of the display limit. Check the coverage notice. For any saved page or preview diff, call `result_read` with the same `workspace` and `id` from the result or `diff_id`. Use `query`, `regex`, `offset` and `limit` (1–100) to search or continue from `next_offset`.
 
@@ -239,9 +239,9 @@ Each captured node has `kind`, `text` and zero-based `start_byte` and `end_byte`
 
 - **Workspace resolution:** Pass a handle from `open_workspace`/`snapshot_read(root)`, pass an absolute directory path directly in `workspace` (auto-reuses an open workspace), or omit `workspace` when targeting an absolute `file`/`path` (auto-infers the enclosing repo root).
 - **Preview before mutating:** Call `lsp_rename` and `ast_edit` without `apply: true` first to inspect matches and any unlisted-file warnings, then repeat with the returned `plan_id`, `apply: true` and `diagnostics: true`. A change to the files, workspace or matching edits requires a new preview. The MCP tools now reject direct unreviewed applies. Rewrites must also parse after replacement.
-- **Keep native tools for routine work:** Use your harness's native file tools for small reads, small surgical edits, creating new files, and routine `.md`, `.sql`, config, or plain-text files.
-- In Claude Code, load the deferred tools you need with `ToolSearch`, for example `select:mcp__rebar__lsp_rename`.
-- The [session-start instructions](rules/rebar.md) favor native tools for routine edits and one-off analysis. Choose Rebar for ambiguous symbol identity, a reviewed transaction that protects existing work or an unchanged saved result. Keep project checks. Opt out of startup guidance with `--no-rules`. The [optional reference](skills/rebar/SKILL.md) covers patch syntax and advanced eval helpers.
+- **Rebar is optional.** Native tools usually suffice for reads, routine edits, text searches and one-off analysis. Skip duplicate checks unless a specific uncertainty remains. Keep required project tests and checks.
+- **Where it can help.** Language servers can distinguish same-name symbols. A reviewed edit can protect existing work and provide a transaction to undo. Repeated checks can reuse a running server, and follow-up questions can reuse saved results while inputs stay unchanged. Starting a server or kernel for a single call can cost more than the work it saves.
+- Claude Code can discover a deferred tool on demand with `ToolSearch`. The [optional reference](skills/rebar/SKILL.md) covers patch syntax and advanced eval helpers. Opt out of [session-start guidance](rules/rebar.md) with `--no-rules`.
 
 ## What we tested
 
@@ -251,10 +251,10 @@ Each captured node has `kind`, `text` and zero-based `start_byte` and `end_byte`
 | --- | ---: | ---: | ---: |
 | Native Codex | 0/4 | 9 | 49.0 s |
 | Rebar without a startup rule | 0/4 | 9 | 53.3 s |
-| Rebar with [selective guidance](rules/rebar.md) | 2/4 | 13 | 55.5 s |
+| Rebar with [selective guidance](https://github.com/jonpage0/rebar/blob/v0.6.0/rules/rebar.md) | 2/4 | 13 | 55.5 s |
 | Rebar with [v0.5.1 guidance](https://github.com/jonpage0/rebar/blob/v0.5.1/rules/rebar.md) | 4/4 | 20 | 66.6 s |
 
-With selective guidance, Codex used Rebar to trace aliases and rename a shared symbol. It used native tools for a one-line edit and a Python function count. This sample illustrates tool choice. It's too small to establish a general speed or safety advantage.
+With selective guidance, Codex used Rebar to trace aliases and rename a shared symbol. It used native tools for a one-line edit and a Python function count. This sample is too small to establish a general speed or safety advantage. The pilot predates the [optional wording in v0.6.1](rules/rebar.md).
 
 **v0.6.0 release checks.** On macOS, 164 Rust tests and 67 Bun tests passed, including [end-to-end checks](tests/mcp_e2e.test.ts) for re-exports, selective undo and saved syntax matches. With each of the four [macOS and Linux binaries](https://github.com/jonpage0/rebar/releases/tag/v0.6.0) (ARM64 and x64), we searched code, previewed and applied an edit, then undid it.
 
