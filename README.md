@@ -11,6 +11,7 @@
 <p align="center">
   <a href="#install"><strong>Install</strong></a> ·
   <a href="#tools">Tools</a> ·
+  <a href="#how-we-decide-which-tools-belong">Tool criteria</a> ·
   <a href="#harnesses">Harnesses</a> ·
   <a href="#languages-and-runtimes">Languages</a> ·
   <a href="#cli-and-configuration">CLI</a> ·
@@ -188,7 +189,7 @@ Rebar exposes **11 local MCP tools** over stdio MCP (`2024-11-05`, `2025-03-26`,
 | `block_edit` | Stale-safe AST/Markdown block edits (`PUT N*:`, `PUT sym:Name:`), multi-file batches, and `CUT`/`@reg` moves with 2-line context echoes | Editing whole declarations, large blocks, or coordinated multi-file hunks |
 | `undo` | List, dry-run, and SHA-256 conflict-checked rollback of `tx_N` edit transactions | Reversing a bad `block_edit`, `ast_edit`, or `lsp_rename` in a dirty worktree |
 | `result_read` | Read a page of a saved result or a reviewed diff | Filter or page through `res_N` without starting an eval kernel |
-| `eval` | Persistent Python (`py`) and JavaScript/Bun (`js`) kernels with `tool.*` bridges and `res_N` result search | Stateful analysis across turns or filtering oversized `res_N` tool outputs |
+| `eval` | Persistent Python (`py`) and JavaScript (`js`) kernels with read-only Rebar helpers | Reusing computed state across turns or combining multiple results. For a page or text filter, use `result_read` |
 | `open_workspace` | Open an isolated workspace handle (optional for one-off lookups) | Reusing persistent eval kernels, snapshots, and registers across turns |
 | `close_workspace` | Release workspace language servers, kernels, snapshots, and temp results | Cleaning up when completely finished with a workspace |
 
@@ -205,6 +206,22 @@ Rebar exposes **11 local MCP tools** over stdio MCP (`2024-11-05`, `2025-03-26`,
 - **Keep native tools for routine work:** Use your harness's native file tools for small reads, small surgical edits, creating new files, and routine `.md`, `.sql`, config, or plain-text files.
 - **Claude Code deferred tools:** If `mcp__rebar__*` tools are deferred, load them via `ToolSearch` (e.g. `select:mcp__rebar__lsp,mcp__rebar__lsp_rename,mcp__rebar__ast_grep,mcp__rebar__ast_edit`) before editing or refactoring code.
 - **Compact session-start routing & on-demand playbook:** `rebar install` installs a compact 4-line routing block ([rules/rebar.md](rules/rebar.md), opt out with `--no-rules`) that loads once at session start — including explicit `ToolSearch` loading for Claude Code's deferred `mcp__rebar__*` tools — while detailed `block_edit` patch grammar and `eval` bridge helpers stay off Turn 1 inside [skills/rebar/SKILL.md](skills/rebar/SKILL.md).
+
+## How we decide which tools belong
+
+Apply these questions when adding, expanding or retiring a tool. Compare the same task with the best practical alternative in the target harness, including a short shell command or a capability the agent already has.
+
+1. Does it prevent a consequential mistake?
+2. Does it maintain useful state that would otherwise need to be repeatedly reconstructed?
+3. Does it provide information that ordinary commands struggle to establish reliably?
+4. Does it materially reduce the agent's work or context consumption?
+5. Does it justify its ongoing discovery, maintenance and execution costs?
+
+**Require a concrete benefit from at least one of the first four and a convincing answer to the fifth.** If an existing tool already does the job well, document that route. If the benefit is specific to one workflow, keep the guidance equally specific.
+
+In the change description, name the task and alternative, show a reproducible example, and say what the agent gains and gives up. Check correctness first. For speed claims, separate first use from repeated calls and include a warm alternative where one exists. Count retries, output size, setup and permissions where they affect the decision. A call count alone cannot tell us whether a tool helped.
+
+For example, a rename should preserve unrelated symbols with the same spelling and refuse a stale preview. Try changing a file between preview and apply to test that promise. A simple text search still belongs in the shell. Use `eval` when a second question can reuse a loaded dataset or combine saved results. Its bridge is read-only, but the code itself runs with your OS permissions.
 
 ## Harnesses
 
@@ -281,7 +298,7 @@ When no language server is installed for a language, `lsp` with `action: "impact
 ## Security and privacy
 
 - **Local execution boundary:** Rebar runs locally as your OS user, and `eval` can execute local Python/JavaScript code. Only enable it for agents and workspaces you trust.
-- **Zero runtime network traffic:** Source code never leaves your machine. `usage.jsonl` stays local and records only tool names, timings, outcome labels, error flags, client name, and workspace directory basename (never file paths or contents).
+- **Local usage data** — By default, Rebar records tool metadata in `usage.jsonl` on your machine. This includes the workspace basename, session ID, client, timing, outcome and output size. It omits source text and tool arguments. Set `REBAR_STATS=0` to disable the ledger. Configured trace export, language servers and code run through `eval` can use the network.
 - **Verified installs and strict file modes:** `install.sh`, `rebar update`, and `bin/launch.sh` fail closed on SHA-256 verification against `checksums.sha256`. `rebar install` and `rebar config` preserve `0600` permissions on `~/.claude.json`, `~/.codex/config.toml`, `~/.config/opencode/opencode.json`, and `~/.config/rebar/config.json`.
 
 <details>
