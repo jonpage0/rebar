@@ -601,7 +601,11 @@ test('searchable result store (res_N) truncates large ast_grep preview and hydra
     const previewMatches = preview.match(/trackEvent\("[abc]_\d+"\)/g) ?? [];
     expect(previewMatches.length).toBe(50);
     expect(preview).toContain('[Full result saved as res_1 (120 total, showing 50).');
-    expect(preview).toContain('await tool.result("res_1")');
+    expect(preview).toContain('result_read(id="res_1", offset=50, limit=50)');
+    expect(preview).not.toContain('await tool.result');
+    const page = JSON.parse(await call('result_read', { workspace, id: 'res_1', offset: 50, limit: 50 }));
+    expect(page.items[0].text).toBe('trackEvent("b_20")');
+    expect(page.next_offset).toBe(100);
 
     // Python eval cell groups all 120 matches by package via tool.result("res_1") without rerunning ast_grep.
     const pyOut = await call('eval', {

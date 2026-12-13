@@ -11,7 +11,8 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
-use ast_grep_core::{Language, Pattern};
+use ast_grep_core::matcher::PatternNode;
+use ast_grep_core::{Language, MatchStrictness, Pattern};
 use ast_grep_language::{LanguageExt, SupportLang};
 use globset::{GlobBuilder, GlobMatcher};
 use ignore::WalkBuilder;
@@ -443,6 +444,37 @@ fn format_grep_match(m: &GrepMatch, context: usize) -> String {
     }
 }
 
+/// Only named terminals require exact text in ast-grep's smart matcher.
+/// `Pattern::fixed_string` can select an unnamed token, which may match
+/// by kind alone or be skipped after an ellipsis.
+fn required_grep_literals(pattern: &Pattern) -> Vec<String> {
+    fn collect<'a>(node: &'a PatternNode, terms: &mut Vec<&'a str>) {
+        match node {
+            PatternNode::Terminal {
+                text,
+                is_named: true,
+                ..
+            } if !text.is_empty() => terms.push(text),
+            PatternNode::Internal { children, .. } => {
+                for child in children {
+                    collect(child, terms);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut terms = Vec::new();
+    if matches!(pattern.strictness, MatchStrictness::Smart) {
+        collect(&pattern.node, &mut terms);
+    }
+    // Two distinct terms can distinguish e.g. JSON.parse from unrelated
+    // parse calls while bounding the number of scans for large patterns.
+    terms.sort_unstable_by_key(|text| Reverse((text.len(), *text)));
+    terms.dedup();
+    terms.into_iter().take(2).map(str::to_owned).collect()
+}
+
 fn execute_ast_grep(
     cwd: &Path,
     args: &AstGrepArgs,
@@ -475,6 +507,7 @@ fn execute_ast_grep(
     let mut hit_collect_cap = false;
     let mut compiled_any_lang = explicit_lang.is_some();
     let mut first_pattern_err: Option<String> = None;
+    let mut required_by_lang = HashMap::new();
 
     for file in &candidates {
         check_cancelled(cancel, "ast_grep")?;
@@ -499,6 +532,13 @@ fn execute_ast_grep(
             Some(src) => src,
             None => continue,
         };
+
+        let required = required_by_lang
+            .entry(file.lang)
+            .or_insert_with(|| required_grep_literals(pattern));
+        if required.iter().any(|term| !source.contains(term)) {
+            continue;
+        }
 
         let ast = file.lang.ast_grep(&source);
         let line_index = LineIndex::new(&source);
@@ -1469,6 +1509,60 @@ fn strip_dot_slash(mut s: String) -> String {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn grep_prefilter_only_uses_required_named_text() {
+        let lang = SupportLang::TypeScript;
+        let pat = compile_pattern("console.debug($$$ARGS)", lang).unwrap();
+        assert_eq!(required_grep_literals(&pat), ["console", "debug"]);
+        for query in ["$X", "$FUNC($$$ARGS)", "let $KEY = $VALUE"] {
+            let pat = compile_pattern(query, lang).unwrap();
+            assert!(required_grep_literals(&pat).is_empty(), "{query}");
+        }
+        let loose = pat.with_strictness(MatchStrictness::Signature);
+        assert!(required_grep_literals(&loose).is_empty());
+    }
+
+    #[tokio::test]
+    async fn grep_prefilter_preserves_inferred_languages_wildcards_and_fresh_reads() {
+        let dir = tempdir().unwrap();
+        let ts = dir.path().join("a.ts");
+        fs::write(&ts, "other(1);\n").unwrap();
+        fs::write(dir.path().join("b.py"), "café(2)\n").unwrap();
+        fs::write(dir.path().join("c.ts"), "// café(3)\n").unwrap();
+        let search = |pat: &str| {
+            run_ast_grep_detailed(
+                dir.path(),
+                AstGrepArgs {
+                    pat: pat.to_string(),
+                    lang: None,
+                    path: None,
+                    glob: None,
+                    limit: Some(1),
+                    context: Some(1),
+                },
+                CancellationToken::new(),
+            )
+        };
+        let wildcard = search("$FUNC($$$ARGS)").await.unwrap();
+        assert_eq!(wildcard.total, 2);
+        let before = search("café($$$ARGS)").await.unwrap();
+        assert_eq!(before.total, 1);
+        assert_eq!(before.items[0]["path"], "b.py");
+
+        // Same byte length. A cached absence must not hide a new match.
+        fs::write(&ts, "café(1);\n").unwrap();
+        let after = search("café($$$ARGS)").await.unwrap();
+        assert_eq!((after.total, after.shown, after.truncated), (2, 1, true));
+        assert_eq!(after.items[0]["path"], "a.ts");
+        assert_eq!(after.items[1], before.items[0]);
+
+        fs::write(&ts, "JSON /* comment */ . parse(input);\n").unwrap();
+        fs::write(dir.path().join("c.ts"), "other.parse(input);\n").unwrap();
+        let qualified = search("JSON.parse($$$ARGS)").await.unwrap();
+        assert_eq!(qualified.total, 1);
+        assert_eq!(qualified.items[0]["path"], "a.ts");
+    }
 
     #[tokio::test]
     async fn ast_grep_distinguishes_code_from_strings_and_comments() {

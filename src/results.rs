@@ -391,20 +391,20 @@ impl ResultStore {
 
     /// Format the trailing handle hint appended to tool output.
     pub fn format_footer(meta: &ResultMeta) -> String {
-        if meta.truncated {
+        if meta.truncated && meta.shown < meta.total {
             let next_offset = meta.next_offset.unwrap_or(meta.shown);
             let next_limit = meta
                 .total
                 .saturating_sub(meta.shown)
                 .clamp(1, DEFAULT_PREVIEW_ITEMS);
             format!(
-                "[Full result saved as {} ({} total, showing {}). Page via result_read (id, offset={next_offset}). In eval use `await tool.result(\"{}\")`; next page: JS `await tool.result(\"{}\", {{ offset: {}, limit: {} }})` / Py `await tool.result(\"{}\", offset={}, limit={})` (also supports query/regex)]",
-                meta.id, meta.total, meta.shown, meta.id, meta.id, next_offset, next_limit, meta.id, next_offset, next_limit
+                "[Full result saved as {} ({} total, showing {}). Next page via result_read(id=\"{}\", offset={next_offset}, limit={next_limit})]",
+                meta.id, meta.total, meta.shown, meta.id
             )
         } else {
             format!(
-                "[Result handle: {} ({} items) — use result_read or eval via `await tool.result(\"{}\")`]",
-                meta.id, meta.total, meta.id
+                "[Result handle: {} ({} items) — use result_read]",
+                meta.id, meta.total
             )
         }
     }
@@ -847,7 +847,7 @@ mod tests {
         );
         assert_eq!(
             ResultStore::format_footer(&m1),
-            "[Result handle: res_1 (3 items) — use result_read or eval via `await tool.result(\"res_1\")`]"
+            "[Result handle: res_1 (3 items) — use result_read]"
         );
 
         let m2 = store
@@ -864,9 +864,8 @@ mod tests {
         assert_eq!(m2.id, "res_2");
         let footer2 = ResultStore::format_footer(&m2);
         assert!(footer2.contains("[Full result saved as res_2 (120 total, showing 50)."));
-        assert!(footer2.contains("await tool.result(\"res_2\")"));
-        assert!(footer2.contains("await tool.result(\"res_2\", { offset: 50, limit: 50 })"));
-        assert!(footer2.contains("await tool.result(\"res_2\", offset=50, limit=50)"));
+        assert!(footer2.contains("result_read(id=\"res_2\", offset=50, limit=50)"));
+        assert!(!footer2.contains("eval"));
 
         // When fewer than DEFAULT_PREVIEW_ITEMS remain, next limit reflects exact remaining count.
         let m3 = store
@@ -882,8 +881,11 @@ mod tests {
             .unwrap();
         let footer3 = ResultStore::format_footer(&m3);
         assert!(footer3.contains("[Full result saved as res_3 (65 total, showing 50)."));
-        assert!(footer3.contains("await tool.result(\"res_3\", { offset: 50, limit: 15 })"));
-        assert!(footer3.contains("await tool.result(\"res_3\", offset=50, limit=15)"));
+        assert!(footer3.contains("result_read(id=\"res_3\", offset=50, limit=15)"));
+
+        // At a collection cap, the preview may already include every saved item.
+        let capped = ResultMeta { shown: 65, ..m3 };
+        assert!(!ResultStore::format_footer(&capped).contains("offset="));
 
         // Custom `next_offset` overrides `shown` when preview is non-contiguous (e.g. impact).
         let m4 = store
@@ -899,8 +901,7 @@ mod tests {
             )
             .unwrap();
         let footer4 = ResultStore::format_footer(&m4);
-        assert!(footer4.contains("offset: 50, limit: 20"));
-        assert!(footer4.contains("offset=50, limit=20"));
+        assert!(footer4.contains("result_read(id=\"res_4\", offset=50, limit=20)"));
 
         // List is newest-first.
         let listed = store.list();
