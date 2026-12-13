@@ -19,8 +19,8 @@ pub const RULES_BLOCK_END: &str = "<!-- rebar:rules:end -->";
 const EMBEDDED_PLUGIN_JSON: &str = include_str!("../packaging/plugin.json");
 const EMBEDDED_MCP_CONFIG_JSON: &str = include_str!("../packaging/mcp_config.json");
 const EMBEDDED_LAUNCH_SH: &str = include_str!("../packaging/bin/launch.sh");
-const EMBEDDED_RULES_AGENTS_MD: &str = include_str!("../packaging/rules/AGENTS.md");
 const EMBEDDED_RULES_MD: &str = include_str!("../rules/rebar.md");
+const EMBEDDED_SKILL_MD: &str = include_str!("../skills/rebar/SKILL.md");
 const EMBEDDED_README_MD: &str = include_str!("../packaging/README.md");
 const EMBEDDED_LOGO_SVG: &str = include_str!("../packaging/assets/logo.svg");
 const EMBEDDED_OPENCODE_SHARED_JS: &str = include_str!("../packaging/opencode/shared.js");
@@ -72,11 +72,15 @@ pub struct InstallTarget {
     pub config_dir: PathBuf,
     /// For Antigravity/Custom: `config/plugins/rebar`. For Claude/Codex/OpenCode: the config file (`~/.claude.json`, `config.toml`, or `opencode.json`).
     pub plugin_dir: PathBuf,
-    /// User-level instruction file (`CLAUDE.md` for Claude Code, `AGENTS.md` for Codex and OpenCode)
-    /// managed by default during `rebar install` (unless `--no-rules` is passed) and always
-    /// cleaned up on `rebar uninstall`.
+    /// Opt-in instruction file (`rules/AGENTS.md` inside Antigravity plugin, `CLAUDE.md` for Claude Code,
+    /// `AGENTS.md` for Codex and OpenCode) written only when `--with-rules` is passed and stripped
+    /// otherwise so stale rule walls are cleaned up on upgrade or uninstall.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rules_path: Option<PathBuf>,
+    /// On-demand `skills/rebar/SKILL.md` playbook path (inside `plugins/rebar/` for Antigravity,
+    /// or `<harness-dir>/skills/rebar/SKILL.md` for Claude Code, Codex, and OpenCode).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -164,6 +168,7 @@ pub struct InstallOptions {
     pub symlink: bool,
     pub clean_legacy: bool,
     pub with_rules: bool,
+    pub with_skill: bool,
     pub opencode_plugin: bool,
     pub dry_run: bool,
     pub validate: bool,
@@ -191,6 +196,8 @@ pub struct ProfileStatus {
     pub rules_path: Option<String>,
     pub rules_installed: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub skill_installed: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub opencode_plugin_installed: bool,
 }
 
@@ -210,6 +217,10 @@ pub struct TargetInstallOutcome {
     pub rules_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rules_action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill_action: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub opencode_plugin_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -237,6 +248,10 @@ pub struct TargetUninstallOutcome {
     pub rules_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rules_action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill_action: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub opencode_plugin_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -299,12 +314,21 @@ pub fn discover_targets(
                            rules_path: Option<PathBuf>| {
         let key = (kind.is_antigravity_plugin(), dedup_key(&plugin_dir));
         if seen.insert(key) {
+            let skill_path = if kind.is_antigravity_plugin() {
+                Some(plugin_dir.join("skills").join(PLUGIN_NAME).join("SKILL.md"))
+            } else {
+                rules_path
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .map(|dir| dir.join("skills").join(PLUGIN_NAME).join("SKILL.md"))
+            };
             targets.push(InstallTarget {
                 kind,
                 label,
                 config_dir,
                 plugin_dir,
                 rules_path,
+                skill_path,
             });
         }
     };
@@ -610,6 +634,9 @@ pub fn inspect_profiles(roots: &DiscoveryRoots) -> Vec<ProfileStatus> {
                 let legacy_mcp_entry = has_legacy_mcp_entry(&target.config_dir);
                 let legacy_agents_symlink =
                     find_legacy_agents_symlink(&target.config_dir).map(|p| p.display().to_string());
+                let plugin_rules_path = target.plugin_dir.join("rules/AGENTS.md");
+                let rules_installed = plugin_rules_path.is_file();
+                let skill_installed = target.skill_path.as_deref().is_some_and(Path::is_file);
                 ProfileStatus {
                     kind: target.kind,
                     label: target.label,
@@ -620,8 +647,9 @@ pub fn inspect_profiles(roots: &DiscoveryRoots) -> Vec<ProfileStatus> {
                     legacy_plugins,
                     legacy_mcp_entry,
                     legacy_agents_symlink,
-                    rules_path: None,
-                    rules_installed: false,
+                    rules_path: rules_installed.then(|| plugin_rules_path.display().to_string()),
+                    rules_installed,
+                    skill_installed,
                     opencode_plugin_installed: false,
                 }
             }
@@ -633,6 +661,7 @@ pub fn inspect_profiles(roots: &DiscoveryRoots) -> Vec<ProfileStatus> {
                     .as_deref()
                     .and_then(|p| fs::read_to_string(p).ok())
                     .is_some_and(|c| has_managed_rules_block(&c));
+                let skill_installed = target.skill_path.as_deref().is_some_and(Path::is_file);
                 ProfileStatus {
                     kind: target.kind,
                     label: target.label,
@@ -645,6 +674,7 @@ pub fn inspect_profiles(roots: &DiscoveryRoots) -> Vec<ProfileStatus> {
                     legacy_agents_symlink: None,
                     rules_path: target.rules_path.map(|p| p.display().to_string()),
                     rules_installed,
+                    skill_installed,
                     opencode_plugin_installed: false,
                 }
             }
@@ -660,6 +690,7 @@ pub fn inspect_profiles(roots: &DiscoveryRoots) -> Vec<ProfileStatus> {
                     .as_deref()
                     .and_then(|p| fs::read_to_string(p).ok())
                     .is_some_and(|c| has_managed_rules_block(&c));
+                let skill_installed = target.skill_path.as_deref().is_some_and(Path::is_file);
                 ProfileStatus {
                     kind: target.kind,
                     label: target.label,
@@ -672,6 +703,7 @@ pub fn inspect_profiles(roots: &DiscoveryRoots) -> Vec<ProfileStatus> {
                     legacy_agents_symlink: None,
                     rules_path: target.rules_path.map(|p| p.display().to_string()),
                     rules_installed,
+                    skill_installed,
                     opencode_plugin_installed: false,
                 }
             }
@@ -685,6 +717,7 @@ pub fn inspect_profiles(roots: &DiscoveryRoots) -> Vec<ProfileStatus> {
                     .as_deref()
                     .and_then(|p| fs::read_to_string(p).ok())
                     .is_some_and(|c| has_managed_rules_block(&c));
+                let skill_installed = target.skill_path.as_deref().is_some_and(Path::is_file);
                 let opencode_plugin_installed = is_opencode_plugin_installed(&target.config_dir);
                 ProfileStatus {
                     kind: target.kind,
@@ -698,6 +731,7 @@ pub fn inspect_profiles(roots: &DiscoveryRoots) -> Vec<ProfileStatus> {
                     legacy_agents_symlink: None,
                     rules_path: target.rules_path.map(|p| p.display().to_string()),
                     rules_installed,
+                    skill_installed,
                     opencode_plugin_installed,
                 }
             }
@@ -881,6 +915,90 @@ fn apply_rules_uninstall(
         rules_path.display().to_string(),
         "removed".to_string(),
     )))
+}
+
+fn apply_skill_install(skill_path: &Path, dry_run: bool) -> RebarResult<(String, String)> {
+    let existing = match fs::read_to_string(skill_path) {
+        Ok(text) => Some(text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
+    let label = match (dry_run, existing.as_deref()) {
+        (_, Some(cur)) if cur == EMBEDDED_SKILL_MD => "unchanged",
+        (true, None) => "would add",
+        (true, Some(_)) => "would update",
+        (false, None) => {
+            write_atomic_text_with_default_mode(skill_path, EMBEDDED_SKILL_MD, Some(0o644))?;
+            "added"
+        }
+        (false, Some(_)) => {
+            write_atomic_text_with_default_mode(skill_path, EMBEDDED_SKILL_MD, Some(0o644))?;
+            "updated"
+        }
+    };
+    Ok((skill_path.display().to_string(), label.to_string()))
+}
+
+fn apply_skill_uninstall(
+    skill_path: &Path,
+    dry_run: bool,
+) -> RebarResult<Option<(String, String)>> {
+    if !skill_path.exists() {
+        return Ok(None);
+    }
+    if dry_run {
+        return Ok(Some((
+            skill_path.display().to_string(),
+            "would remove".to_string(),
+        )));
+    }
+    fs::remove_file(skill_path)?;
+    if let Some(skill_dir) = skill_path.parent() {
+        // Only remove the `rebar/` folder if it is now empty.
+        let _ = fs::remove_dir(skill_dir);
+    }
+    Ok(Some((
+        skill_path.display().to_string(),
+        "removed".to_string(),
+    )))
+}
+
+fn apply_rules_for_target(
+    rules_path: Option<&Path>,
+    with_rules: bool,
+    dry_run: bool,
+) -> RebarResult<(Option<String>, Option<String>)> {
+    let Some(rp) = rules_path else {
+        return Ok((None, None));
+    };
+    if with_rules {
+        let (p, act) = apply_opt_in_rules_install(rp, dry_run)?;
+        Ok((Some(p), Some(act)))
+    } else {
+        match apply_rules_uninstall(rp, dry_run)? {
+            Some((p, act)) => Ok((Some(p), Some(act))),
+            None => Ok((None, None)),
+        }
+    }
+}
+
+fn apply_skill_for_target(
+    skill_path: Option<&Path>,
+    with_skill: bool,
+    dry_run: bool,
+) -> RebarResult<(Option<String>, Option<String>)> {
+    let Some(sp) = skill_path else {
+        return Ok((None, None));
+    };
+    if with_skill {
+        let (p, act) = apply_skill_install(sp, dry_run)?;
+        Ok((Some(p), Some(act)))
+    } else {
+        match apply_skill_uninstall(sp, dry_run)? {
+            Some((p, act)) => Ok((Some(p), Some(act))),
+            None => Ok((None, None)),
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1582,6 +1700,74 @@ fn install_antigravity_target(
         "copy".to_string()
     };
 
+    let existing_plugin_rules = target.plugin_dir.join("rules/AGENTS.md");
+    let existing_plugin_skill = target
+        .plugin_dir
+        .join("skills")
+        .join(PLUGIN_NAME)
+        .join("SKILL.md");
+    let had_plugin_rules = existing_plugin_rules.is_file();
+    let existing_rules_text = if had_plugin_rules {
+        fs::read_to_string(&existing_plugin_rules).ok()
+    } else {
+        None
+    };
+    let existing_skill_text = if existing_plugin_skill.is_file() {
+        fs::read_to_string(&existing_plugin_skill).ok()
+    } else {
+        None
+    };
+
+    let (rules_path, rules_action) = if options.with_rules {
+        let act = match (options.dry_run, existing_rules_text.as_deref()) {
+            (_, Some(cur)) if cur == EMBEDDED_RULES_MD => "unchanged",
+            (true, None) => "would add",
+            (true, Some(_)) => "would update",
+            (false, None) => "added",
+            (false, Some(_)) => "updated",
+        };
+        (
+            Some(existing_plugin_rules.display().to_string()),
+            Some(act.to_string()),
+        )
+    } else if had_plugin_rules {
+        (
+            Some(existing_plugin_rules.display().to_string()),
+            Some(if options.dry_run {
+                "would remove".to_string()
+            } else {
+                "removed".to_string()
+            }),
+        )
+    } else {
+        (None, None)
+    };
+
+    let (skill_path, skill_action) = if options.with_skill {
+        let act = match (options.dry_run, existing_skill_text.as_deref()) {
+            (_, Some(cur)) if cur == EMBEDDED_SKILL_MD => "unchanged",
+            (true, None) => "would add",
+            (true, Some(_)) => "would update",
+            (false, None) => "added",
+            (false, Some(_)) => "updated",
+        };
+        (
+            Some(existing_plugin_skill.display().to_string()),
+            Some(act.to_string()),
+        )
+    } else if existing_skill_text.is_some() {
+        (
+            Some(existing_plugin_skill.display().to_string()),
+            Some(if options.dry_run {
+                "would remove".to_string()
+            } else {
+                "removed".to_string()
+            }),
+        )
+    } else {
+        (None, None)
+    };
+
     if options.dry_run {
         if !legacy_plugins.is_empty() && !options.clean_legacy {
             for legacy in &legacy_plugins {
@@ -1600,7 +1786,7 @@ fn install_antigravity_target(
         if let Some(ref agents_path) = legacy_agents {
             if !options.clean_legacy {
                 warnings.push(format!(
-                    "Legacy rules symlink detected at {} (pass --clean-legacy to remove it; the plugin ships its own rules/AGENTS.md).",
+                    "Legacy rules symlink detected at {} (pass --clean-legacy to remove it).",
                     agents_path.display()
                 ));
             }
@@ -1625,8 +1811,10 @@ fn install_antigravity_target(
             },
             cleaned_legacy_mcp: legacy_mcp && options.clean_legacy,
             cleaned_legacy_agents_symlink: legacy_agents.is_some() && options.clean_legacy,
-            rules_path: None,
-            rules_action: None,
+            rules_path,
+            rules_action,
+            skill_path,
+            skill_action,
             opencode_plugin_path: None,
             opencode_plugin_action: None,
             warnings,
@@ -1639,12 +1827,19 @@ fn install_antigravity_target(
     let stage_dir = plugins_dir.join(format!(".{PLUGIN_NAME}-stage-{}", Uuid::new_v4().simple()));
     let stage_res = (|| -> RebarResult<()> {
         fs::create_dir_all(stage_dir.join("bin"))?;
-        fs::create_dir_all(stage_dir.join("rules"))?;
         fs::create_dir_all(stage_dir.join("assets"))?;
 
         fs::write(stage_dir.join("plugin.json"), EMBEDDED_PLUGIN_JSON)?;
         fs::write(stage_dir.join("mcp_config.json"), EMBEDDED_MCP_CONFIG_JSON)?;
-        fs::write(stage_dir.join("rules/AGENTS.md"), EMBEDDED_RULES_AGENTS_MD)?;
+        if options.with_rules {
+            fs::create_dir_all(stage_dir.join("rules"))?;
+            fs::write(stage_dir.join("rules/AGENTS.md"), EMBEDDED_RULES_MD)?;
+        }
+        if options.with_skill {
+            let skill_dir = stage_dir.join("skills").join(PLUGIN_NAME);
+            fs::create_dir_all(&skill_dir)?;
+            fs::write(skill_dir.join("SKILL.md"), EMBEDDED_SKILL_MD)?;
+        }
         fs::write(stage_dir.join("README.md"), EMBEDDED_README_MD)?;
         fs::write(stage_dir.join("assets/logo.svg"), EMBEDDED_LOGO_SVG)?;
 
@@ -1723,7 +1918,7 @@ fn install_antigravity_target(
             cleaned_legacy_agents_symlink = true;
         } else {
             warnings.push(format!(
-                "Legacy rules symlink still exists at {} (re-run with --clean-legacy to remove it; the plugin already bundles rules/AGENTS.md).",
+                "Legacy rules symlink still exists at {} (re-run with --clean-legacy to remove it).",
                 agents_path.display()
             ));
         }
@@ -1757,8 +1952,10 @@ fn install_antigravity_target(
         cleaned_legacy_plugins,
         cleaned_legacy_mcp,
         cleaned_legacy_agents_symlink,
-        rules_path: None,
-        rules_action: None,
+        rules_path,
+        rules_action,
+        skill_path,
+        skill_action,
         opencode_plugin_path: None,
         opencode_plugin_action: None,
         warnings,
@@ -1774,16 +1971,16 @@ fn install_claude_target(
     let legacy_mcp = has_claude_legacy_entries(&target.plugin_dir);
     let mut warnings = Vec::new();
 
-    let (rules_path, rules_action) = if options.with_rules {
-        if let Some(ref rp) = target.rules_path {
-            let (p, act) = apply_opt_in_rules_install(rp, options.dry_run)?;
-            (Some(p), Some(act))
-        } else {
-            (None, None)
-        }
-    } else {
-        (None, None)
-    };
+    let (rules_path, rules_action) = apply_rules_for_target(
+        target.rules_path.as_deref(),
+        options.with_rules,
+        options.dry_run,
+    )?;
+    let (skill_path, skill_action) = apply_skill_for_target(
+        target.skill_path.as_deref(),
+        options.with_skill,
+        options.dry_run,
+    )?;
 
     if options.dry_run {
         if legacy_mcp && !options.clean_legacy {
@@ -1809,6 +2006,8 @@ fn install_claude_target(
             cleaned_legacy_agents_symlink: false,
             rules_path,
             rules_action,
+            skill_path,
+            skill_action,
             opencode_plugin_path: None,
             opencode_plugin_action: None,
             warnings,
@@ -1842,6 +2041,8 @@ fn install_claude_target(
         cleaned_legacy_agents_symlink: false,
         rules_path,
         rules_action,
+        skill_path,
+        skill_action,
         opencode_plugin_path: None,
         opencode_plugin_action: None,
         warnings,
@@ -1873,16 +2074,16 @@ fn install_codex_target(
         ));
     }
 
-    let (rules_path, rules_action) = if options.with_rules {
-        if let Some(ref rp) = target.rules_path {
-            let (p, act) = apply_opt_in_rules_install(rp, options.dry_run)?;
-            (Some(p), Some(act))
-        } else {
-            (None, None)
-        }
-    } else {
-        (None, None)
-    };
+    let (rules_path, rules_action) = apply_rules_for_target(
+        target.rules_path.as_deref(),
+        options.with_rules,
+        options.dry_run,
+    )?;
+    let (skill_path, skill_action) = apply_skill_for_target(
+        target.skill_path.as_deref(),
+        options.with_skill,
+        options.dry_run,
+    )?;
 
     if options.dry_run {
         if legacy_mcp && !options.clean_legacy {
@@ -1908,6 +2109,8 @@ fn install_codex_target(
             cleaned_legacy_agents_symlink: false,
             rules_path,
             rules_action,
+            skill_path,
+            skill_action,
             opencode_plugin_path: None,
             opencode_plugin_action: None,
             warnings,
@@ -1952,6 +2155,8 @@ fn install_codex_target(
         cleaned_legacy_agents_symlink: false,
         rules_path,
         rules_action,
+        skill_path,
+        skill_action,
         opencode_plugin_path: None,
         opencode_plugin_action: None,
         warnings,
@@ -2079,16 +2284,16 @@ fn install_opencode_target(
         ));
     }
 
-    let (rules_path, rules_action) = if options.with_rules {
-        if let Some(ref rp) = target.rules_path {
-            let (p, act) = apply_opt_in_rules_install(rp, options.dry_run)?;
-            (Some(p), Some(act))
-        } else {
-            (None, None)
-        }
-    } else {
-        (None, None)
-    };
+    let (rules_path, rules_action) = apply_rules_for_target(
+        target.rules_path.as_deref(),
+        options.with_rules,
+        options.dry_run,
+    )?;
+    let (skill_path, skill_action) = apply_skill_for_target(
+        target.skill_path.as_deref(),
+        options.with_skill,
+        options.dry_run,
+    )?;
 
     let (opencode_plugin_path, opencode_plugin_action) = if options.opencode_plugin {
         let (p, act) = install_opencode_plugin_bundle(&target.config_dir, options.dry_run)?;
@@ -2121,6 +2326,8 @@ fn install_opencode_target(
             cleaned_legacy_agents_symlink: false,
             rules_path,
             rules_action,
+            skill_path,
+            skill_action,
             opencode_plugin_path,
             opencode_plugin_action,
             warnings,
@@ -2154,6 +2361,8 @@ fn install_opencode_target(
         cleaned_legacy_agents_symlink: false,
         rules_path,
         rules_action,
+        skill_path,
+        skill_action,
         opencode_plugin_path,
         opencode_plugin_action,
         warnings,
@@ -2320,6 +2529,18 @@ pub fn run_uninstall(
             None => (None, None),
         };
 
+        let (skill_path, skill_action) = if target.kind.is_antigravity_plugin() {
+            (None, None)
+        } else {
+            match target.skill_path {
+                Some(ref sp) => match apply_skill_uninstall(sp, options.dry_run)? {
+                    Some((p, act)) => (Some(p), Some(act)),
+                    None => (None, None),
+                },
+                None => (None, None),
+            }
+        };
+
         let (opencode_plugin_path, opencode_plugin_action) = if target.kind == TargetKind::Opencode
         {
             match remove_opencode_plugin_bundle(&target.config_dir, options.dry_run)? {
@@ -2337,6 +2558,8 @@ pub fn run_uninstall(
             action,
             rules_path,
             rules_action,
+            skill_path,
+            skill_action,
             opencode_plugin_path,
             opencode_plugin_action,
         });
@@ -2411,6 +2634,9 @@ pub fn format_install_report(report: &InstallReport) -> String {
         if let (Some(ref rp), Some(ref act)) = (&item.rules_path, &item.rules_action) {
             let _ = writeln!(out, "    - rules block ({act}): {rp}");
         }
+        if let (Some(ref sp), Some(ref act)) = (&item.skill_path, &item.skill_action) {
+            let _ = writeln!(out, "    - skill ({act}): {sp}");
+        }
         if let (Some(ref pp), Some(ref act)) =
             (&item.opencode_plugin_path, &item.opencode_plugin_action)
         {
@@ -2451,6 +2677,9 @@ pub fn format_uninstall_report(report: &UninstallReport) -> String {
             );
             if let (Some(ref rp), Some(ref act)) = (&item.rules_path, &item.rules_action) {
                 let _ = writeln!(out, "    - rules block ({act}): {rp}");
+            }
+            if let (Some(ref sp), Some(ref act)) = (&item.skill_path, &item.skill_action) {
+                let _ = writeln!(out, "    - skill ({act}): {sp}");
             }
             if let (Some(ref pp), Some(ref act)) =
                 (&item.opencode_plugin_path, &item.opencode_plugin_action)
@@ -2637,6 +2866,7 @@ url = "https://mcp.posthog.com/mcp"
                 symlink: false,
                 clean_legacy: false,
                 with_rules: false,
+                with_skill: true,
                 opencode_plugin: true,
                 dry_run: true,
                 validate: false,
@@ -2659,6 +2889,7 @@ url = "https://mcp.posthog.com/mcp"
                 symlink: false,
                 clean_legacy: true,
                 with_rules: false,
+                with_skill: true,
                 opencode_plugin: true,
                 dry_run: false,
                 validate: false,
@@ -2672,18 +2903,31 @@ url = "https://mcp.posthog.com/mcp"
         assert!(!codex.join("AGENTS.md").exists());
         assert!(user_bin.join(BINARY_FILENAME).is_file());
 
-        // Antigravity & T3 plugin bundles installed; legacy plugins & mcp entry cleaned.
+        // Antigravity & T3 plugin bundles installed (all 10 lean tools eager + skill, no default rules wall);
+        // legacy plugins & mcp entry cleaned.
         for plugin_dir in [
             gemini.join("config/plugins/rebar"),
             t3_profile.join("config/plugins/rebar"),
         ] {
             assert!(plugin_dir.join("plugin.json").is_file());
             assert!(plugin_dir.join("mcp_config.json").is_file());
-            assert!(plugin_dir.join("rules/AGENTS.md").is_file());
+            let mcp_doc: Value = serde_json::from_str(
+                &fs::read_to_string(plugin_dir.join("mcp_config.json")).unwrap(),
+            )
+            .unwrap();
+            let eager_tools = mcp_doc["mcpServers"]["tools"]["tools"].as_object().unwrap();
+            assert_eq!(eager_tools.len(), 10);
+            assert!(eager_tools
+                .values()
+                .all(|cfg| cfg.get("eager") == Some(&Value::Bool(true))));
+            assert!(!plugin_dir.join("rules/AGENTS.md").exists());
+            assert!(plugin_dir.join("skills/rebar/SKILL.md").is_file());
             assert!(plugin_dir.join("assets/logo.svg").is_file());
             assert!(plugin_dir.join("bin/launch.sh").is_file());
             assert!(plugin_dir.join("bin").join(BINARY_FILENAME).is_file());
         }
+        assert!(home.join(".claude/skills/rebar/SKILL.md").is_file());
+        assert!(codex.join("skills/rebar/SKILL.md").is_file());
         assert!(!legacy_devkit_dir.exists());
         assert!(!legacy_agy_rebar_dir.exists());
         assert!(gemini.join("AGENTS.md").is_file());
@@ -2721,6 +2965,7 @@ url = "https://mcp.posthog.com/mcp"
                 symlink: false,
                 clean_legacy: false,
                 with_rules: false,
+                with_skill: true,
                 opencode_plugin: true,
                 dry_run: false,
                 validate: false,
@@ -2807,6 +3052,7 @@ command = "other"
                 symlink: true,
                 clean_legacy: false,
                 with_rules: false,
+                with_skill: true,
                 opencode_plugin: true,
                 dry_run: false,
                 validate: false,
@@ -2859,6 +3105,7 @@ command = "other"
                 symlink: false,
                 clean_legacy: false,
                 with_rules: true,
+                with_skill: true,
                 opencode_plugin: true,
                 dry_run: true,
                 validate: false,
@@ -2886,6 +3133,7 @@ command = "other"
                 symlink: false,
                 clean_legacy: false,
                 with_rules: true,
+                with_skill: true,
                 opencode_plugin: true,
                 dry_run: false,
                 validate: false,
@@ -2900,6 +3148,8 @@ command = "other"
         let claude_after = fs::read_to_string(claude_dir.join("CLAUDE.md")).unwrap();
         assert!(claude_after.starts_with(personal_claude.trim_end()));
         assert!(claude_after.contains(RULES_BLOCK_START));
+        assert!(claude_after.contains("ToolSearch"));
+        assert!(claude_after.contains("select:mcp__rebar__lsp"));
         assert!(claude_after.contains("lsp_rename"));
         assert!(claude_after.contains(RULES_BLOCK_END));
 
@@ -2920,6 +3170,7 @@ command = "other"
                 symlink: false,
                 clean_legacy: false,
                 with_rules: true,
+                with_skill: true,
                 opencode_plugin: true,
                 dry_run: false,
                 validate: false,
@@ -2950,8 +3201,57 @@ command = "other"
         assert!(upsert_managed_rules_block(&malformed, "new").is_err());
         assert!(remove_managed_rules_block(&malformed).is_err());
 
-        // 6. Uninstall removes marked blocks everywhere, restores personal text verbatim,
-        // and deletes files that became completely empty.
+        // 6. Default install (with_rules: false) automatically strips stale managed rules blocks
+        // while preserving personal instructions verbatim and keeping the on-demand skill installed.
+        let stripped_by_default = run_install(
+            &roots,
+            &fake_bin,
+            &InstallOptions {
+                target: TargetFilter::Auto,
+                profiles: vec![],
+                symlink: false,
+                clean_legacy: false,
+                with_rules: false,
+                with_skill: true,
+                opencode_plugin: true,
+                dry_run: false,
+                validate: false,
+            },
+        )
+        .unwrap();
+        assert!(stripped_by_default
+            .targets
+            .iter()
+            .all(|t| t.rules_action.as_deref() == Some("removed")));
+        assert_eq!(
+            fs::read_to_string(claude_dir.join("CLAUDE.md")).unwrap(),
+            personal_claude
+        );
+        assert_eq!(
+            fs::read_to_string(codex.join("AGENTS.md")).unwrap(),
+            personal_codex
+        );
+        assert!(!alt_claude.join("CLAUDE.md").exists());
+        assert!(claude_dir.join("skills/rebar/SKILL.md").is_file());
+        assert!(codex.join("skills/rebar/SKILL.md").is_file());
+
+        // 7. Re-add opt-in rules, then uninstall removes both managed rules blocks and skills cleanly.
+        let _ = run_install(
+            &roots,
+            &fake_bin,
+            &InstallOptions {
+                target: TargetFilter::Auto,
+                profiles: vec![],
+                symlink: false,
+                clean_legacy: false,
+                with_rules: true,
+                with_skill: true,
+                opencode_plugin: true,
+                dry_run: false,
+                validate: false,
+            },
+        )
+        .unwrap();
         let uninstalled = run_uninstall(
             &roots,
             &UninstallOptions {
@@ -2965,6 +3265,10 @@ command = "other"
             .targets
             .iter()
             .all(|t| t.rules_action.as_deref() == Some("removed")));
+        assert!(uninstalled
+            .targets
+            .iter()
+            .all(|t| t.skill_action.as_deref() == Some("removed")));
         assert_eq!(
             fs::read_to_string(claude_dir.join("CLAUDE.md")).unwrap(),
             personal_claude
@@ -2974,6 +3278,8 @@ command = "other"
             personal_codex
         );
         assert!(!alt_claude.join("CLAUDE.md").exists());
+        assert!(!claude_dir.join("skills/rebar").exists());
+        assert!(!codex.join("skills/rebar").exists());
     }
 
     #[cfg(unix)]
@@ -3014,6 +3320,7 @@ command = "other"
                 symlink: false,
                 clean_legacy: true,
                 with_rules: false,
+                with_skill: true,
                 opencode_plugin: true,
                 dry_run: false,
                 validate: false,
@@ -3089,6 +3396,7 @@ command = "other"
                 symlink: false,
                 clean_legacy: true,
                 with_rules: true,
+                with_skill: true,
                 opencode_plugin: true,
                 dry_run: true,
                 validate: false,
@@ -3118,6 +3426,7 @@ command = "other"
                 symlink: false,
                 clean_legacy: true,
                 with_rules: true,
+                with_skill: true,
                 opencode_plugin: true,
                 dry_run: false,
                 validate: false,
@@ -3161,6 +3470,7 @@ command = "other"
         assert!(profiles[0].plugin_installed);
         assert!(!profiles[0].plugin_disabled_in_config);
         assert!(profiles[0].rules_installed);
+        assert!(profiles[0].skill_installed);
         assert!(profiles[0].opencode_plugin_installed);
         // 3. Re-install preserves user-customized keys (e.g. codemode: false, disabled: true) and warns if disabled.
         let mut customized = doc;
@@ -3185,6 +3495,7 @@ command = "other"
                 symlink: false,
                 clean_legacy: false,
                 with_rules: true,
+                with_skill: true,
                 opencode_plugin: true,
                 dry_run: false,
                 validate: false,

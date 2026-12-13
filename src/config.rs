@@ -21,9 +21,11 @@ pub const DEFAULT_AUTO_DIAGNOSTICS_MAX_FILES: usize = 4;
 /// Maximum permitted value for `opencode.auto_diagnostics_max_files`.
 pub const MAX_AUTO_DIAGNOSTICS_MAX_FILES: usize = 20;
 
-/// Default Rebar MCP tools pinned into OpenCode's Code Mode catalog.
+/// Default Rebar MCP tools pinned into OpenCode's Code Mode catalog (all 10 lean tools).
 pub const DEFAULT_CODEMODE_PIN_TOOLS: &[&str] = &[
     "open_workspace",
+    "close_workspace",
+    "eval",
     "lsp",
     "lsp_rename",
     "ast_grep",
@@ -140,25 +142,15 @@ impl Default for GuardrailsConfig {
 }
 
 /// Session context and compaction hook settings for the OpenCode plugin.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionContextConfig {
-    /// Master switch for session context & compaction hooks.
+    /// Master switch for opt-in compaction context injection (off by default).
     pub enabled: bool,
-    /// Preserve active Rebar `workspace` handle across turns and compaction.
+    /// Preserve active Rebar `workspace` handle across compaction when enabled.
     pub preserve_workspace_handle: bool,
-    /// Inject a 1-line summary of healthy LSP servers for the current workspace.
+    /// Include a 1-line summary of healthy LSP servers on compaction when enabled.
     pub inject_lsp_status: bool,
-}
-
-impl Default for SessionContextConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            preserve_workspace_handle: true,
-            inject_lsp_status: true,
-        }
-    }
 }
 
 /// OpenCode Code Mode integration settings.
@@ -878,9 +870,22 @@ mod tests {
         assert_eq!(initial.config.opencode.auto_diagnostics_max_files, 4);
         assert!(initial.config.opencode.guardrails.enabled);
         assert_eq!(initial.config.opencode.guardrails.mode, GuardrailMode::Warn);
+        assert!(!initial.config.opencode.session_context.enabled);
+        assert!(
+            !initial
+                .config
+                .opencode
+                .session_context
+                .preserve_workspace_handle
+        );
+        assert!(!initial.config.opencode.session_context.inject_lsp_status);
+        assert_eq!(initial.config.opencode.codemode.pin_tools.len(), 10);
         assert_eq!(
-            initial.config.opencode.codemode.pin_tools.len(),
-            DEFAULT_CODEMODE_PIN_TOOLS.len()
+            initial.config.opencode.codemode.pin_tools,
+            DEFAULT_CODEMODE_PIN_TOOLS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<Vec<_>>()
         );
 
         // 2. Toggle via short alias writes global config with 0600 perms.

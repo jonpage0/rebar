@@ -24,6 +24,7 @@ use crate::stats::{
     summarize_stats, unix_timestamp_secs, CATALOG_TOOLS,
 };
 use crate::types::{RebarError, RebarResult};
+use crate::update::{format_update_report, run_update, HarnessRefresh, UpdateMode, UpdateOptions};
 
 /// Structural Rust reinforcement for AI coding agents: persistent eval, LSP navigation/impact/rename,
 /// AST search/rewrite, snapshot-verified block edits, transactional undo, and usage stats.
@@ -65,12 +66,15 @@ pub enum Command {
         /// Remove legacy `agy-devkit`/`agy-rebar` plugins, standalone MCP entries, and old rule symlinks.
         #[arg(long)]
         clean_legacy: bool,
-        /// Skip adding or updating the marked rebar rules block in Claude Code's CLAUDE.md and Codex/OpenCode's AGENTS.md.
-        #[arg(long, conflicts_with = "with_rules")]
-        no_rules: bool,
-        /// Compatibility alias (the marked rebar rules block is now installed by default; pass --no-rules to skip).
-        #[arg(long, hide = true)]
+        /// Compatibility alias (compact 4-line routing rules are installed by default; pass --no-rules to opt out).
+        #[arg(long, hide = true, conflicts_with = "no_rules")]
         with_rules: bool,
+        /// Skip installing the compact 4-line rebar routing rules in Antigravity's plugin rules and Claude/Codex/OpenCode CLAUDE.md/AGENTS.md (removes managed rebar blocks if present).
+        #[arg(long)]
+        no_rules: bool,
+        /// Skip installing the on-demand `rebar` skill (SKILL.md) into harness skill directories.
+        #[arg(long)]
+        no_skill: bool,
         /// Skip installing the embedded OpenCode server+TUI plugin (~/.config/opencode/plugins/rebar).
         #[arg(long)]
         no_opencode_plugin: bool,
@@ -142,6 +146,30 @@ pub enum Command {
     Config {
         #[command(subcommand)]
         action: Option<ConfigCommand>,
+    },
+    /// Download and install the latest (or pinned) Rebar release and refresh configured harnesses.
+    Update {
+        /// Target release version or tag (e.g. 0.5.0, v0.5.0, or latest).
+        #[arg(long, value_name = "VERSION")]
+        version: Option<String>,
+        /// Check whether an update is available without modifying anything.
+        #[arg(long)]
+        check: bool,
+        /// Reinstall even when the target version is already installed.
+        #[arg(long)]
+        force: bool,
+        /// Replace only the rebar binary; skip running `<new-rebar> install`.
+        #[arg(long)]
+        binary_only: bool,
+        /// Directory where the rebar binary should be written (defaults to the running executable's path).
+        #[arg(long, value_name = "DIR")]
+        bin_dir: Option<PathBuf>,
+        /// Override GitHub repository slug (defaults to $REBAR_REPO or jonpage0/rebar).
+        #[arg(long, value_name = "OWNER/REPO")]
+        repo: Option<String>,
+        /// Output machine-readable JSON instead of human-readable text.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -582,6 +610,9 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
             if profile.legacy_agents_symlink.is_some() {
                 notes.push("legacy AGENTS.md symlink present".to_string());
             }
+            if profile.skill_installed {
+                notes.push("skill installed".to_string());
+            }
             if profile.rules_installed {
                 notes.push("rules block installed".to_string());
             }
@@ -682,8 +713,9 @@ pub async fn run() -> RebarResult<()> {
             profiles,
             symlink,
             clean_legacy,
-            no_rules,
             with_rules: _,
+            no_rules,
+            no_skill,
             no_opencode_plugin,
             dry_run,
             no_validate,
@@ -700,6 +732,7 @@ pub async fn run() -> RebarResult<()> {
                     symlink,
                     clean_legacy,
                     with_rules: !no_rules,
+                    with_skill: !no_skill,
                     opencode_plugin: !no_opencode_plugin,
                     dry_run,
                     validate: !no_validate,
@@ -932,6 +965,43 @@ pub async fn run() -> RebarResult<()> {
                 }
             }
         }
+        Command::Update {
+            version,
+            check,
+            force,
+            binary_only,
+            bin_dir,
+            repo,
+            json,
+        } => {
+            let mut opts = UpdateOptions {
+                version,
+                bin_dir,
+                mode: if check {
+                    UpdateMode::Check
+                } else {
+                    UpdateMode::Apply
+                },
+                force,
+                harness_refresh: if binary_only {
+                    HarnessRefresh::BinaryOnly
+                } else {
+                    HarnessRefresh::Refresh
+                },
+                json_install_output: json,
+                ..UpdateOptions::default()
+            };
+            if let Some(repo) = repo {
+                opts.repo = repo;
+            }
+            let report = run_update(&opts)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", format_update_report(&report));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -988,8 +1058,9 @@ mod tests {
                     profiles: vec![],
                     symlink: false,
                     clean_legacy: true,
-                    no_rules: false,
                     with_rules: false,
+                    no_rules: false,
+                    no_skill: false,
                     no_opencode_plugin: false,
                     dry_run: true,
                     no_validate: false,
@@ -998,8 +1069,13 @@ mod tests {
             );
         }
 
-        let no_rules_cli =
-            Cli::parse_from(["rebar", "install", "--no-rules", "--no-opencode-plugin"]);
+        let no_rules_cli = Cli::parse_from([
+            "rebar",
+            "install",
+            "--no-rules",
+            "--no-skill",
+            "--no-opencode-plugin",
+        ]);
         assert_eq!(
             no_rules_cli.command,
             Some(Command::Install {
@@ -1007,8 +1083,9 @@ mod tests {
                 profiles: vec![],
                 symlink: false,
                 clean_legacy: false,
-                no_rules: true,
                 with_rules: false,
+                no_rules: true,
+                no_skill: true,
                 no_opencode_plugin: true,
                 dry_run: false,
                 no_validate: false,
@@ -1024,8 +1101,9 @@ mod tests {
                 profiles: vec![],
                 symlink: false,
                 clean_legacy: false,
-                no_rules: false,
                 with_rules: true,
+                no_rules: false,
+                no_skill: false,
                 no_opencode_plugin: false,
                 dry_run: false,
                 no_validate: false,
@@ -1130,6 +1208,47 @@ mod tests {
                 list: false,
                 dry_run: true,
                 force: true,
+                json: true,
+            })
+        );
+
+        let update_default = Cli::parse_from(["rebar", "update"]);
+        assert_eq!(
+            update_default.command,
+            Some(Command::Update {
+                version: None,
+                check: false,
+                force: false,
+                binary_only: false,
+                bin_dir: None,
+                repo: None,
+                json: false,
+            })
+        );
+
+        let update_flags = Cli::parse_from([
+            "rebar",
+            "update",
+            "--version",
+            "v0.5.0",
+            "--check",
+            "--force",
+            "--binary-only",
+            "--bin-dir",
+            "/tmp/bin",
+            "--repo",
+            "owner/rebar",
+            "--json",
+        ]);
+        assert_eq!(
+            update_flags.command,
+            Some(Command::Update {
+                version: Some("v0.5.0".to_string()),
+                check: true,
+                force: true,
+                binary_only: true,
+                bin_dir: Some(PathBuf::from("/tmp/bin")),
+                repo: Some("owner/rebar".to_string()),
                 json: true,
             })
         );

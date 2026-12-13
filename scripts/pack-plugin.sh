@@ -117,12 +117,14 @@ template_manifest="${repo_root}/packaging/plugin.json"
 template_launcher="${repo_root}/packaging/bin/launch.sh"
 template_logo="${repo_root}/packaging/assets/logo.svg"
 rules_src="${repo_root}/rules/rebar.md"
+skill_src="${repo_root}/skills/rebar/SKILL.md"
 readme_src="${repo_root}/README.md"
 
 [ -f "$template_manifest" ] || die "missing ${template_manifest}"
 [ -f "$template_launcher" ] || die "missing ${template_launcher}"
 [ -f "$template_logo" ] || die "missing ${template_logo}"
 [ -f "$rules_src" ] || die "missing ${rules_src}"
+[ -f "$skill_src" ] || die "missing ${skill_src}"
 [ -f "$readme_src" ] || die "missing ${readme_src}"
 
 if [ -z "$version" ]; then
@@ -174,7 +176,7 @@ trap cleanup EXIT HUP INT TERM
 
 stage=$(mktemp -d "${dist_dir}/.pack.XXXXXX")
 plugin_dir="${stage}/rebar"
-mkdir -p -- "${plugin_dir}/assets" "${plugin_dir}/bin" "${plugin_dir}/rules"
+mkdir -p -- "${plugin_dir}/assets" "${plugin_dir}/bin" "${plugin_dir}/rules" "${plugin_dir}/skills/rebar"
 
 # Write plugin.json
 cat > "${plugin_dir}/plugin.json" <<EOF
@@ -193,7 +195,7 @@ cat > "${plugin_dir}/plugin.json" <<EOF
 }
 EOF
 
-# Write mcp_config.json (eager declarations for all 10 core coding tools).
+# Write mcp_config.json (all 10 lean tool schemas eager at session start, paired with compact 4-line routing rules).
 # Antigravity expands ${PLUGIN_ROOT} in "args" (not "command"), so both offline
 # and universal packages invoke /bin/sh "${PLUGIN_ROOT}/bin/launch.sh"; in
 # offline packages launch.sh immediately execs the bundled bin/rebar with
@@ -261,6 +263,7 @@ fi
 
 cp -- "$template_logo" "${plugin_dir}/assets/logo.svg"
 cp -- "$rules_src" "${plugin_dir}/rules/AGENTS.md"
+cp -- "$skill_src" "${plugin_dir}/skills/rebar/SKILL.md"
 cp -- "$readme_src" "${plugin_dir}/README.md"
 
 # Locate agy CLI for strict validation when enabled.

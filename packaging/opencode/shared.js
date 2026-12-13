@@ -8,6 +8,8 @@ import path from "node:path";
 
 export const DEFAULT_PIN_TOOLS = [
   "open_workspace",
+  "close_workspace",
+  "eval",
   "lsp",
   "lsp_rename",
   "ast_grep",
@@ -30,9 +32,9 @@ export const DEFAULT_CONFIG = {
       edit_replace_all: true,
     },
     session_context: {
-      enabled: true,
-      preserve_workspace_handle: true,
-      inject_lsp_status: true,
+      enabled: false,
+      preserve_workspace_handle: false,
+      inject_lsp_status: false,
     },
     codemode: {
       pin_tools: [...DEFAULT_PIN_TOOLS],

@@ -32,20 +32,7 @@ pub const SERVER_NAME: &str = "rebar";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 pub const SERVER_INSTRUCTIONS: &str = "\
-Use rebar whenever accuracy depends on language semantics, syntax structure, or safe rollback. Pass a `workspace` handle (`open_workspace`, or `snapshot_read` with `root`), pass an absolute project directory path directly as `workspace` (auto-reuses any open workspace for that path), or omit `workspace` when targeting an absolute `file`/`path`.\n\
-\n\
-Situation -> required rebar tool:\n\
-- Renaming a symbol (function, type, method, field, variable) -> `lsp_rename` (preview first, inspect any coverage-guard warnings for unlisted files, then `apply: true` with `diagnostics: true`; pass `force: true` only after verifying unlisted mentions are unrelated); never blind text search-and-replace or regex scripts.\n\
-- Changing a function/method signature, deleting code, or refactoring a shared symbol -> `lsp` (`action: \"impact\"` or `\"references\"`) first to find all callers, affected tests, and co-change files before editing.\n\
-- Finding where a symbol is defined, implemented, or typed -> `lsp` (`definition`, `type_definition`, `implementation`, `hover`, `symbols`) instead of grepping its spelling.\n\
-- Finding a code pattern (calls to a function, an expression, or a syntax shape, ignoring comments/strings) -> `ast_grep`, not text grep or regex.\n\
-- Making the same structural change across many call sites (swapping/adding arguments, migrating an API call, wrapping expressions) -> `ast_edit` (preview first, then `apply: true` with `diagnostics: true`), not a script or regex.\n\
-- After editing code files -> check touched files with `lsp` (`action: \"diagnostics\"`) or `diagnostics: true` on `block_edit`/`ast_edit`/`lsp_rename` before reporting done.\n\
-- Reading large code files or applying whole-block/symbol/multi-file edits -> `snapshot_read` (`:outline`, line ranges) + `block_edit` (prefer `PUT N*:`, `PUT sym:Name:`, `CUT`/`PUT` over raw `PUT N.=M:` line ranges). Keep your harness's native file tools for small/medium surgical edits, creating new files, and routine `.sql`/`.md`/config/plain-text reads and edits.\n\
-- Reversing a bad multi-file edit -> `undo` (`list`, `dry_run`, `tx_id`) instead of `git checkout`.\n\
-- Stateful multi-step analysis or inspecting oversized `res_N` outputs -> `eval` (`py`/`js`) with `await tool.result(\"res_N\", ...)`.\n\
-\n\
-If a language server fails or reports unchecked files, report the exact failure instead of assuming zero errors.";
+Rebar provides local LSP navigation/impact/diagnostics, semantic renames (`lsp_rename`), AST search/rewrites (`ast_grep`, `ast_edit`), snapshot-verified `snapshot_read`/`block_edit`, transactional `undo`, and persistent Python/JS `eval`. Pass a `workspace` handle or absolute directory path (auto-reuses open handles), or omit `workspace` when targeting an absolute `file`/`path`. Preview `lsp_rename` and `ast_edit` before passing `apply: true`. Report LSP startup failures or unchecked files instead of assuming zero errors.";
 
 /// Measured byte size and estimated token footprint of Rebar's MCP startup metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -81,9 +68,8 @@ pub fn schema_footprint() -> SchemaFootprint {
 }
 
 const HANDLE_DESCRIPTION: &str =
-    "Workspace handle from open_workspace/snapshot_read, or an absolute directory path (auto-reuses an open workspace). Optional when targeting an absolute file/path.";
-const REQUIRED_WORKSPACE_DESCRIPTION: &str =
-    "Workspace handle from open_workspace/snapshot_read, or an absolute directory path (auto-reuses an open workspace).";
+    "Workspace handle or absolute dir path; omit when targeting an absolute file/path.";
+const REQUIRED_WORKSPACE_DESCRIPTION: &str = "Workspace handle or absolute dir path.";
 const EOF_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn handle_schema() -> Value {
@@ -110,7 +96,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
     vec![
         McpTool::new(
             "open_workspace",
-            "Explicitly open an isolated workspace handle (with its own eval kernels and snapshot cache) to reuse across turns. Optional for quick one-off lookups: other tools also accept an absolute directory path in `workspace` or infer the repo root from an absolute `file`/`path`.",
+            "Open an isolated workspace handle with persistent eval kernels and snapshot state.",
             json!({
                 "type": "object",
                 "properties": {
@@ -130,27 +116,23 @@ pub fn builtin_catalog() -> Vec<McpTool> {
         })),
         McpTool::new(
             "eval",
-            "Use for stateful multi-step Python (`py`) or JS/Bun (`js`) exploration across turns and for inspecting/filtering oversized `res_N` outputs instead of writing throwaway scripts. Variables survive calls on this handle; `reset` restarts only the chosen language. Print with `print` or `console.log`. Oversized output auto-spills to `res_N`. Inside cells, await `tool.lsp`, `tool.ast_grep`, or `tool.snapshot_read` (`tool.read`) without `workspace`, or inspect saved results via `await tool.result(\"res_N\", { query, regex, offset, limit })`, `await tool.last_result()`, and `await tool.results()`.",
+            "Run stateful Python (`py`) or JS/Bun (`js`) in a persistent workspace kernel. Inside cells, await `tool.lsp`, `tool.ast_grep`, `tool.snapshot_read`, `tool.result`, `tool.last_result`, or `tool.results`.",
             json!({
                 "type": "object",
                 "properties": {
                     "workspace": required_workspace_schema(),
                     "language": {
                         "type": "string",
-                        "enum": ["py", "js"],
-                        "description": "Target persistent kernel language: \"py\" or \"js\"."
+                        "enum": ["py", "js"]
                     },
-                    "code": {
-                        "type": "string",
-                        "description": "Code cell to execute in the persistent kernel."
-                    },
+                    "code": { "type": "string" },
                     "reset": {
                         "type": "boolean",
-                        "description": "When true, restart only the chosen language kernel before running code."
+                        "description": "Restart the chosen kernel before running."
                     },
                     "timeout": {
                         "type": "number",
-                        "description": "Optional execution timeout in seconds."
+                        "description": "Timeout in seconds."
                     }
                 },
                 "required": ["workspace", "language", "code"],
@@ -159,7 +141,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
         ),
         McpTool::new(
             "lsp",
-            "Use before changing a function signature or deleting/refactoring a symbol (`action: \"impact\"` or `\"references\"`), to find definitions/types/implementations/hover/symbols instead of grepping a symbol's spelling, and to verify touched files after editing code (`action: \"diagnostics\"`). `action: \"impact\"` defaults to depth 1 (opt-in `2..4`) with tree-sitter fallback when no LSP is installed plus git co-change partners (`cochange: false` to omit). For `symbols`, pass `file: \"<path>\"` or `file: \"*\"` with a nonempty `query`; for position lookups use `file`, 1-based `line`, and `symbol` text.",
+            "Read-only LSP queries: diagnostics, definitions, types, implementations, references, hover, symbols, call hierarchy, blast-radius impact, and server status.",
             json!({
                 "type": "object",
                 "properties": {
@@ -170,45 +152,44 @@ pub fn builtin_catalog() -> Vec<McpTool> {
                     },
                     "file": {
                         "type": "string",
-                        "description": "Target file path relative to workspace or absolute, or \"*\" with query for workspace symbols."
+                        "description": "File path (or \"*\" with query for workspace symbols)."
                     },
                     "line": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "1-based line number for position lookups."
+                        "description": "1-based line."
                     },
                     "column": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "Optional 1-based column number."
+                        "description": "Optional 1-based column."
                     },
                     "symbol": {
                         "type": "string",
-                        "description": "Symbol text on the target line to locate its column."
+                        "description": "Symbol text on `line` to resolve column."
                     },
                     "occurrence": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "1-based occurrence index of symbol on the line."
+                        "description": "1-based occurrence of `symbol` on `line`."
                     },
                     "query": {
                         "type": "string",
-                        "description": "Search query for workspace symbol lookup (with file: \"*\")."
+                        "description": "Workspace symbol query (with file: \"*\")."
                     },
                     "limit": {
                         "type": "integer",
-                        "minimum": 1,
-                        "description": "Optional maximum number of results to return."
+                        "minimum": 1
                     },
                     "depth": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 4,
-                        "description": "Max caller hop depth for action: \"impact\" (default 1, max 4)."
+                        "description": "Caller hop depth for `impact` (default 1)."
                     },
                     "cochange": {
                         "type": "boolean",
-                        "description": "Include git co-change partners for action: \"impact\" (default true)."
+                        "description": "Include git co-change partners for `impact` (default true)."
                     }
                 },
                 "required": ["action"],
@@ -217,39 +198,17 @@ pub fn builtin_catalog() -> Vec<McpTool> {
         ),
         McpTool::new(
             "ast_grep",
-            "Use when finding a code pattern — such as all calls to a function, an expression, or a syntax shape — instead of text grep or regex (ignores comments and strings). E.g. `pat: \"console.log($X)\"` or `pat: \"foo($$$ARGS)\"`. `lang` is optional and inferred per file extension (omit to match across both `.ts` and `.tsx`). Large results return a preview plus a `res_N` handle inspectable in `eval` via `await tool.result(\"res_N\")`.",
+            "Search code by AST syntax pattern (`$X` node, `$$$ARGS` sequence), ignoring comments and strings. Language is inferred per file extension when `lang` is omitted.",
             json!({
                 "type": "object",
                 "properties": {
                     "workspace": handle_schema(),
-                    "pat": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "AST pattern to match."
-                    },
-                    "lang": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Language name or alias (e.g. typescript, python, rust)."
-                    },
-                    "path": {
-                        "type": "string",
-                        "description": "Target file or directory relative to workspace or absolute."
-                    },
-                    "glob": {
-                        "type": "string",
-                        "description": "Optional file glob filter under a directory target."
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Optional maximum number of matches to return."
-                    },
-                    "context": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "description": "Optional number of context lines around each match."
-                    }
+                    "pat": { "type": "string", "minLength": 1 },
+                    "lang": { "type": "string", "minLength": 1 },
+                    "path": { "type": "string" },
+                    "glob": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1 },
+                    "context": { "type": "integer", "minimum": 0 }
                 },
                 "required": ["pat"],
                 "additionalProperties": false
@@ -257,30 +216,22 @@ pub fn builtin_catalog() -> Vec<McpTool> {
         ),
         McpTool::new(
             "snapshot_read",
-            "Use when reading large files via AST/Markdown outline folding (`path:outline`, `path:outline:budget=N`), reading disjoint line ranges (`path:1-20,80-100`, `path:-30`), or obtaining a verified `[path#TAG]` snapshot required before `block_edit`. Keep native file tools for routine small reads and routine `.sql`/`.md`/plain-text files. Unchanged already-read ranges auto-deduplicate to a 1-line ref (pass `:full` or `:raw` to re-emit). Pass `workspace` (handle or absolute dir), pass `root` to explicitly open a new handle, or omit both when `path` is absolute.",
+            "Read a file with a verified `[path#TAG]` header for `block_edit`, AST/Markdown `:outline[:budget=BYTES]`, or disjoint ranges (`:N-M`, `:-N`). Deduplicates unchanged ranges (`:full`/`:raw` to re-emit).",
             json!({
                 "type": "object",
                 "properties": {
                     "workspace": handle_schema(),
                     "root": {
                         "type": "string",
-                        "description": "Absolute project directory to explicitly open a new workspace handle and read in one call. Supply root or workspace, never both."
+                        "description": "Absolute dir to open a new workspace handle and read in one call (mutually exclusive with workspace)."
                     },
                     "path": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "File path (relative to workspace or absolute), optionally with :outline[:budget=N], :N, :N-M, :N+K, :N-, :-N, comma-separated ranges, :full, or :raw selector."
+                        "description": "File path with optional :outline[:budget=BYTES], :N-M, :-N, :full, or :raw selector."
                     },
-                    "offset": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Optional 1-based starting line number (omit when using inline :N-M path ranges)."
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Optional maximum number of lines to return (omit when using inline :N-M path ranges)."
-                    }
+                    "offset": { "type": "integer", "minimum": 1 },
+                    "limit": { "type": "integer", "minimum": 1 }
                 },
                 "required": ["path"],
                 "additionalProperties": false
@@ -288,7 +239,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
         ),
         McpTool::new(
             "block_edit",
-            "Use for whole AST/Markdown block edits (`PUT N*:`), symbol-named edits (`PUT sym:Name:` / `PUT sym:Type::method:`), large contiguous replacements (`PUT N.=M:`), multi-file batches, or cross-file moves (`CUT N* @reg` / `CUT sym:Name @reg` -> `PUT <M @reg`) against a `snapshot_read` tag without re-emitting large target blocks. Prefer `PUT N*:` / `PUT sym:Name:` over raw `PUT N.=M:` line ranges to avoid ±1 boundary clips, and keep native file edit tools for small/medium surgical edits, creating new files, and routine `.sql`/`.md` edits. Responses echo 2 surrounding context lines (`N|`) around each hunk; pass `diagnostics: true` to check touched files immediately. Ops after `[path#TAG]`: `PUT N*:` / `PUT sym:Name:` / `PUT N.=M:` (replace), `PUT <N:` / `PUT >N:` / `PUT >N*:` / `PUT <sym:Name:` / `PUT >sym:Name:` (insert before/after; `<1` BOF, `>$` EOF) with `+line` body; `CUT` and register paste `@reg`; `REM` (delete file); `MV DEST` (rename/move).",
+            "Apply snapshot-verified block, symbol, or multi-file edits (`PUT N*:`, `PUT sym:Name:`, `PUT N.=M:`, `CUT`/`@reg`, `REM`, `MV`) against `[path#TAG]` headers. Keep native file edit tools for small surgical edits; load the `rebar` skill for full patch syntax.",
             json!({
                 "type": "object",
                 "properties": {
@@ -296,11 +247,11 @@ pub fn builtin_catalog() -> Vec<McpTool> {
                     "input": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Multi-file patch payload starting each file section with `[path#TAG]` from `snapshot_read` followed by edit ops (`PUT`, `CUT`, `REM`, `MV`)."
+                        "description": "Patch text starting sections with `[path#TAG]`."
                     },
                     "diagnostics": {
                         "type": "boolean",
-                        "description": "When applying edits, run post-edit LSP diagnostics on touched files and append errors/warnings or unchecked-file reasons in the same response."
+                        "description": "Run post-edit LSP diagnostics on touched files."
                     }
                 },
                 "required": ["input"],
@@ -309,39 +260,23 @@ pub fn builtin_catalog() -> Vec<McpTool> {
         ),
         McpTool::new(
             "ast_edit",
-            "Use when making the same structural change across many call sites (e.g. swapping/adding arguments, migrating an API call, wrapping expressions) instead of writing a script or regex. Rewrites syntax pattern `pat` with template `out` (`$X` captures one node; `$$$ARGS` captures a sequence; `lang` is optional and inferred per file). Preview by default; pass `apply: true` (and `diagnostics: true`) to rewrite current matches. Use `lsp_rename` for semantic symbol renames.",
+            "Rewrite matched AST syntax (`pat` -> `out`) across files. Previews by default; pass `apply: true` to write.",
             json!({
                 "type": "object",
                 "properties": {
                     "workspace": handle_schema(),
-                    "path": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Target file or directory, relative to this workspace or absolute."
-                    },
-                    "glob": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "File filter under a directory target, e.g. **/*.ts."
-                    },
-                    "lang": {
-                        "type": "string",
-                        "minLength": 1
-                    },
-                    "pat": {
-                        "type": "string",
-                        "minLength": 1
-                    },
-                    "out": {
-                        "type": "string"
-                    },
+                    "path": { "type": "string", "minLength": 1 },
+                    "glob": { "type": "string", "minLength": 1 },
+                    "lang": { "type": "string", "minLength": 1 },
+                    "pat": { "type": "string", "minLength": 1 },
+                    "out": { "type": "string" },
                     "apply": {
                         "type": "boolean",
-                        "description": "Omit or pass false to preview. Pass true to execute against the current files."
+                        "description": "False/omitted to preview; true to write."
                     },
                     "diagnostics": {
                         "type": "boolean",
-                        "description": "When applying edits, run post-edit LSP diagnostics on touched files and append errors/warnings or unchecked-file reasons in the same response."
+                        "description": "Run post-edit LSP diagnostics on touched files."
                     }
                 },
                 "required": ["path", "pat", "out"],
@@ -350,7 +285,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
         ),
         McpTool::new(
             "lsp_rename",
-            "Use whenever renaming a symbol (function, type, method, field, variable) across a project — never use blind text search-and-replace or regex scripts. Targets `file`, 1-based `line`, `symbol` text, and `new_name`. Preview (default) shows all files, locations, source snippets, and any workspace coverage-guard warnings for unlisted same-language files mentioning the symbol; `apply: true` refuses if unlisted code mentions exist unless verified and overridden with `force: true`. Pass `diagnostics: true` with `apply: true` to verify touched files.",
+            "Semantic cross-file symbol rename via LSP with workspace coverage guard. Previews by default; pass `apply: true` to write (`force: true` only after verifying unlisted code mentions are unrelated).",
             json!({
                 "type": "object",
                 "properties": {
@@ -361,15 +296,15 @@ pub fn builtin_catalog() -> Vec<McpTool> {
                     "new_name": { "type": "string", "minLength": 1 },
                     "apply": {
                         "type": "boolean",
-                        "description": "Omit or pass false to preview. Pass true to execute against the current files."
+                        "description": "False/omitted to preview; true to write."
                     },
                     "diagnostics": {
                         "type": "boolean",
-                        "description": "When applying edits, run post-edit LSP diagnostics on touched files and append errors/warnings or unchecked-file reasons in the same response."
+                        "description": "Run post-edit LSP diagnostics on touched files."
                     },
                     "force": {
                         "type": "boolean",
-                        "description": "When true alongside apply: true, proceed even if the workspace coverage guard finds unlisted same-language files containing the symbol in code (use only after confirming those mentions are unrelated same-name symbols)."
+                        "description": "Override coverage-guard refusal after verifying unlisted mentions."
                     }
                 },
                 "required": ["file", "line", "symbol", "new_name"],
@@ -378,26 +313,26 @@ pub fn builtin_catalog() -> Vec<McpTool> {
         ),
         McpTool::new(
             "undo",
-            "Use to safely reverse a committed multi-file edit (`tx_N` from `block_edit`, `ast_edit(apply: true)`, or `lsp_rename(apply: true)`) without `git checkout`. Supports `list: true`, `dry_run: true`, `tx_id`, and `force: true`. Persisted per workspace across restarts (also accessible offline via `rebar undo`) with SHA-256 conflict checks.",
+            "Reverse a persisted multi-file `tx_N` edit transaction with SHA-256 conflict checks.",
             json!({
                 "type": "object",
                 "properties": {
                     "workspace": required_workspace_schema(),
                     "tx_id": {
                         "type": "string",
-                        "description": "Specific transaction ID to revert (e.g. \"tx_1\"). Defaults to the latest non-reverted transaction."
+                        "description": "Transaction ID (defaults to latest active)."
                     },
                     "list": {
                         "type": "boolean",
-                        "description": "When true, list recorded transactions in this workspace without modifying files."
+                        "description": "List recorded transactions."
                     },
                     "dry_run": {
                         "type": "boolean",
-                        "description": "When true, validate conflicts and preview the planned reversal without modifying disk."
+                        "description": "Check conflicts and preview reversal without writing."
                     },
                     "force": {
                         "type": "boolean",
-                        "description": "When true, overwrite newer conflicting changes on disk."
+                        "description": "Overwrite conflicting changes on disk."
                     }
                 },
                 "required": ["workspace"],
@@ -406,7 +341,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
         ),
         McpTool::new(
             "close_workspace",
-            "Use when finished with a workspace to release its language servers, kernels, snapshots, and temporary results. Do not call at the end of every turn while still working.",
+            "Release a workspace handle's language servers, kernels, snapshots, and temp results.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1596,13 +1531,18 @@ mod tests {
         assert!(block_edit_desc.contains("PUT N*:"));
         assert!(block_edit_desc.contains("native file edit tools"));
 
-        // Verify SERVER_INSTRUCTIONS is harness-neutral and situation->action driven.
+        // Verify SERVER_INSTRUCTIONS is harness-neutral, concise, and protocol-focused.
         assert!(!SERVER_INSTRUCTIONS.contains("read_file"));
         assert!(!SERVER_INSTRUCTIONS.contains("edit_file"));
         assert!(SERVER_INSTRUCTIONS.contains("lsp_rename"));
         assert!(SERVER_INSTRUCTIONS.contains("ast_grep"));
         assert!(SERVER_INSTRUCTIONS.contains("ast_edit"));
         assert!(SERVER_INSTRUCTIONS.contains("diagnostics"));
+        assert!(
+            SERVER_INSTRUCTIONS.len() < 800,
+            "SERVER_INSTRUCTIONS should stay lean (<800 B), got {} B",
+            SERVER_INSTRUCTIONS.len()
+        );
 
         let eval_tool = tools.iter().find(|t| t["name"] == "eval").unwrap();
         let eval_desc = eval_tool["description"].as_str().unwrap();

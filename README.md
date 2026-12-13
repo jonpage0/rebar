@@ -1,227 +1,320 @@
-# Rebar
+<p align="center">
+  <a href="https://rebar.fm">
+    <img src="packaging/assets/logo.svg" width="76" height="76" alt="Rebar logo" />
+  </a>
+</p>
 
-Structural Rust reinforcement for AI coding agents ([rebar.fm](https://rebar.fm)) — a standalone MCP server and multi-harness installer for **Antigravity**, **Claude Code**, **Codex**, and **OpenCode**. It complements each harness's native file tools with cross-file LSP navigation, blast-radius impact analysis, and shadow-safe symbol renames; structural AST search and rewrites; persistent Python and JavaScript/Bun kernels; snapshot-verified large/block/multi-file edits with instant post-edit diagnostics and transactional undo; and local personal usage telemetry.
+<h1 align="center">Rebar</h1>
 
-Your agent harness keeps its own loop and permissions. The server runs as your OS user; an `eval` cell can execute local code. Only enable it for agents and work you trust.
+<p align="center">LSP, AST, persistent eval, and transactional edits for AI coding agents.</p>
 
-`rebar` ships as a single native Rust binary (`rebar-mcp` crate) with **no Bun or Node dependency to run the MCP server itself**. Local `python3` (3.9+) and `bun` or `node` are only required if you use the `eval` tool (`py` / `js` persistent kernels).
+<p align="center">
+  <a href="#install"><strong>Install</strong></a> ·
+  <a href="#tools">Tools</a> ·
+  <a href="#harnesses">Harnesses</a> ·
+  <a href="#languages-and-runtimes">Languages</a> ·
+  <a href="#cli-and-configuration">CLI</a> ·
+  <a href="#security-and-privacy">Security</a> ·
+  <a href="https://rebar.fm/llms.txt">llms.txt</a>
+</p>
 
-## Tools
+Rebar is a standalone local [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server and multi-harness installer for **Antigravity**, **Claude Code**, **Codex**, and **OpenCode**. It ships as one native Rust binary with no Bun or Node dependency to run the MCP server.
 
-`rebar` exposes ten local coding tools over standard stdio MCP (`2024-11-05`, `2025-03-26`, `2025-06-18`):
+Your harness keeps its own loop, permissions, and built-in file tools. Rebar reinforces it where text search and blind edits break down: compiler-backed navigation and impact analysis, shadow-safe symbol renames, syntax-aware AST search and rewrites, persistent Python/JavaScript kernels, snapshot-verified block edits, and conflict-checked transactional undo.
 
-- `open_workspace`, `close_workspace` — manage isolated workspace handles, snapshots, registers, edit transaction journals, stored result handles, and persistent eval kernels (other tools also accept an absolute directory path directly in `workspace` or infer the enclosing repo root from an absolute `file`/`path`)
-- `lsp`, `lsp_rename` — cross-file semantic navigation, diagnostics, blast-radius `impact` analysis, and shadow-safe previewable symbol renames
-- `ast_grep`, `ast_edit` — structural syntax search and previewable AST rewrites
-- `eval` — persistent stateful Python (`py`) and JavaScript/Bun (`js`) kernels with in-cell `tool.lsp`, `tool.ast_grep`, `tool.snapshot_read` (`tool.read`), and `tool.result` / `tool.results` bridges
-- `snapshot_read`, `block_edit` — verified `[path#TAG]` range/tail/outline reads and stale-safe edits preferring AST/Markdown blocks (`PUT N*:`, `PUT sym:Name:`), multi-file batches, and cross-file cut-and-move (`CUT N* @reg` → `PUT <M @reg`) with 2-line surrounding boundary context (`N|`) in every response
-- `undo` — list, dry-run, and conflict-checked rollback of committed `tx_N` transactions from `block_edit`, `ast_edit`, and `lsp_rename` without `git checkout`
+## What you get
 
-### Highlights (v0.4.0)
-
-- **Client-aware preview budgets & `eval` auto-spill:** Adapts inline preview byte budgets per MCP `clientInfo` (8 KiB for Antigravity, 12 KiB default) across `eval`, `ast_grep`, `ast_edit`, and `lsp`. Oversized `eval` output automatically spills into searchable `res_N` line handles with head+tail previews and exact next-call pagination hints; `tool.result("res_N", { query, regex, offset, limit })` supports both regex filtering and multi-term BM25 ranking.
-- **AST/Markdown `:outline` folding, session dedup & `sym:` block edits:** Read large files as folded signatures with `snapshot_read(path: "file.rs:outline")` or `:outline:budget=N` (ranking public/top-level declarations and disclosing `omitted=K`), auto-deduplicate unchanged already-read ranges (`:full` to bypass), and edit declarations by symbol name (`PUT sym:Type::method:`, `CUT sym:Name @reg`, `PUT >sym:Name:`).
-- **Three-tier honest `lsp impact`:** Defaults to 1-hop callers (`depth: 1`, opt-in `2..=4`) labelled `lsp (verified)`, degrades cleanly to a tree-sitter syntactic scan (`tree-sitter (syntactic heuristic)`) when no LSP server is installed, and surfaces HEAD-anchored git co-change partners absent from static callers (`cochange: false` to omit) with tail-first heuristic shedding under byte budgets.
-- **Durable `undo` across restarts & offline CLI recovery:** Workspace edit transactions (`block_edit`, `ast_edit`, `lsp_rename`) persist atomically under `<data_local_dir>/rebar/journals/` with content-addressed blobs and SHA-256 conflict checks — reversible both in MCP (`undo`) and offline via `rebar undo --list|--dry-run|--tx-id <tx_N>`.
-- **Multi-harness auto-install, schema footprint & W3C trace propagation:** `rebar install` auto-detects and installs into **Antigravity**, **Claude Code**, **Codex**, and **OpenCode**; `rebar doctor` reports `tools/list` + instructions byte/token footprint; `tools/call` propagates W3C `_meta.traceparent` into optional OTLP/HTTP JSON trace spans; `rebar stats --by-client` tracks local personal usage telemetry.
+- **Compiler-backed code intelligence (`lsp`, `lsp_rename`)** — Cross-file definitions, references, hover, diagnostics, blast-radius `impact` (with tree-sitter and git co-change fallback when no language server is installed), and previewed symbol renames with workspace coverage guards.
+- **Syntax-aware search and rewrites (`ast_grep`, `ast_edit`)** — Match and transform real AST patterns while ignoring comments and strings, with preview before apply.
+- **Safe large and multi-file edits (`snapshot_read`, `block_edit`)** — Folded `:outline` reads, stale-safe `[path#TAG]` snapshots, declaration-level `sym:` edits, cross-file cut-and-move, 2-line surrounding context echoes, and instant post-edit diagnostics.
+- **Transactional undo (`undo`, `rebar undo`)** — Durable SHA-256-checked rollback of `block_edit`, `ast_edit`, and `lsp_rename` across restarts — without touching `git checkout`.
+- **Persistent workspaces and kernels (`eval`)** — Stateful Python (`py`) and JavaScript/Bun (`js`) cells that persist across turns, auto-spill oversized outputs into searchable `res_N` handles, and bridge `tool.lsp`, `tool.ast_grep`, and `tool.read` in-cell.
+- **One installer across four harnesses** — Auto-detects Antigravity, Claude Code, Codex, and OpenCode, installs agent guidance and the zero-dependency OpenCode plugin, self-updates with `rebar update`, and tracks local-only usage with `rebar stats`.
 
 ## Install
 
-### Option 1: One-Command Release Install (macOS & Linux, Private or Public Repo)
+### One-command install (macOS & Linux)
 
-Downloads the matching prebuilt binary (`darwin-arm64`, `darwin-x64`, `linux-x64`, or `linux-arm64`) from the GitHub Release, verifies its SHA-256 against `checksums.sha256`, installs `~/.local/bin/rebar`, and runs `rebar install` to configure all detected harnesses (**Antigravity**, **Claude Code**, **Codex**, and **OpenCode**):
+Downloads the latest matching prebuilt binary (`darwin-arm64`, `darwin-x64`, `linux-x64`, or `linux-arm64`) from GitHub Releases, verifies its SHA-256 against `checksums.sha256`, installs `~/.local/bin/rebar`, and configures every detected harness:
 
 ```sh
-# With `gh` authenticated (works for private and public repos):
-gh release download v0.4.0 --repo jonpage0/rebar --pattern install.sh --output - | sh
-
-# Or install the latest release directly via GitHub API / `gh`:
-gh api repos/jonpage0/rebar/contents/scripts/install.sh -H "Accept: application/vnd.github.raw" | sh
-
-# Headless Linux/VPS without `gh` (using GH_TOKEN):
-GH_TOKEN=<token> curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
-  -H "Accept: application/vnd.github.raw" \
-  https://api.github.com/repos/jonpage0/rebar/contents/scripts/install.sh | sh
-
-# Pass flags through to `rebar install` (e.g. preview or binary-only):
-gh release download v0.4.0 --repo jonpage0/rebar --pattern install.sh --output - | sh -s -- --dry-run
-gh release download v0.4.0 --repo jonpage0/rebar --pattern install.sh --output - | sh -s -- --binary-only
+curl -fsSL https://rebar.fm/install | sh
 ```
 
-Or build from source and run `rebar install` directly (the `rebar` binary embeds the entire Antigravity plugin bundle `plugin.json`, `mcp_config.json`, `assets/logo.svg`, `rules/AGENTS.md`, `bin/launch.sh`, plus the OpenCode plugin):
+Preview planned changes first without modifying anything:
 
 ```sh
-# Build from source (or install via `cargo install --git https://github.com/jonpage0/rebar --tag v0.4.0`):
+curl -fsSL https://rebar.fm/install | sh -s -- --dry-run
+```
+
+Pass `-s -- --binary-only` to install `~/.local/bin/rebar` without modifying harness configs.
+
+### Or ask your coding agent to install it
+
+Paste this into Claude Code, Codex, OpenCode, or Antigravity:
+
+```text
+Install Rebar by running `curl -fsSL https://rebar.fm/install | sh`, then run `rebar doctor` and report installed harnesses, healthy language servers, and any missing prerequisites. (Docs: https://rebar.fm/llms.txt)
+```
+
+### Verify and update
+
+```sh
+rebar doctor
+```
+
+**Verify:** `rebar doctor` probes installed language servers with a real LSP `initialize` handshake, checks optional `eval` runtimes (`python3`, `bun`, `node`), shows `[installed]` for each detected harness, and reports the MCP schema footprint (`10 tools`, `~1.9k est. tokens`).
+
+Then start a fresh thread in your agent and ask it to check diagnostics on a code file or set a variable in `eval` and print it on the next turn.
+
+Upgrade anytime (verifies SHA-256, replaces the binary atomically, and refreshes embedded rules & plugins):
+
+```sh
+rebar update           # upgrade to the latest release and refresh harnesses
+rebar update --check   # check for a newer release without modifying anything
+```
+
+<details>
+<summary>Direct GitHub install &amp; private fork authentication</summary>
+
+Install directly from GitHub without going through `rebar.fm`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/jonpage0/rebar/main/scripts/install.sh | sh
+```
+
+If you fork Rebar as a private repository, `install.sh` and `rebar update` automatically use authenticated `gh` CLI (`gh auth login`) or `GH_TOKEN` / `GITHUB_TOKEN`:
+
+```sh
+gh release download -R <owner>/rebar -p install.sh -O - | sh
+```
+
+</details>
+
+<details>
+<summary>Build from source (Rust 1.85+)</summary>
+
+The compiled `rebar` binary embeds the Antigravity plugin bundle (`plugin.json`, eager `mcp_config.json`, `rules/AGENTS.md`, `skills/rebar/SKILL.md`, `assets/logo.svg`, `bin/launch.sh`) and the OpenCode plugin.
+
+```sh
+git clone https://github.com/jonpage0/rebar.git
+cd rebar
 cargo build --release
-
-# Preview all detected Antigravity, Claude Code, Codex, & OpenCode profiles first:
 ./target/release/rebar install --dry-run
-
-# Install into all detected harnesses:
 ./target/release/rebar install
-
-# Useful flags:
-#   --clean-legacy         Remove legacy `agy-devkit` / `agy-rebar` plugins, standalone entries, & old rule symlinks
-#   --no-rules             Skip adding/updating the marked rebar rules block in Claude Code's CLAUDE.md and Codex/OpenCode's AGENTS.md (installed by default; removed by `rebar uninstall`)
-#   --no-opencode-plugin   Skip installing the embedded OpenCode server+TUI plugin (~/.config/opencode/plugins/rebar)
-#   --target antigravity   Install only into detected Antigravity profiles
-#   --target claude        Install ~/.local/bin/rebar and register in Claude Code (~/.claude.json & profiles)
-#   --target codex         Install ~/.local/bin/rebar and register in Codex (~/.codex/config.toml)
-#   --target opencode      Install ~/.local/bin/rebar, register in OpenCode (~/.config/opencode/opencode.json), and install the OpenCode plugin
-#   --profile <DIR>        Install into a custom Antigravity config root (e.g. a workspace `.agents` folder)
-#   --symlink              Symlink the binary instead of copying (handy during local dev)
-#
-# Remove cleanly later:
-./target/release/rebar uninstall
 ```
 
-### Option 2: Antigravity Plugin — Offline Platform ZIP (zero network on first run)
+Or install the binary directly via Cargo:
 
-Download the archive for your platform (`darwin-arm64`, `darwin-x64`, `linux-x64`, or `linux-arm64`) from GitHub Releases (`rebar-<version>-<target>.zip`):
+```sh
+cargo install --git https://github.com/jonpage0/rebar --tag v0.4.0
+rebar install
+```
 
-1. Extract the ZIP. It contains a `rebar/` directory with the native `bin/rebar` binary bundled alongside `bin/launch.sh`.
-2. Validate and install it:
+Useful `rebar install` flags:
 
-   ```sh
-   agy plugin validate --strict ./rebar
-   agy plugin install ./rebar
-   ```
+| Flag | Effect |
+| --- | --- |
+| `--dry-run` | Preview detected profiles and planned changes without writing files |
+| `--target <auto\|all\|antigravity\|claude\|codex\|opencode>` | Limit installation to one harness (default: `auto`) |
+| `--profile <DIR>` | Add an explicit Antigravity config root (repeatable, e.g. `.agents`) |
+| `--no-rules` | Skip installing the compact 4-line routing rules in `CLAUDE.md` / `AGENTS.md` / Antigravity plugin rules (removes managed rebar rule blocks if present) |
+| `--no-skill` | Skip installing the on-demand `skills/rebar/SKILL.md` playbook |
+| `--no-opencode-plugin` | Skip installing `~/.config/opencode/plugins/rebar` |
+| `--clean-legacy` | Remove old `agy-devkit` / `agy-rebar` entries and rule symlinks |
+| `--symlink` | Symlink the binary instead of copying (handy for local development) |
 
-No network access is required on first launch.
+Remove everything cleanly later with `rebar uninstall` (supports `--dry-run` and `--target`).
 
-### Option 3: Antigravity Plugin — Universal Package & Release Marketplace
+</details>
 
-Each GitHub Release publishes both:
-- `rebar-<version>-universal.zip` — packages the tiny POSIX `/bin/sh` launcher (`bin/launch.sh`) together with the release's pinned `checksums.sha256`. On first launch it checks for a bundled binary at `${PLUGIN_ROOT}/bin/rebar`, then reuses `${PLUGIN_DATA}/bin/rebar-<version>` if cached, or downloads the release binary for your OS/CPU (`darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`), verifies its pinned SHA-256 against `checksums.sha256`, and atomically caches it into `${PLUGIN_DATA}/bin/`.
-- `marketplace.json` — a strict-validated marketplace manifest referencing the release's `rebar-<version>-universal.zip` URL and pinned 64-hex `sha256`.
+<details>
+<summary>Antigravity plugin ZIPs &amp; manual MCP registration</summary>
 
-Install from an extracted universal release ZIP:
+**Antigravity offline or universal plugin ZIP** (from [GitHub Releases](https://github.com/jonpage0/rebar/releases)):
+
+- `rebar-<version>-<target>.zip` bundles native `bin/rebar` beside `bin/launch.sh` (zero network on first run).
+- `rebar-<version>-universal.zip` caches the SHA-256-verified platform binary into `${PLUGIN_DATA}/bin/` on first run (honors `gh`, `GH_TOKEN`/`GITHUB_TOKEN`, `REBAR_REPO`, and `REBAR_RELEASE_BASE_URL`).
+- `marketplace.json` pins the universal release ZIP URL and its 64-hex SHA-256.
+
+Extract either ZIP and install with `agy`:
 
 ```sh
 agy plugin validate --strict ./rebar
 agy plugin install ./rebar
 ```
 
-Or validate/install via the GitHub Release's `marketplace.json` URL (for example, `https://github.com/jonpage0/rebar/releases/download/v0.4.0/marketplace.json`).
+**Manual MCP registration** (if you prefer not to run `rebar install`):
 
-If a release's `checksums.sha256` (matching `packaging/plugin.json`'s `version`) has been committed into `packaging/checksums.sha256`, you can also install directly from GitHub:
+**Claude Code:**
 
 ```sh
-agy plugin install https://github.com/jonpage0/rebar/tree/main/packaging
+claude mcp add --scope user rebar -- ~/.local/bin/rebar
 ```
 
-Without a committed `packaging/checksums.sha256` (or bundled `bin/rebar`), `bin/launch.sh` intentionally fails closed rather than executing an unverified download; install from a GitHub Release offline ZIP, universal ZIP, or release `marketplace.json` instead.
-
-> Note: If you publish or fork this repository under a different GitHub owner/org, update `jonpage0/rebar` in `packaging/plugin.json` and `packaging/bin/launch.sh` (or set `REBAR_REPO=<owner>/<repo>` when packing). At runtime, `bin/launch.sh` also honors `REBAR_REPO`, `REBAR_RELEASE_BASE_URL`, `GH_TOKEN`/`GITHUB_TOKEN`, and authenticated `gh` CLI (for private releases).
-
-### Option 4: Direct Binary Install (`cargo` or Homebrew prefix)
-
-Requires Rust (`cargo` 1.85+):
+**Codex:**
 
 ```sh
-cargo build --release
-install -m 0755 target/release/rebar ~/.local/bin/rebar
-# Or install into your Homebrew bin directory on macOS:
-# install -m 0755 target/release/rebar "$(brew --prefix)/bin/rebar"
+codex mcp add rebar -- ~/.local/bin/rebar
 ```
 
-Register manually in any MCP host if you prefer not to use `rebar install`:
-
-- **Claude Code:** `claude mcp add --scope user rebar -- ~/.local/bin/rebar`
-- **Codex:** `codex mcp add rebar -- ~/.local/bin/rebar`
-- **OpenCode:** `opencode mcp add --global rebar -- ~/.local/bin/rebar serve`
-- **Antigravity (direct, non-plugin):** add `"rebar": { "command": "/Users/<you>/.local/bin/rebar" }` under `mcpServers` in `~/.gemini/config/mcp_config.json`
-
-Optionally include [rules/rebar.md](rules/rebar.md) in your agent rules (`AGENTS.md` / `CLAUDE.md`).
-
-## Verify Your Setup
-
-1. **Check language servers, eval runtimes, and detected agent harnesses:**
-
-   ```sh
-   rebar doctor
-   ```
-
-   `rebar doctor` actively probes installed language servers (running a real LSP `initialize` handshake for `tsrs`, `tsgo`, `tsc`, `typescript-language-server`, `basedpyright-langserver`, `pyright-langserver`, `rust-analyzer`, `gopls`, `clangd`, `zls`), optional `eval` runtimes (`python3`, `bun`, `node`), TypeScript server selection for the target workspace (`--workspace <DIR>`), all detected Antigravity, Claude Code, Codex, and OpenCode profiles, and Rebar's `tools/list` + server instructions byte/estimated-token footprint.
-
-   **TypeScript language server priority & override (`REBAR_TS_SERVER`):** By default, Rebar prefers project-local `effect-tsgo` (`effect-tsgo tsrs --lsp --stdio`), then project-local `tsrs`, then `tsrs` on `PATH`, then `tsgo` / TypeScript 7+ `tsc` / `typescript-language-server` (and falls back automatically to the next candidate if a server crashes). Set `REBAR_TS_SERVER` to `auto`, `effect-tsgo`, `tsrs`, `tsgo`, `tsc`, `typescript-language-server`, or a path to an executable to override server selection, and run `rebar doctor --workspace <DIR>` to see which server will be used and why.
-
-   To inspect or reverse persisted edit transactions offline after a crash or server restart:
-
-   ```sh
-   rebar undo --list
-   rebar undo --dry-run
-   rebar undo --tx-id tx_1
-   ```
-
-   Set `REBAR_JOURNAL=0` (`false`/`off`/`no`) to disable disk persistence or `REBAR_JOURNAL_DIR=/path` to override the journal root.
-   - `snapshot_read`, `block_edit`, `undo`, `ast_grep`, `ast_edit`, and workspace management work out of the box with no external runtime.
-   - `eval` uses local `python3` for `py` cells and `bun` (or `node`) for `js` cells.
-   - `lsp` and `lsp_rename` use whichever compatible language server is installed for your project's language.
-
-2. **Verify inside your agent:**
-
-   Start a fresh thread in Antigravity, Claude Code, Codex, or OpenCode. Look for `rebar_tools` (Antigravity plugin) or `rebar` (Claude Code / Codex / OpenCode / direct install; in OpenCode Code Mode, Rebar is exposed under `tools["rebar"]`). Ask the agent to open your project, set a Python or JavaScript variable in `eval`, then print it in the next turn. A live second result proves the kernel persisted.
-
-## OpenCode Plugin & Configuration (`rebar config`)
-
-Installing into OpenCode (`rebar install` / `rebar install --target opencode`) embeds and installs a zero-dependency OpenCode v2 server + TUI plugin at `~/.config/opencode/plugins/rebar/` (pass `--no-opencode-plugin` to opt out). Every hook can be configured globally in `~/.config/rebar/config.json` (or per-project in `.rebar/config.json`) via either the `rebar config` CLI or custom OpenCode slash commands:
-
-- **Auto-injected LSP diagnostics (`opencode.auto_diagnostics`):** Runs warm Rebar LSP diagnostics after OpenCode's native `edit`, `write`, and `patch` calls and appends errors directly to the tool output (reusing the session's active Rebar workspace handle). Configurable severity (`error` | `warning` | `all`) and per-patch file cap.
-- **Pre-tool guardrails (`opencode.guardrails.*`):** Detects bulk in-place shell renames (`sed -i` / `perl -pi` on source code) and `edit(replaceAll: true)` identifier renames — configurable in `warn` mode (default, appends `<rebar-guardrail>`) or `block` mode (rejects before execution), or disabled completely.
-- **Session context & compaction preservation (`opencode.session_context.*`):** Preserves the active Rebar `workspace` handle across turns and compaction and injects a 1-line summary of healthy LSP servers for the workspace.
-- **Code Mode tool pinning (`opencode.codemode.pin_tools`):** Pins high-frequency Rebar tools into OpenCode's always-visible Code Mode catalog.
-- **Custom OpenCode slash commands & TUI dialog:**
-  - `/rebar [status|config|toggle|doctor|undo|stats]` — inspect live status or run any subcommand without triggering an LLM turn
-  - `/rebar-config [show|get|set|toggle|reset] [--project]` — configure Rebar live from chat (changes apply immediately)
-  - `/rebar-ui` (and Command Palette `Rebar: Configure Settings`) — interactive TUI toggle picker for all settings
-  - `/rebar-doctor`, `/rebar-undo`, `/rebar-stats` — quick workspace diagnostics, edit rollback, and telemetry
+**OpenCode:**
 
 ```sh
-rebar config show                              # view effective settings (global + project)
-rebar config toggle diagnostics                # turn auto-injected post-edit diagnostics on/off
-rebar config toggle guardrails                 # turn pre-tool guardrails on/off
-rebar config set guardrails-mode block         # switch guardrails between warn and block
+opencode mcp add --global rebar -- ~/.local/bin/rebar serve
+```
+
+**Antigravity (direct, non-plugin):** add `"rebar": { "command": "/absolute/path/to/.local/bin/rebar" }` under `mcpServers` in `~/.gemini/config/mcp_config.json`.
+
+Optionally add [rules/rebar.md](rules/rebar.md) to your agent rules (`AGENTS.md` / `CLAUDE.md`).
+
+</details>
+
+## Tools
+
+Rebar exposes **10 local MCP tools** over stdio MCP (`2024-11-05`, `2025-03-26`, `2025-06-18`):
+
+| Tool | Purpose | Reach for it when… |
+| --- | --- | --- |
+| `lsp` | Definitions, types, implementations, references, hover, symbols, call hierarchy, `diagnostics`, and blast-radius `impact` | Changing a signature, checking callers/tests before refactoring, locating declarations, or verifying files after edits |
+| `lsp_rename` | Semantic cross-file symbol rename with preview and workspace coverage guard | Renaming any function, type, method, field, or variable (never regex/sed) |
+| `ast_grep` | Structural syntax search ignoring comments and strings (`lang` auto-inferred) | Finding all call sites, expressions, or syntax shapes across files |
+| `ast_edit` | Structural syntax rewrite with preview (`apply: true`, `diagnostics: true`) | Applying the same AST-level rewrite across many call sites |
+| `snapshot_read` | Verified `[path#TAG]` range, multi-range, tail, and folded `:outline` reads with session dedup | Inspecting large files or taking a verified snapshot before `block_edit` |
+| `block_edit` | Stale-safe AST/Markdown block edits (`PUT N*:`, `PUT sym:Name:`), multi-file batches, and `CUT`/`@reg` moves with 2-line context echoes | Editing whole declarations, large blocks, or coordinated multi-file hunks |
+| `undo` | List, dry-run, and SHA-256 conflict-checked rollback of `tx_N` edit transactions | Reversing a bad `block_edit`, `ast_edit`, or `lsp_rename` in a dirty worktree |
+| `eval` | Persistent Python (`py`) and JavaScript/Bun (`js`) kernels with `tool.*` bridges and `res_N` result search | Stateful analysis across turns or filtering oversized `res_N` tool outputs |
+| `open_workspace` | Open an isolated workspace handle (optional for one-off lookups) | Reusing persistent eval kernels, snapshots, and registers across turns |
+| `close_workspace` | Release workspace language servers, kernels, snapshots, and temp results | Cleaning up when completely finished with a workspace |
+
+### For coding agents
+
+- **Workspace resolution:** Pass a handle from `open_workspace`/`snapshot_read(root)`, pass an absolute directory path directly in `workspace` (auto-reuses an open workspace), or omit `workspace` when targeting an absolute `file`/`path` (auto-infers the enclosing repo root).
+- **Preview before mutating:** Call `lsp_rename` and `ast_edit` without `apply: true` first to inspect matches and any unlisted-file warnings, then apply with `apply: true` and `diagnostics: true`.
+- **Keep native tools for routine work:** Use your harness's native file tools for small reads, small surgical edits, creating new files, and routine `.md`, `.sql`, config, or plain-text files.
+- **Claude Code deferred tools:** If `mcp__rebar__*` tools are deferred, load them via `ToolSearch` (e.g. `select:mcp__rebar__lsp,mcp__rebar__lsp_rename,mcp__rebar__ast_grep,mcp__rebar__ast_edit`) before editing or refactoring code.
+- **Compact session-start routing & on-demand playbook:** `rebar install` installs a compact 4-line routing block ([rules/rebar.md](rules/rebar.md), also served at [rebar.fm/rules.md](https://rebar.fm/rules.md); opt out with `--no-rules`) that loads once at session start — including explicit `ToolSearch` loading for Claude Code's deferred `mcp__rebar__*` tools — while detailed `block_edit` patch grammar and `eval` bridge helpers stay off Turn 1 inside [skills/rebar/SKILL.md](skills/rebar/SKILL.md).
+
+## Harnesses
+
+| Harness | What `rebar install` configures | MCP server name | Exposure & extras |
+| --- | --- | --- | --- |
+| **Antigravity** | Installs plugin bundle in `~/.gemini/config/plugins/rebar` and detected T3 Code embedded profiles | `rebar_tools` | All 10 lean MCP tools eager + compact 4-line `rules/AGENTS.md` + `skills/rebar/SKILL.md` |
+| **Claude Code** | Registers MCP server in `~/.claude.json` and detected `~/.claude-*/.claude.json` profiles (`0600`) | `rebar` | Deferred MCP tools + direct `ToolSearch` block in `CLAUDE.md` + `skills/rebar/SKILL.md` |
+| **Codex** | Registers `[mcp_servers.rebar]` in `~/.codex/config.toml` (`0600`) | `rebar` | All 10 lean MCP tools eager + compact 4-line `AGENTS.md` block + `skills/rebar/SKILL.md` |
+| **OpenCode** | Registers MCP server in `~/.config/opencode/opencode.json` (`0600`) | `rebar` (`tools["rebar"]` in Code Mode) | All 10 lean tools pinned in Code Mode + compact 4-line `AGENTS.md` block + `skills/rebar/SKILL.md` + v2 server & TUI plugin |
+
+### OpenCode plugin & `rebar config`
+
+Installing into OpenCode embeds a zero-dependency OpenCode v2 plugin at `~/.config/opencode/plugins/rebar/` (opt out with `--no-opencode-plugin`). It adds:
+
+- **Auto-injected LSP diagnostics** after OpenCode's native `edit`, `write`, and `patch` calls (event-driven only, reusing the active workspace handle).
+- **Pre-tool guardrails** flagging bulk shell renames (`sed -i` / `perl -pi` on code) and `edit(replaceAll: true)` identifier renames (`warn` by default, or `block` / `off`).
+- **Code Mode tool pinning & opt-in compaction context** (all 10 lean tools pinned into Code Mode at session start with zero per-turn hook injection; compaction context off by default — customize via `rebar config` or `/rebar-config`).
+- **Chat commands & TUI:** `/rebar [status|config|toggle|doctor|undo|stats]`, `/rebar-config`, `/rebar-ui` (Command Palette: `Rebar: Configure Settings`), `/rebar-doctor`, `/rebar-undo`, `/rebar-stats`.
+
+Configure globally (`~/.config/rebar/config.json`) or per project (`.rebar/config.json`):
+
+```sh
+rebar config show                              # view resolved global + project settings
+rebar config toggle diagnostics                # toggle post-edit LSP diagnostics
+rebar config set guardrails-mode block         # warn | block
 rebar config set diagnostics-severity warning  # error | warning | all
-rebar config set pin-tools none                # clear or customize pinned Code Mode tools
-rebar config toggle guardrails --project .     # per-project override in .rebar/config.json
+rebar config toggle guardrails --project .     # per-project override
 rebar config reset                             # restore defaults
 ```
 
-## Personal Usage Stats & Optional OpenTelemetry
+## Languages and runtimes
 
-Every MCP tool call across all harnesses is appended as a compact local NDJSON record to a single unified ledger (`~/Library/Application Support/rebar/usage.jsonl` on macOS, `~/.local/share/rebar/usage.jsonl` on Linux) — zero network traffic, zero file contents, zero code snippets, and only the workspace directory basename (never full paths).
+- **Zero external runtimes required:** `snapshot_read`, `block_edit`, `undo`, `ast_grep`, `ast_edit`, and workspace management work out of the box.
+- **Optional `eval` runtimes:** local `python3` (3.9+) for `py` cells; `bun` or `node` for `js` cells.
+- **Auto-detected language servers (`lsp`, `lsp_rename`):**
 
-Inspect which agents/clients call `rebar`, p50/p95 latencies, error rates, and which tools are unused (`0 calls`):
+| Language | Detected servers (priority order) |
+| --- | --- |
+| **TypeScript / JavaScript** | Project-local `effect-tsgo` → project-local `tsrs` → `tsrs` (`PATH`) → `tsgo` → TypeScript 7+ `tsc` → `typescript-language-server` (automatic crash fallback; override with `REBAR_TS_SERVER`) |
+| **Python** | `basedpyright-langserver` → `pyright-langserver` |
+| **Rust** | `rust-analyzer` |
+| **Go** | `gopls` |
+| **C / C++** | `clangd` |
+| **Zig** | `zls` |
+
+When no language server is installed for a language, `lsp` with `action: "impact"` degrades transparently to a tree-sitter syntactic scan plus HEAD-anchored git co-change partners (labeled clearly so heuristics are never confused with verified LSP callers). Run `rebar doctor --workspace <DIR>` to see exact server selection for any repo.
+
+## CLI and configuration
+
+| Command | Description |
+| --- | --- |
+| `rebar` / `rebar serve` | Run the MCP stdio server |
+| `rebar doctor [--workspace DIR] [--json]` | Probe language servers, eval runtimes, harness profiles, and schema footprint |
+| `rebar install [options]` | Install binary, MCP entries, rules, and OpenCode plugin across detected harnesses |
+| `rebar update [--check\|--version TAG\|--force\|--binary-only]` | Download SHA-256-verified release binary, replace atomically, and refresh harnesses |
+| `rebar uninstall [options]` | Cleanly remove Rebar registrations, plugins, and marked rule blocks |
+| `rebar config <show\|path\|get\|set\|toggle\|reset>` | Inspect or update `~/.config/rebar/config.json` or `.rebar/config.json` |
+| `rebar undo [--list\|--dry-run\|--tx-id ID\|--force]` | Inspect or roll back persisted edit transactions offline after a restart/crash |
+| `rebar stats [--since 7d] [--by-client] [--json] [--reset]` | Inspect local tool call counts, p50/p95 latencies, errors, and unused tools |
+
+### Local files and environment variables
+
+| Variable / Path | Purpose |
+| --- | --- |
+| `~/.config/rebar/config.json` (and `.rebar/config.json`) | Global (`0600`) and per-project Rebar configuration |
+| `<data_local_dir>/rebar/journals/` | Durable content-addressed `undo` journals (`REBAR_JOURNAL=0` disables; `REBAR_JOURNAL_DIR` overrides) |
+| `<data_local_dir>/rebar/usage.jsonl` | Local NDJSON usage ledger (`~/Library/Application Support/rebar/usage.jsonl` on macOS, `~/.local/share/rebar/usage.jsonl` on Linux; `REBAR_STATS=0` disables; `REBAR_STATS_FILE` overrides) |
+| `REBAR_TS_SERVER` | Override TypeScript LSP selection (`auto`, `effect-tsgo`, `tsrs`, `tsgo`, `tsc`, `typescript-language-server`, or executable path) |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | Optional dormant OTLP/HTTP JSON trace export (100% off unless set; also honors `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_SERVICE_NAME`, and W3C `_meta.traceparent`) |
+
+## Security and privacy
+
+- **Local execution boundary:** Rebar runs locally as your OS user, and `eval` can execute local Python/JavaScript code. Only enable it for agents and workspaces you trust.
+- **Zero runtime network traffic:** Source code never leaves your machine. `usage.jsonl` stays local and records only tool names, timings, error flags, client name, and workspace directory basename (never file paths or contents).
+- **Verified installs and strict file modes:** `install.sh`, `rebar update`, and `bin/launch.sh` fail closed on SHA-256 verification against `checksums.sha256`. `rebar install` and `rebar config` preserve `0600` permissions on `~/.claude.json`, `~/.codex/config.toml`, `~/.config/opencode/opencode.json`, and `~/.config/rebar/config.json`.
+
+<details>
+<summary>Maintainers: packaging, tests, site, and releases</summary>
+
+### Run tests
 
 ```sh
-rebar stats                  # last 30 days (default)
-rebar stats --since 7d       # 7d, 24h, 30m, 60s, or all
-rebar stats --by-client      # always show per-client MCP clientInfo table
-rebar stats --json           # machine-readable JSON output
-rebar stats --reset          # delete the local usage ledger
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test
+cargo build --release
+REBAR_BIN="$PWD/target/release/rebar" bun test
 ```
 
-Environment controls:
-- `REBAR_STATS=0` (`false` / `off` / `no`) — disable local usage logging completely.
-- `REBAR_STATS_FILE=/path/to/usage.jsonl` — override the local ledger file path.
-- `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` — optional dormant OTLP/HTTP JSON trace export (for example `http://127.0.0.1:4318` for Grafana Tempo, Jaeger, SigNoz, or Honeycomb). Stays 100% off unless set. Also honors `OTEL_EXPORTER_OTLP_HEADERS` (`key=value,...`) and `OTEL_SERVICE_NAME`.
+### Deploy `rebar.fm` (Cloudflare Worker)
 
-## Packaging & Releases (Maintainers)
-
-`scripts/pack-plugin.sh` is a pure POSIX `/bin/sh` script with zero Bun or Node dependency (requires `zip`; runs `agy plugin validate --strict` automatically when `agy` is on `PATH`):
+`site/` contains the Cloudflare Worker serving `https://rebar.fm/install`, `/llms.txt`, `/rules.md`, and the landing page:
 
 ```sh
-# Build an offline platform-specific plugin ZIP:
+cd site
+bun test
+CLOUDFLARE_ACCOUNT_ID=<account-id> cf deploy
+```
+
+### Pack Antigravity plugins
+
+`scripts/pack-plugin.sh` is pure POSIX `/bin/sh` (requires `zip`; runs `agy plugin validate --strict` when `agy` is on `PATH`):
+
+```sh
+# Offline platform-specific plugin ZIP (bundles native bin/rebar):
 sh scripts/pack-plugin.sh --offline darwin-arm64 target/release/rebar
 
-# Build the universal plugin ZIP and strict-validated dist/marketplace.json:
+# Universal plugin ZIP + strict-validated dist/marketplace.json:
 sh scripts/pack-plugin.sh --universal checksums.sha256
 ```
 
-Artifacts are written under `dist/`:
-- `dist/rebar-<version>-<target>.zip` (offline, native `bin/rebar` bundled)
-- `dist/rebar-<version>-universal.zip` (universal POSIX launcher + `checksums.sha256`)
-- `dist/marketplace.json` (generated by `--universal` with the release ZIP URL and pinned 64-hex `sha256`)
+Artifacts are written to `dist/` (`rebar-<version>-<target>.zip`, `rebar-<version>-universal.zip`, `marketplace.json`).
 
-Tagging `v<version>` (for example, `git tag v0.3.0 && git push origin v0.3.0`) triggers `.github/workflows/release.yml`, which builds release binaries for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu`, generates `checksums.sha256`, packs all four offline plugin ZIPs plus the universal plugin ZIP and `marketplace.json`, and attaches every artifact to the GitHub Release. To also enable direct GitHub installs from `tree/main/packaging`, commit the published release's `checksums.sha256` to `packaging/checksums.sha256` matching `packaging/plugin.json`'s `version`.
+### Cut a release
+
+Tagging `v<version>` (for example, `git tag v0.4.0 && git push origin v0.4.0`) triggers `.github/workflows/release.yml`, building native binaries for `darwin-arm64`, `darwin-x64`, `linux-x64`, and `linux-arm64`, generating `checksums.sha256`, packing all four offline ZIPs plus the universal ZIP and `marketplace.json`, and attaching `install.sh` and all artifacts to the GitHub Release.
+
+Forking under another GitHub owner/org? Update `jonpage0/rebar` in `Cargo.toml`, `packaging/plugin.json`, `packaging/bin/launch.sh`, `scripts/install.sh`, `scripts/pack-plugin.sh`, `src/update.rs`, and `site/cloudflare.config.ts` (or pass `--repo <owner>/<repo>` / `REBAR_REPO`).
+
+</details>
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

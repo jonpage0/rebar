@@ -356,7 +356,7 @@ export default {
       }
     });
 
-    // 4. Session context & compaction hooks (preserve workspace handle + healthy LSP summary).
+    // 4. Opt-in compaction hook only (never inject <rebar-session-context> on ordinary turns).
     const injectSessionContext = async (event) => {
       const { config } = getConfig();
       const oc = config.opencode;
@@ -386,7 +386,6 @@ export default {
       }
     };
 
-    await context.session.hook("context", injectSessionContext);
     await context.session.hook("compaction", injectSessionContext);
 
     // 5. Custom slash commands for inspecting & configuring Rebar right inside OpenCode.

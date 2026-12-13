@@ -7,5 +7,5 @@
     "skipLibCheck": true,
     "types": ["bun"]
   },
-  "include": ["*.ts"]
+  "include": ["*.ts", "runners/**/*.ts", "tests/**/*.ts", "site/**/*.ts"]
 }

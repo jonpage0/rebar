@@ -289,13 +289,25 @@ describe("OpenCode server & TUI plugins end-to-end", () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  test("pins configured Code Mode tools without overriding explicit codemode: false", async () => {
-    const mock = createMockServerContext(tmpDir);
-    await serverPlugin.setup(mock.context);
+  test("pins all 10 lean Code Mode tools by default without overriding explicit codemode: false, and allows unpinning", async () => {
+    // 1. Default config pins all 10 Rebar tools while respecting explicit codemode: false.
+    const defaultMock = createMockServerContext(tmpDir);
+    await serverPlugin.setup(defaultMock.context);
+    expect(defaultMock.tools.get("rebar_lsp").options.codemode).toEqual({ pinned: true });
+    expect(defaultMock.tools.get("rebar_lsp_rename").options.codemode).toEqual({ pinned: true });
+    expect(defaultMock.tools.get("rebar_eval").options.codemode).toBe(false);
 
-    expect(mock.tools.get("rebar_lsp").options.codemode).toEqual({ pinned: true });
-    expect(mock.tools.get("rebar_lsp_rename").options.codemode).toEqual({ pinned: true });
-    expect(mock.tools.get("rebar_eval").options.codemode).toBe(false);
+    // 2. Explicit empty pin_tools leaves Rebar tools unpinned (lazy).
+    fs.writeFileSync(
+      process.env.REBAR_CONFIG_PATH!,
+      JSON.stringify({ opencode: { codemode: { pin_tools: [] } } }),
+    );
+    const unpinnedMock = createMockServerContext(tmpDir);
+    await serverPlugin.setup(unpinnedMock.context);
+
+    expect(unpinnedMock.tools.get("rebar_lsp").options.codemode).toBe(true);
+    expect(unpinnedMock.tools.get("rebar_lsp_rename").options.codemode).toBe(true);
+    expect(unpinnedMock.tools.get("rebar_eval").options.codemode).toBe(false);
   });
 
   test("auto-injects LSP diagnostics after edit/write/patch, retries stale workspace, and respects config toggle", async () => {
@@ -414,13 +426,22 @@ describe("OpenCode server & TUI plugins end-to-end", () => {
     for (const hook of mock.toolHooks["execute.before"]) await hook(blockEvent);
   });
 
-  test("preserves active Rebar workspace handle across session context and compaction hooks", async () => {
+  test("never registers a per-turn context hook, and preserves active Rebar workspace handle across compaction only when opted in", async () => {
+    // Default config does not inject on context or compaction.
+    const defaultMock = createMockServerContext(tmpDir);
+    await serverPlugin.setup(defaultMock.context);
+    expect(defaultMock.sessionHooks.context.length).toBe(0);
+    const defaultCompactionEvent = { sessionID: "ses_default", system: [] as Array<any> };
+    for (const hook of defaultMock.sessionHooks.compaction) await hook(defaultCompactionEvent);
+    expect(defaultCompactionEvent.system.length).toBe(0);
+
     fs.writeFileSync(
       process.env.REBAR_CONFIG_PATH!,
       JSON.stringify({ opencode: { session_context: { enabled: true, preserve_workspace_handle: true, inject_lsp_status: false } } }),
     );
     const mock = createMockServerContext(tmpDir);
     await serverPlugin.setup(mock.context);
+    expect(mock.sessionHooks.context.length).toBe(0);
 
     for (const hook of mock.toolHooks["execute.after"]) {
       await hook({

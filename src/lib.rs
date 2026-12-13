@@ -12,4 +12,5 @@ pub mod mcp;
 pub mod results;
 pub mod stats;
 pub mod types;
+pub mod update;
 pub mod workspace;

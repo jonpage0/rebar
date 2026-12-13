@@ -5,14 +5,18 @@
 // CommonJS and ES Module contexts on Bun 1.4+ and Node 20+.
 
 (async () => {
-  const [vm, util, mod, path, fs] = await Promise.all([
+  const [vm, util, mod, path, fs, url] = await Promise.all([
     import('node:vm'),
     import('node:util'),
     import('node:module'),
     import('node:path'),
     import('node:fs'),
+    import('node:url'),
   ]);
   const readFileSyncFn = fs.readFileSync || (fs.default && fs.default.readFileSync);
+  const existsSyncFn = fs.existsSync || (fs.default && fs.default.existsSync);
+  const pathToFileURLFn = url.pathToFileURL || (url.default && url.default.pathToFileURL);
+  const isBuiltinFn = mod.isBuiltin || (mod.default && mod.default.isBuiltin);
 
   const rawStdoutWrite = process.stdout.write.bind(process.stdout);
   const rawStderrWrite = process.stderr.write.bind(process.stderr);
@@ -218,6 +222,168 @@
   function cellRequire(specifier) {
     const req = createRequireFn(path.join(process.cwd(), '__eval__.cjs'));
     return req(specifier);
+  }
+
+  function resolveExportTarget(entry, conditions) {
+    if (typeof entry === 'string') return entry;
+    if (Array.isArray(entry)) {
+      for (const item of entry) {
+        const hit = resolveExportTarget(item, conditions);
+        if (hit) return hit;
+      }
+      return null;
+    }
+    if (entry && typeof entry === 'object') {
+      for (const cond of conditions) {
+        if (Object.prototype.hasOwnProperty.call(entry, cond)) {
+          const hit = resolveExportTarget(entry[cond], conditions);
+          if (hit) return hit;
+        }
+      }
+    }
+    return null;
+  }
+
+  function resolveEsmPackageFromCwd(specifier, cwd) {
+    const parts = specifier.split('/');
+    let pkgName;
+    let subpath;
+    if (specifier.startsWith('@')) {
+      if (parts.length < 2) return null;
+      pkgName = `${parts[0]}/${parts[1]}`;
+      subpath = parts.length > 2 ? `./${parts.slice(2).join('/')}` : '.';
+    } else {
+      pkgName = parts[0];
+      subpath = parts.length > 1 ? `./${parts.slice(1).join('/')}` : '.';
+    }
+
+    let dir = path.resolve(cwd);
+    for (;;) {
+      const pkgDir = path.join(dir, 'node_modules', pkgName);
+      const pkgJsonPath = path.join(pkgDir, 'package.json');
+      if (existsSyncFn(pkgJsonPath)) {
+        let pkg;
+        try {
+          pkg = JSON.parse(readFileSyncFn(pkgJsonPath, 'utf8'));
+        } catch {
+          return null;
+        }
+        const conditions = ['import', 'node', 'default'];
+        let rel = null;
+        if (pkg.exports !== undefined && pkg.exports !== null) {
+          if (typeof pkg.exports === 'string' || Array.isArray(pkg.exports)) {
+            if (subpath === '.') rel = resolveExportTarget(pkg.exports, conditions);
+          } else if (typeof pkg.exports === 'object') {
+            const keys = Object.keys(pkg.exports);
+            const hasSubpaths = keys.some((k) => k.startsWith('.'));
+            if (!hasSubpaths) {
+              if (subpath === '.') rel = resolveExportTarget(pkg.exports, conditions);
+            } else if (Object.prototype.hasOwnProperty.call(pkg.exports, subpath)) {
+              rel = resolveExportTarget(pkg.exports[subpath], conditions);
+            } else {
+              // Wildcard subpath export (e.g. "./*": "./dist/esm/*.js")
+              for (const k of keys) {
+                const starIdx = k.indexOf('*');
+                if (starIdx === -1) continue;
+                const pre = k.slice(0, starIdx);
+                const suf = k.slice(starIdx + 1);
+                if (subpath.startsWith(pre) && subpath.endsWith(suf) && subpath.length >= pre.length + suf.length) {
+                  const matched = subpath.slice(pre.length, subpath.length - suf.length);
+                  const target = resolveExportTarget(pkg.exports[k], conditions);
+                  if (target) {
+                    rel = target.replace(/\*/g, matched);
+                    break;
+                  }
+                }
+              }
+            }
+          }
+        } else if (subpath === '.') {
+          rel = pkg.module || pkg.main || 'index.js';
+        } else {
+          rel = subpath;
+        }
+        if (typeof rel === 'string') {
+          const candidate = path.resolve(pkgDir, rel);
+          if (existsSyncFn(candidate)) return candidate;
+        }
+        return null;
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+    return null;
+  }
+
+  function enhanceImportError(specifier, err) {
+    const raw = formatError(err);
+    const nmMatch = specifier.match(/(?:^|[\\/])node_modules[\\/]((?:@[^\\/]+[\\/])?[^\\/]+)/);
+    if (nmMatch && !raw.includes('import the package name directly')) {
+      const pkg = nmMatch[1].replace(/\\/g, '/');
+      const hint = `Hint: import the package name directly (e.g. \`import ... from "${pkg}"\`) instead of an internal node_modules path.`;
+      const wrapped = new Error(`${raw}\n${hint}`);
+      wrapped.stack = `${raw}\n${hint}`;
+      return wrapped;
+    }
+    return err;
+  }
+
+  async function cellImport(specifier, attributes) {
+    if (typeof specifier !== 'string' || specifier.length === 0) {
+      throw makeVmTypeError('import specifier must be a non-empty string');
+    }
+    const importOpts = attributes ? { with: attributes } : undefined;
+    try {
+      if (specifier.startsWith('node:') || (typeof isBuiltinFn === 'function' && isBuiltinFn(specifier))) {
+        return await import(specifier);
+      }
+      if (specifier.startsWith('file://') || specifier.startsWith('data:')) {
+        return importOpts ? await import(specifier, importOpts) : await import(specifier);
+      }
+      if (
+        specifier.startsWith('./') ||
+        specifier.startsWith('../') ||
+        specifier === '.' ||
+        specifier === '..'
+      ) {
+        const resolved = path.resolve(process.cwd(), specifier);
+        const href = pathToFileURLFn(resolved).href;
+        return importOpts ? await import(href, importOpts) : await import(href);
+      }
+      if (path.isAbsolute(specifier)) {
+        const href = pathToFileURLFn(specifier).href;
+        return importOpts ? await import(href, importOpts) : await import(href);
+      }
+
+      // Bare package specifier: resolve relative to the active workspace cwd on both Bun and Node.
+      if (typeof globalThis.Bun !== 'undefined' && typeof globalThis.Bun.resolveSync === 'function') {
+        try {
+          const resolved = globalThis.Bun.resolveSync(specifier, process.cwd());
+          const href = resolved.startsWith('file://') ? resolved : pathToFileURLFn(resolved).href;
+          return importOpts ? await import(href, importOpts) : await import(href);
+        } catch {
+          // Fall through to CJS / package.json ESM resolution.
+        }
+      }
+
+      const esmResolved = resolveEsmPackageFromCwd(specifier, process.cwd());
+      if (esmResolved) {
+        const href = pathToFileURLFn(esmResolved).href;
+        return importOpts ? await import(href, importOpts) : await import(href);
+      }
+
+      try {
+        const req = createRequireFn(path.join(process.cwd(), '__eval__.cjs'));
+        const resolved = req.resolve(specifier);
+        const href = pathToFileURLFn(resolved).href;
+        return importOpts ? await import(href, importOpts) : await import(href);
+      } catch {
+        return importOpts ? await import(specifier, importOpts) : await import(specifier);
+      }
+    } catch (err) {
+      throw enhanceImportError(specifier, err);
+    }
   }
 
   let makeVmToolResult = (text, isError) => ({ text, isError });
@@ -501,6 +667,12 @@
   }
 
   const vmContext = vm.createContext(sandbox);
+  Object.defineProperty(vmContext, '__rebarImport', {
+    value: cellImport,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
   vm.runInContext('globalThis.global = globalThis; globalThis.self = globalThis;', vmContext);
   makeVmToolResult = vm.runInContext(
     '(function(text, isError) { return { text: text, isError: isError }; })',
@@ -983,6 +1155,48 @@
         }
       }
 
+      // Static ESM import declaration:
+      //   import "mod" [with/assert { ... }];
+      //   import [type] <bindings> from "mod" [with/assert { ... }];
+      if (first.type === 'ident' && first.value === 'import') {
+        const next = tokens[startIdx + 1];
+        if (next && !(next.type === 'punct' && (next.value === '(' || next.value === '.'))) {
+          let j = startIdx + 1;
+          if (next.type === 'string') {
+            j = startIdx + 2;
+          } else {
+            let depth = 0;
+            while (j < tokens.length) {
+              const t = tokens[j];
+              if (depth === 0 && t.type === 'ident' && t.value === 'from') {
+                j++;
+                if (j < tokens.length && tokens[j].type === 'string') j++;
+                break;
+              }
+              if (depth === 0 && t.type === 'punct' && t.value === ';') {
+                return j + 1;
+              }
+              if (isOpenToken(t)) depth++;
+              else if (isCloseToken(t)) depth = Math.max(0, depth - 1);
+              j++;
+            }
+          }
+          if (
+            j + 1 < tokens.length &&
+            tokens[j].type === 'ident' &&
+            (tokens[j].value === 'with' || tokens[j].value === 'assert') &&
+            tokens[j + 1].type === 'punct' &&
+            tokens[j + 1].value === '{'
+          ) {
+            j = skipBalanced(tokens, j + 1);
+          }
+          if (j < tokens.length && tokens[j].type === 'punct' && tokens[j].value === ';') {
+            j++;
+          }
+          return j;
+        }
+      }
+
       // Labeled statement: ident : stmt
       if (
         first.type === 'ident' &&
@@ -1255,6 +1469,191 @@
     }
   }
 
+  function decodeJsStringLiteral(raw) {
+    if (!raw || raw.length < 2) return null;
+    const quote = raw[0];
+    if (quote !== '"' && quote !== "'") return null;
+    try {
+      // Safe literal decode (no arbitrary code execution; token came from string lexer).
+      return new vm.Script(`(${raw})`).runInNewContext({});
+    } catch {
+      return null;
+    }
+  }
+
+  // Rewrite a top-level static ESM `import` declaration into an `await __rebarImport(...)`
+  // statement that persists all imported bindings onto `globalThis` across eval cells.
+  function rewriteStaticImportStatement(tokens, stmt, code) {
+    const first = tokens[stmt.startIdx];
+    if (first.type !== 'ident' || first.value !== 'import') return null;
+    const second = tokens[stmt.startIdx + 1];
+    if (!second || (second.type === 'punct' && (second.value === '(' || second.value === '.'))) {
+      return null;
+    }
+
+    let endIdx = stmt.endIdx;
+    if (endIdx > stmt.startIdx && tokens[endIdx - 1].type === 'punct' && tokens[endIdx - 1].value === ';') {
+      endIdx--;
+    }
+
+    let i = stmt.startIdx + 1;
+    if (i >= endIdx) return null;
+
+    // Optional trailing import attributes: `with { ... }` or `assert { ... }`
+    let attrSrc = null;
+    const parseTrailingAttributes = (pos) => {
+      if (
+        pos + 1 < endIdx &&
+        tokens[pos].type === 'ident' &&
+        (tokens[pos].value === 'with' || tokens[pos].value === 'assert') &&
+        tokens[pos + 1].type === 'punct' &&
+        tokens[pos + 1].value === '{'
+      ) {
+        const attrEnd = skipBalanced(tokens, pos + 1);
+        if (attrEnd === endIdx) {
+          attrSrc = code.slice(tokens[pos + 1].start, tokens[attrEnd - 1].end);
+          return attrEnd;
+        }
+      }
+      return pos;
+    };
+
+    // 1. Side-effect import: `import "mod"`
+    if (tokens[i].type === 'string') {
+      const specSrc = tokens[i].value;
+      const after = parseTrailingAttributes(i + 1);
+      if (after !== endIdx) return null;
+      return attrSrc
+        ? `await __rebarImport(${specSrc}, ${attrSrc});`
+        : `await __rebarImport(${specSrc});`;
+    }
+
+    // Ignore TypeScript type-only imports: `import type Foo from "m"`, `import type { A } from "m"`, `import type * as N from "m"`.
+    // Keep valid JS `import type from "m"` intact.
+    if (tokens[i].type === 'ident' && tokens[i].value === 'type') {
+      const afterType = tokens[i + 1];
+      const isTypeOnly =
+        afterType &&
+        ((afterType.type === 'punct' && (afterType.value === '{' || afterType.value === '*')) ||
+          (afterType.type === 'ident' &&
+            afterType.value !== 'from' &&
+            i + 2 < endIdx &&
+            tokens[i + 2].type === 'ident' &&
+            tokens[i + 2].value === 'from'));
+      if (isTypeOnly) {
+        return '/* type-only import ignored */';
+      }
+    }
+
+    let defaultBinding = null;
+    let namespaceBinding = null;
+    const namedBindings = []; // { exportName, localName }
+
+    // Optional default import identifier
+    if (tokens[i].type === 'ident' && tokens[i].value !== 'from') {
+      defaultBinding = tokens[i].value;
+      i++;
+      if (i < endIdx && tokens[i].type === 'punct' && tokens[i].value === ',') {
+        i++;
+      }
+    }
+
+    // Optional namespace (`* as ns`) or named (`{ a, b as c }`) clause
+    if (i < endIdx && tokens[i].type === 'punct' && tokens[i].value === '*') {
+      if (
+        i + 2 < endIdx &&
+        tokens[i + 1].type === 'ident' &&
+        tokens[i + 1].value === 'as' &&
+        tokens[i + 2].type === 'ident'
+      ) {
+        namespaceBinding = tokens[i + 2].value;
+        i += 3;
+      } else {
+        return null;
+      }
+    } else if (i < endIdx && tokens[i].type === 'punct' && tokens[i].value === '{') {
+      i++;
+      while (i < endIdx) {
+        if (tokens[i].type === 'punct' && tokens[i].value === '}') {
+          i++;
+          break;
+        }
+        if (tokens[i].type === 'punct' && tokens[i].value === ',') {
+          i++;
+          continue;
+        }
+        // Skip inline TS `type Foo` / `type Foo as Bar` inside `{ ... }`, while keeping `{ type }` and `{ type as t }`.
+        if (
+          tokens[i].type === 'ident' &&
+          tokens[i].value === 'type' &&
+          i + 1 < endIdx &&
+          (tokens[i + 1].type === 'ident' || tokens[i + 1].type === 'string') &&
+          tokens[i + 1].value !== 'as'
+        ) {
+          i += 2;
+          if (
+            i + 1 < endIdx &&
+            tokens[i].type === 'ident' &&
+            tokens[i].value === 'as' &&
+            tokens[i + 1].type === 'ident'
+          ) {
+            i += 2;
+          }
+          continue;
+        }
+        let exportName;
+        if (tokens[i].type === 'ident') {
+          exportName = tokens[i].value;
+          i++;
+        } else if (tokens[i].type === 'string') {
+          exportName = decodeJsStringLiteral(tokens[i].value);
+          if (exportName === null) return null;
+          i++;
+        } else {
+          return null;
+        }
+        let localName = exportName;
+        if (
+          i + 1 < endIdx &&
+          tokens[i].type === 'ident' &&
+          tokens[i].value === 'as' &&
+          tokens[i + 1].type === 'ident'
+        ) {
+          localName = tokens[i + 1].value;
+          i += 2;
+        }
+        namedBindings.push({ exportName, localName });
+      }
+    }
+
+    if (
+      i + 1 >= endIdx ||
+      tokens[i].type !== 'ident' ||
+      tokens[i].value !== 'from' ||
+      tokens[i + 1].type !== 'string'
+    ) {
+      return null;
+    }
+    const specSrc = tokens[i + 1].value;
+    const after = parseTrailingAttributes(i + 2);
+    if (after !== endIdx) return null;
+
+    const loadExpr = attrSrc
+      ? `await __rebarImport(${specSrc}, ${attrSrc})`
+      : `await __rebarImport(${specSrc})`;
+    const assigns = [];
+    if (defaultBinding) {
+      assigns.push(`globalThis.${defaultBinding} = __rebar_m.default;`);
+    }
+    if (namespaceBinding) {
+      assigns.push(`globalThis.${namespaceBinding} = __rebar_m;`);
+    }
+    for (const { exportName, localName } of namedBindings) {
+      assigns.push(`globalThis.${localName} = __rebar_m[${JSON.stringify(exportName)}];`);
+    }
+    return `{\nconst __rebar_m = ${loadExpr};\n${assigns.join(' ')}\n}`;
+  }
+
   function rewriteCell(code) {
     const tokens = tokenize(code);
     if (tokens.length === 0) return null;
@@ -1281,6 +1680,13 @@
       const firstTok = tokens[stmt.startIdx];
       const lastTok = tokens[stmt.endIdx - 1];
       const stmtSrc = code.slice(firstTok.start, lastTok.end);
+
+      // 0. Top-level static ESM `import` declaration -> dynamic __rebarImport + persist onto globalThis
+      const rewrittenImport = rewriteStaticImportStatement(tokens, stmt, code);
+      if (rewrittenImport !== null) {
+        body.push(rewrittenImport);
+        continue;
+      }
 
       // 1. Top-level function declaration -> hoist onto globalThis
       const fnName = getFunctionDeclName(tokens, stmt);
@@ -1408,7 +1814,16 @@
       sendFrame(done);
     } catch (err) {
       if (shuttingDown) return;
-      sendFrame({ type: 'done', id: evalId, ok: false, error: formatError(err) });
+      let errText = formatError(err);
+      if (
+        errText.includes('SyntaxError') &&
+        /\bimport\b/.test(typeof code === 'string' ? code : '') &&
+        !errText.includes('await import(')
+      ) {
+        errText +=
+          '\nHint: static `import` declarations are only supported at top level; use `await import(...)` inside functions or blocks.';
+      }
+      sendFrame({ type: 'done', id: evalId, ok: false, error: errText });
     } finally {
       cancelToolsForEval(evalId, 'Cell finished or interrupted');
       activeInterrupt = null;

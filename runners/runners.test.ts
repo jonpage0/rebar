@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { copyFile, mkdtemp, realpath, rm, unlink, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, realpath, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -1298,6 +1298,87 @@ print(r1.id, r2.id, r3.id, r4.id);
         ]);
         expect(res.stdout).toBe('res_1 res_1 latest latest\n');
       });
+    });
+
+    test('supports top-level static ESM imports (builtins, relative, cwd node_modules ESM-only, multiline, TS type-only) and actionable error hints', async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'rebar-js-esm-'));
+      try {
+        await writeFile(
+          join(dir, 'helper.mjs'),
+          'export default "def-val";\nexport const alpha = 10;\nexport const beta = (x) => x * 2;\n',
+        );
+        await writeFile(
+          join(dir, 'side.mjs'),
+          'globalThis.__sideEffectRan = (globalThis.__sideEffectRan || 0) + 1;\n',
+        );
+        const esmPkgDir = join(dir, 'node_modules', 'esm-only-pkg');
+        await mkdir(esmPkgDir, { recursive: true });
+        await writeFile(
+          join(esmPkgDir, 'package.json'),
+          JSON.stringify({
+            name: 'esm-only-pkg',
+            type: 'module',
+            exports: {
+              '.': { import: './index.mjs' },
+              './sub': { import: './sub.mjs' },
+            },
+          }),
+        );
+        await writeFile(join(esmPkgDir, 'index.mjs'), 'export const magic = 42;\n');
+        await writeFile(join(esmPkgDir, 'sub.mjs'), 'export const subVal = "sub-ok";\n');
+
+        await withWorker(command, [JS_RUNNER], async (client) => {
+          // 1. Built-ins, relative default+named+multiline, TS type-only, side-effect, and cwd ESM-only package
+          const r1 = await client.eval(
+            `
+import pathDef, { join as pathJoin } from "node:path";
+import * as osNs from "node:os";
+import type { Ignored } from "esm-only-pkg";
+import helperDef, {
+  type AlsoIgnored,
+  alpha,
+  beta as dbl,
+} from "./helper.mjs";
+import { magic } from "esm-only-pkg";
+import { subVal } from "esm-only-pkg/sub";
+import "./side.mjs";
+print(pathJoin("a", "b"), typeof pathDef.join, typeof osNs.platform, helperDef, alpha, dbl(7), magic, subVal);
+`,
+            { cwd: dir },
+          );
+          expect(r1.ok).toBe(true);
+          expect(r1.stdout).toBe('a/b function function def-val 10 14 42 sub-ok\n');
+
+          // 2. Imported bindings persist into subsequent cells & dynamic import() still works
+          const r2 = await client.eval(
+            `
+const dyn = await import("node:path");
+print(helperDef, dbl(magic), dyn.basename("/x/y.ts"));
+`,
+            { cwd: dir },
+          );
+          expect(r2.ok).toBe(true);
+          expect(r2.stdout).toBe('def-val 84 y.ts\n');
+
+          // 3. Guessed internal node_modules path gives an actionable package-name hint
+          const badNm = await client.eval(
+            `import { magic as m } from "${join(dir, 'node_modules', 'esm-only-pkg', 'dist', 'missing.js').replace(/\\/g, '/')}";`,
+            { cwd: dir },
+          );
+          expect(badNm.ok).toBe(false);
+          expect(badNm.error).toContain('import ... from "esm-only-pkg"');
+
+          // 4. Nested static import gives top-level vs await import() hint
+          const nested = await client.eval(
+            `function f() { import x from "node:path"; return x; }`,
+            { cwd: dir },
+          );
+          expect(nested.ok).toBe(false);
+          expect(nested.error).toContain('await import(...)');
+        });
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
     });
   });
 }

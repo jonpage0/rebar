@@ -358,10 +358,21 @@ chmod 0755 "$staged_bin"
 mv -f -- "$staged_bin" "${bin_dir}/rebar"
 log "installed ${bin_dir}/rebar (${tag})"
 
+warn_if_not_in_path() {
+  case ":${PATH:-}:" in
+    *":${bin_dir}:"*) ;;
+    *)
+      log "note: ${bin_dir} is not on your PATH; add it (e.g. export PATH=\"${bin_dir}:\$PATH\") to run \`rebar\` directly"
+      ;;
+  esac
+}
+
 if [ "$binary_only" -eq 1 ]; then
   "${bin_dir}/rebar" --version
+  warn_if_not_in_path
   exit 0
 fi
 
 log "configuring detected coding-agent harnesses (\`${bin_dir}/rebar install\`)"
-exec "${bin_dir}/rebar" install "$@"
+"${bin_dir}/rebar" install "$@"
+warn_if_not_in_path

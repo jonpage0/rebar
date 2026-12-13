@@ -476,12 +476,77 @@ struct ParsedPathSelector {
     mode: ReadMode,
 }
 
+fn looks_like_single_range_token(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+'))
+        && seg.bytes().any(|b| b.is_ascii_digit())
+}
+
 fn looks_like_range_segment(seg: &str) -> bool {
     !seg.is_empty()
         && seg
             .bytes()
             .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b','))
         && seg.bytes().any(|b| b.is_ascii_digit())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InlineRangeMode {
+    Full,
+    Raw,
+    Outline,
+}
+
+fn strip_inline_range_mode(part: &str) -> (&str, Option<InlineRangeMode>) {
+    if let Some((head, tail)) = part.rsplit_once(':') {
+        if tail.eq_ignore_ascii_case("full") {
+            return (head, Some(InlineRangeMode::Full));
+        }
+        if tail.eq_ignore_ascii_case("raw") {
+            return (head, Some(InlineRangeMode::Raw));
+        }
+        if tail.eq_ignore_ascii_case("outline") {
+            return (head, Some(InlineRangeMode::Outline));
+        }
+    }
+    (part, None)
+}
+
+/// Detect a multi-range selector whose individual comma-separated ranges carry inline
+/// `:full`, `:raw`, or `:outline` modifiers (e.g. `file.ts:10-20:full,30-40` or
+/// `file.ts:10-20:full,30-40:full` after peeling a trailing `:full`).
+fn split_multi_range_with_inline_modes(base: &str) -> Option<(&str, &str)> {
+    if !base.contains(',') {
+        return None;
+    }
+    let bytes = base.as_bytes();
+    for (colon_idx, _) in base.rmatch_indices(':') {
+        if colon_idx == 0 {
+            continue;
+        }
+        // Avoid peeling a Windows drive prefix like `C:` at index 1.
+        if colon_idx == 1 && bytes[0].is_ascii_alphabetic() {
+            continue;
+        }
+        let suffix = &base[colon_idx + 1..];
+        if !suffix.contains(',') || !suffix.contains(':') {
+            continue;
+        }
+        let mut saw_inline_mode = false;
+        let all_ranges = suffix.split(',').all(|part| {
+            let (range_part, mode) = strip_inline_range_mode(part);
+            if mode.is_some() {
+                saw_inline_mode = true;
+            }
+            looks_like_single_range_token(range_part)
+        });
+        if saw_inline_mode && all_ranges {
+            return Some((&base[..colon_idx], suffix));
+        }
+    }
+    None
 }
 
 fn strip_prefix_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
@@ -497,7 +562,7 @@ fn strip_prefix_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
 fn parse_outline_budget(val_str: &str, context: &str) -> RebarResult<usize> {
     if val_str.is_empty() || !val_str.bytes().all(|b| b.is_ascii_digit()) {
         return Err(RebarError::InvalidInput(format!(
-            "Invalid outline budget '{val_str}' in ':{context}': expected a positive integer >= {MIN_OUTLINE_BUDGET_BYTES}."
+            "Invalid outline budget '{val_str}' in ':{context}': expected a byte count >= {MIN_OUTLINE_BUDGET_BYTES} (e.g. ':outline:budget=4000')."
         )));
     }
     let val = val_str.parse::<usize>().map_err(|_| {
@@ -505,7 +570,7 @@ fn parse_outline_budget(val_str: &str, context: &str) -> RebarResult<usize> {
     })?;
     if val < MIN_OUTLINE_BUDGET_BYTES {
         return Err(RebarError::InvalidInput(format!(
-            "Outline budget must be >= {MIN_OUTLINE_BUDGET_BYTES} bytes (got {val} in ':{context}')."
+            "Outline budget is in bytes (not lines) and must be >= {MIN_OUTLINE_BUDGET_BYTES} bytes (got {val} in ':{context}'). Omit ':budget=' for the default outline, or pass a byte budget like ':outline:budget=4000'."
         )));
     }
     Ok(val)
@@ -525,40 +590,62 @@ fn format_selector_ranges(ranges: &[(usize, usize)]) -> String {
         .join(",")
 }
 
-fn parse_range_list(seg: &str) -> RebarResult<Vec<RangeSpec>> {
-    let mut specs = Vec::new();
-    for part in seg.split(',') {
-        if part.is_empty() {
-            return Err(RebarError::InvalidInput(format!(
-                "Invalid empty range component in selector ':{seg}'."
-            )));
-        }
-        if let Some(tail_str) = part.strip_prefix('-') {
-            let n = parse_positive_usize(tail_str, part)?;
-            specs.push(RangeSpec::Tail(n));
-        } else if let Some((start_str, count_str)) = part.split_once('+') {
-            let start = parse_positive_usize(start_str, part)?;
-            let count = parse_positive_usize(count_str, part)?;
-            specs.push(RangeSpec::Count(start, count));
-        } else if let Some((start_str, end_str)) = part.split_once('-') {
-            let start = parse_positive_usize(start_str, part)?;
-            if end_str.is_empty() {
-                specs.push(RangeSpec::FromEof(start));
-            } else {
-                let end = parse_positive_usize(end_str, part)?;
-                if end < start {
-                    return Err(RebarError::InvalidInput(format!(
-                        "Invalid line range '{part}': end line {end} is less than start line {start}."
-                    )));
-                }
-                specs.push(RangeSpec::Inclusive(start, end));
-            }
-        } else {
-            let line = parse_positive_usize(part, part)?;
-            specs.push(RangeSpec::Single(line));
-        }
+fn parse_single_range_spec(part: &str, seg: &str) -> RebarResult<RangeSpec> {
+    if part.is_empty() {
+        return Err(RebarError::InvalidInput(format!(
+            "Invalid empty range component in selector ':{seg}'."
+        )));
     }
-    Ok(specs)
+    if let Some(tail_str) = part.strip_prefix('-') {
+        let n = parse_positive_usize(tail_str, part)?;
+        Ok(RangeSpec::Tail(n))
+    } else if let Some((start_str, count_str)) = part.split_once('+') {
+        let start = parse_positive_usize(start_str, part)?;
+        let count = parse_positive_usize(count_str, part)?;
+        Ok(RangeSpec::Count(start, count))
+    } else if let Some((start_str, end_str)) = part.split_once('-') {
+        let start = parse_positive_usize(start_str, part)?;
+        if end_str.is_empty() {
+            Ok(RangeSpec::FromEof(start))
+        } else {
+            let end = parse_positive_usize(end_str, part)?;
+            if end < start {
+                return Err(RebarError::InvalidInput(format!(
+                    "Invalid line range '{part}': end line {end} is less than start line {start}."
+                )));
+            }
+            Ok(RangeSpec::Inclusive(start, end))
+        }
+    } else {
+        let line = parse_positive_usize(part, part)?;
+        Ok(RangeSpec::Single(line))
+    }
+}
+
+fn parse_range_list(seg: &str) -> RebarResult<Vec<RangeSpec>> {
+    seg.split(',')
+        .map(|part| parse_single_range_spec(part, seg))
+        .collect()
+}
+
+fn parse_range_list_with_inline_modes(
+    seg: &str,
+) -> RebarResult<(Vec<RangeSpec>, bool, bool, bool)> {
+    let mut specs = Vec::new();
+    let mut inline_full = false;
+    let mut inline_raw = false;
+    let mut inline_outline = false;
+    for part in seg.split(',') {
+        let (range_part, mode) = strip_inline_range_mode(part);
+        match mode {
+            Some(InlineRangeMode::Full) => inline_full = true,
+            Some(InlineRangeMode::Raw) => inline_raw = true,
+            Some(InlineRangeMode::Outline) => inline_outline = true,
+            None => {}
+        }
+        specs.push(parse_single_range_spec(range_part, seg)?);
+    }
+    Ok((specs, inline_full, inline_raw, inline_outline))
 }
 
 fn parse_positive_usize(token: &str, context: &str) -> RebarResult<usize> {
@@ -653,6 +740,18 @@ fn parse_path_selector(cwd: &Path, spec: &str) -> RebarResult<ParsedPathSelector
         } else if ranges.is_none() && looks_like_range_segment(suffix) {
             ranges = Some(parse_range_list(suffix)?);
             base = prefix;
+        } else if ranges.is_none() {
+            if let Some((range_prefix, range_seg)) = split_multi_range_with_inline_modes(base) {
+                let (parsed, inline_full, inline_raw, inline_outline) =
+                    parse_range_list_with_inline_modes(range_seg)?;
+                ranges = Some(parsed);
+                has_full |= inline_full;
+                has_raw |= inline_raw;
+                has_outline |= inline_outline;
+                base = range_prefix;
+            } else {
+                break;
+            }
         } else {
             break;
         }
@@ -731,6 +830,8 @@ pub(crate) fn extract_read_selector_path(spec: &str) -> String {
             || looks_like_range_segment(suffix)
         {
             base = prefix;
+        } else if let Some((range_prefix, _)) = split_multi_range_with_inline_modes(base) {
+            base = range_prefix;
         } else {
             break;
         }
@@ -7219,5 +7320,119 @@ mod tests {
         assert!(out3.contains("2|const line2 = 2;"), "{out3}");
         assert!(out3.contains("7|const line9 = 9;"), "{out3}");
         assert!(out3.contains("8:const last = 10;"), "{out3}");
+    }
+
+    #[tokio::test]
+    async fn snapshot_read_supports_inline_mode_in_multirange_selectors_and_clarifies_outline_budget_units(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("big.ts");
+        let body = (1..=20)
+            .map(|i| format!("export const v{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        tokio::fs::write(&file, &body).await.unwrap();
+
+        let store = EditStore::new();
+        // Prime dedup cache by reading lines 1-20 once.
+        let _ = read_ok(dir.path(), &store, "big.ts").await;
+
+        // Per-range `:full` placement in comma-separated multi-range selectors works without FileNotFound.
+        let r1 = read_ok(dir.path(), &store, "big.ts:2-3:full,18-19:full").await;
+        assert!(r1.contains("2:export const v2 = 2;"), "{r1}");
+        assert!(r1.contains("19:export const v19 = 19;"), "{r1}");
+
+        let r2 = read_ok(dir.path(), &store, "big.ts:4-5:full,16-17").await;
+        assert!(r2.contains("4:export const v4 = 4;"), "{r2}");
+        assert!(r2.contains("17:export const v17 = 17;"), "{r2}");
+
+        let r3 = read_ok(dir.path(), &store, "big.ts:2-3:raw,18-19:raw").await;
+        assert!(!r3.starts_with("[big.ts#"), "{r3}");
+        assert!(r3.contains("export const v2 = 2;"), "{r3}");
+        assert!(r3.contains("export const v19 = 19;"), "{r3}");
+
+        // Conflicting inline modes and duplicate standalone `:full` are still rejected cleanly.
+        let conflict = run_read(
+            dir.path(),
+            &store,
+            ReadArgs {
+                path: "big.ts:2-3:full,18-19:raw".to_string(),
+                offset: None,
+                limit: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            conflict
+                .to_string()
+                .contains("Cannot combine :raw with :full"),
+            "{conflict}"
+        );
+
+        let outline_conflict = run_read(
+            dir.path(),
+            &store,
+            ReadArgs {
+                path: "big.ts:2-3:outline,18-19".to_string(),
+                offset: None,
+                limit: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            outline_conflict
+                .to_string()
+                .contains("Cannot combine :outline with explicit line range selectors"),
+            "{outline_conflict}"
+        );
+
+        let dup_full = run_read(
+            dir.path(),
+            &store,
+            ReadArgs {
+                path: "big.ts:full:full".to_string(),
+                offset: None,
+                limit: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            dup_full.to_string().contains("Duplicate :full"),
+            "{dup_full}"
+        );
+
+        // `extract_read_selector_path` strips inline-mode multi-range selectors for workspace inference.
+        assert_eq!(
+            extract_read_selector_path("apps/server/Orchestrator.ts:8855-8910:full,17335-17396"),
+            "apps/server/Orchestrator.ts"
+        );
+        assert_eq!(
+            extract_read_selector_path("C:\\repo\\file.ts:10-20:full,30-40:full"),
+            "C:\\repo\\file.ts"
+        );
+
+        // Small outline budget clarifies that budget is in bytes (not lines) with an example.
+        let small_budget = run_read(
+            dir.path(),
+            &store,
+            ReadArgs {
+                path: "big.ts:outline:budget=200".to_string(),
+                offset: None,
+                limit: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        let msg = small_budget.to_string();
+        assert!(msg.contains("bytes (not lines)"), "{msg}");
+        assert!(msg.contains(":outline:budget=4000"), "{msg}");
     }
 }

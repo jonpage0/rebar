@@ -81,14 +81,14 @@ export default {
               value: { action: "toggle", key: "opencode.guardrails.edit_replace_all" },
             },
             {
-              title: `${badge(oc.session_context.enabled)} Session Context & Compaction`,
-              description: "Master switch for session context injection",
+              title: `${badge(oc.session_context.enabled)} Compaction Context Injection`,
+              description: "Opt-in compaction hook (off by default; no per-turn injection)",
               category: "Session",
               value: { action: "toggle", key: "opencode.session_context.enabled" },
             },
             {
               title: `${badge(oc.session_context.preserve_workspace_handle)} Preserve Workspace Handle`,
-              description: "Keep active Rebar workspace handle across turns and compaction",
+              description: "Keep active Rebar workspace handle across compaction when enabled",
               category: "Session",
               value: {
                 action: "toggle",
@@ -97,15 +97,15 @@ export default {
             },
             {
               title: `${badge(oc.session_context.inject_lsp_status)} Inject Healthy LSP Summary`,
-              description: "Tell the model which LSP servers are healthy for this workspace",
+              description: "Include healthy LSP summary on compaction when enabled",
               category: "Session",
               value: { action: "toggle", key: "opencode.session_context.inject_lsp_status" },
             },
             {
-              title: `${badge(hasPins ? `${oc.codemode.pin_tools.length} pinned` : "none")} Code Mode Tool Pinning`,
+              title: `${badge(hasPins ? `${oc.codemode.pin_tools.length} pinned` : "lazy")} Code Mode Tool Pinning`,
               description: hasPins
-                ? "Clear pinned Rebar tools in Code Mode"
-                : "Restore default pinned Rebar tools in Code Mode",
+                ? "Unpin Rebar tools (switch to lazy/on-demand Code Mode)"
+                : "Pin all 10 lean Rebar tools into Code Mode",
               category: "Code Mode",
               value: {
                 action: "set",

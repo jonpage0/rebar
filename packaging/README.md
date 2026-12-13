@@ -1,20 +1,28 @@
+<p align="center">
+  <img src="assets/logo.svg" width="64" height="64" alt="Rebar logo" />
+</p>
+
 # Rebar Plugin
 
-Structural Rust reinforcement for AI coding agents — complementing native file read/edit tools with 10 eager local coding tools via the native `rebar` binary ([rebar.fm](https://rebar.fm)):
+LSP, AST, persistent eval, and transactional edits for AI coding agents — 10 lean eager local MCP tools + compact 4-line routing rules + bundled `rebar` skill backed by one native Rust binary ([rebar.fm](https://rebar.fm)).
 
-- **Workspace & undo:** `open_workspace`, `close_workspace`, `undo` (conflict-checked rollback of committed `tx_N` multi-file transactions without `git checkout`)
-- **Semantic LSP intelligence:** `lsp` (definitions, references, hover, symbols, diagnostics, and blast-radius `impact` trees with affected test files) and `lsp_rename`
-- **Structural AST search & rewrites:** `ast_grep`, `ast_edit`
-- **Snapshot-verified block edits:** `snapshot_read`, `block_edit` (pass `diagnostics: true` on `block_edit`, `ast_edit`, or `lsp_rename` for immediate post-edit LSP diagnostics)
-- **Persistent execution & result inspection:** `eval` (stateful Python and JavaScript kernels that can inspect full `res_N` datasets from large `ast_grep`/`lsp` queries via `await tool.result("res_N")` and `await tool.results()`)
+## Tools
 
-## Runtime & Launch
+- **Semantic LSP intelligence (`lsp`, `lsp_rename`):** Definitions, references, hover, symbols, diagnostics, blast-radius `impact` (with tree-sitter and git co-change fallback when no LSP is installed), and previewed cross-file renames with workspace coverage guards.
+- **Structural AST search & rewrites (`ast_grep`, `ast_edit`):** Syntax-aware pattern search and previewed rewrites ignoring comments and strings.
+- **Snapshot-verified block edits (`snapshot_read`, `block_edit`):** Folded `:outline` reads, stale-safe `[path#TAG]` snapshots, `sym:` declaration edits, cross-file cut-and-move, 2-line context echoes, and instant post-edit diagnostics (`diagnostics: true`).
+- **Transactional undo (`undo`):** Durable SHA-256 conflict-checked rollback of committed `tx_N` multi-file edits without `git checkout` (also available offline via `rebar undo`).
+- **Persistent kernels & workspace lifecycle (`eval`, `open_workspace`, `close_workspace`):** Stateful Python (`py`) and JavaScript/Bun (`js`) kernels with `tool.lsp` / `tool.ast_grep` / `tool.read` bridges and searchable `res_N` output handles.
 
-- **Offline platform ZIPs** bundle `bin/rebar` alongside `bin/launch.sh`, which immediately executes the bundled binary with zero network access on first launch.
-- **Universal packages** run `bin/launch.sh`, which checks for a bundled binary first, reuses `${PLUGIN_DATA}/bin/rebar-<version>` when cached, or downloads the platform release binary verified against `checksums.sha256`.
-- Local `python3` (3.9+) and `bun` or `node` are only required if you use the `eval` tool. Run `rebar doctor` to check available language servers, eval runtimes, and detected harnesses (Antigravity, Claude Code, Codex).
-- Run `rebar stats` (`--since 7d`, `--by-client`, `--json`, `--reset`) to inspect local tool usage, latencies, error rates, and unused tools. Set `REBAR_STATS=0` to disable local logging, or set `OTEL_EXPORTER_OTLP_ENDPOINT` to optionally emit OTLP/HTTP JSON trace spans to a collector.
+## Runtime & Verification
+
+- **Offline platform ZIPs** bundle native `bin/rebar` beside `bin/launch.sh` (zero network on first launch).
+- **Universal packages** verify and cache the matching release binary into `${PLUGIN_DATA}/bin/rebar-<version>` against pinned `checksums.sha256` (supporting `gh` CLI and `GH_TOKEN`/`GITHUB_TOKEN` for private releases).
+- Local `python3` (3.9+) and `bun` or `node` are only required for `eval`.
+- Run `rebar doctor` to verify language servers, eval runtimes, and detected Antigravity, Claude Code, Codex, and OpenCode profiles.
+- Run `rebar update` to upgrade to the latest SHA-256-verified release and refresh embedded plugins/rules.
+- Run `rebar stats` for local-only usage metrics (`REBAR_STATS=0` disables; `OTEL_EXPORTER_OTLP_ENDPOINT` optionally enables OTLP/HTTP JSON trace export).
 
 ## Security
 
-The MCP server runs as your OS user, and `eval` executes local code. Only enable this plugin for agents and workspaces you trust.
+Rebar runs locally as your OS user, and `eval` executes local code. Only enable this plugin for agents and workspaces you trust.

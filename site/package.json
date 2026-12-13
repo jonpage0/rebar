@@ -1,0 +1,13 @@
+{
+  "name": "rebar-fm",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "bun test",
+    "deploy": "cf deploy"
+  },
+  "devDependencies": {
+    "cf": "^1.0.0-rc.7",
+    "wrangler": "^4.170.0"
+  }
+}
