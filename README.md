@@ -36,6 +36,8 @@ Your harness keeps its own loop, permissions, and built-in file tools. Rebar rei
 
 ### One-command install (macOS & Linux)
 
+**Linux users on v0.5.1** — The published Linux binaries work on Ubuntu 24.04 (glibc 2.39). On Debian 12 (glibc 2.36) the ARM64 binary fails at startup and x64 prints a loader warning. On those systems use the Cargo build below with a current Rust toolchain and C/C++ build tools. Run `~/.cargo/bin/rebar install` after building.
+
 Downloads the latest matching prebuilt binary (`darwin-arm64`, `darwin-x64`, `linux-x64`, or `linux-arm64`) from GitHub Releases, verifies its SHA-256 against `checksums.sha256`, installs `~/.local/bin/rebar`, and configures every detected harness:
 
 ```sh
@@ -97,14 +99,14 @@ gh release download -R <owner>/rebar -p install.sh -O - | sh
 </details>
 
 <details>
-<summary>Build from source (Rust 1.85+)</summary>
+<summary>Build from source (Rust 1.90+ and a C/C++ toolchain)</summary>
 
 The compiled `rebar` binary embeds the Antigravity plugin bundle (`plugin.json`, eager `mcp_config.json`, `rules/AGENTS.md`, `skills/rebar/SKILL.md`, `assets/logo.svg`, `bin/launch.sh`) and the OpenCode plugin.
 
 ```sh
 git clone https://github.com/jonpage0/rebar.git
 cd rebar
-cargo build --release
+cargo build --release --locked
 ./target/release/rebar install --dry-run
 ./target/release/rebar install
 ```
@@ -113,7 +115,7 @@ Or install the binary directly via Cargo:
 
 ```sh
 cargo install --locked --git https://github.com/jonpage0/rebar --tag v0.5.1
-rebar install
+"$HOME/.cargo/bin/rebar" install
 ```
 
 Useful `rebar install` flags:
@@ -339,6 +341,8 @@ sh scripts/pack-plugin.sh --universal checksums.sha256
 Artifacts are written to `dist/` (`rebar-<version>-<target>.zip`, `rebar-<version>-universal.zip`, `marketplace.json`).
 
 ### Cut a release
+
+Run the **Release** workflow manually on the intended branch to build all four binaries and offline plugins without publishing. Linux builds run on native ARM64 and x64 runners in the Debian 12 Rust image. Each Linux binary must start in that environment before packaging. Download the resulting workflow artifacts for any additional platform checks.
 
 Pushing a new `v<version>` tag triggers `.github/workflows/release.yml`. It builds macOS and Linux binaries for arm64 and x64, creates the four offline plugin ZIPs and the universal ZIP, and publishes the assets with the installer, marketplace manifest and SHA-256 checksums.
 
