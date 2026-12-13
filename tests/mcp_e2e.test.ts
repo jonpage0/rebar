@@ -299,6 +299,29 @@ test('Live TypeScript LSP, AST grep, and eval tool bridges (lsp, ast_grep, snaps
   });
 }, 45_000);
 
+const hasIosSdk = process.platform === 'darwin' && !!Bun.which('sourcekit-lsp') &&
+  Bun.spawnSync(['xcrun', '--sdk', 'iphonesimulator', '--show-sdk-path']).exitCode === 0;
+
+test.skipIf(!hasIosSdk)('mixed iOS pod resolves Swift siblings and still reports real type errors', async () => {
+  await withServer(async ({ callRaw, cwd }) => {
+    const ios = join(cwd, 'ios');
+    await mkdir(ios);
+    await writeFile(join(ios, 'Sound.podspec'), "s.platform = :ios, '16.0'\ns.source_files = '*.{swift,m}'\n");
+    await writeFile(join(ios, 'Device.m'), '#import <Foundation/Foundation.h>\n');
+    await writeFile(join(ios, 'Tone.swift'), 'struct Tone { let pitch: Int }\n');
+    const file = join(ios, 'Mixer.swift');
+    const args = { workspace: cwd, action: 'diagnostics', file };
+    await writeFile(file, 'func pitch(_ tone: Tone) -> Int { tone.pitch }\n');
+    const valid = await callRaw('lsp', args);
+    expect(valid.structuredContent).toMatchObject({ state: 'partial', issues: 0, server: 'sourcekit-lsp' });
+    expect(extractText(valid)).toContain('iOS Simulator SDK fallback');
+    await writeFile(file, 'func pitch(_ tone: Tone) -> String { tone.pitch }\n');
+    const invalid = await callRaw('lsp', args);
+    expect(invalid.structuredContent).toMatchObject({ state: 'partial', issues: 1 });
+    expect(extractText(invalid)).toMatch(/Int.*String/);
+  });
+}, 60_000);
+
 test.skipIf(!Bun.which('sourcekit-lsp') || !Bun.which('swift'))('real SourceKit-LSP handles a cold Swift package, fixes, cross-file navigation, rename and undo', async () => {
   await withServer(async ({ call, cwd }) => {
     const module = join(cwd, 'Sources', 'Sound');

@@ -2284,6 +2284,39 @@ fn ios_deployment_target(root: &Path, sdk: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Only infer an entire directory when a literal CocoaPods pattern includes
+/// every Swift file in it. Never execute Ruby or widen a nested source set.
+fn podspec_includes_flat_swift(spec: &str) -> bool {
+    static SOURCE_FILES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?m)^[ \t]*\w+\.(?:ios\.)?source_files[ \t]*=[ \t]*(?:'([^'\r\n]*)'|"([^"\r\n]*)")[ \t]*(?:#[^\n]*)?\r?$"#,
+        )
+        .expect("valid source_files pattern")
+    });
+    SOURCE_FILES.captures_iter(spec).any(|caps| {
+        let (_, [pattern]) = caps.extract();
+        if pattern == "*.swift" {
+            return true;
+        }
+        // A flat mixed-language pod can declare, for example, '*.{swift,m}'.
+        // The caller still passes only its .swift siblings to SourceKit.
+        let Some(list) = pattern
+            .strip_prefix("*.{")
+            .and_then(|s| s.strip_suffix('}'))
+        else {
+            return false;
+        };
+        let mut swift = false;
+        for ext in list.split(',') {
+            if ext.is_empty() || !ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return false;
+            }
+            swift |= ext == "swift";
+        }
+        swift
+    })
+}
+
 async fn swift_init_options(root: &Path) -> RebarResult<Value> {
     if !cfg!(target_os = "macos")
         || !is_ios_root(root)
@@ -2310,16 +2343,13 @@ async fn swift_init_options(root: &Path) -> RebarResult<Value> {
         "-target".to_owned(),
         format!("{arch}-apple-ios{deployment}-simulator"),
     ];
-    // CocoaPods modules with a flat, literal '*.swift' source set can resolve
-    // sibling types even without a generated build server. Do not evaluate Ruby.
-    let flat =
-        regex::Regex::new(r#"(?m)^\s*\w+\.source_files\s*=\s*['"]\*\.swift['"]\s*$"#).unwrap();
+    // Only include siblings when the podspec declares the whole flat Swift source set.
     if let Ok(entries) = std::fs::read_dir(root) {
         let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
         paths.sort();
         if paths.iter().any(|p| {
             p.extension().is_some_and(|e| e == "podspec")
-                && std::fs::read_to_string(p).is_ok_and(|s| flat.is_match(&s))
+                && std::fs::read_to_string(p).is_ok_and(|s| podspec_includes_flat_swift(&s))
         }) {
             flags.extend(
                 paths
@@ -10329,6 +10359,31 @@ mod tests {
         );
         std::fs::write(root.join("rust-analyzer.toml"), "").unwrap();
         assert_eq!(rust_init_options(root), json!({}));
+    }
+
+    #[test]
+    fn flat_swift_podspecs_accept_mixed_sources_without_widening_scope() {
+        for declaration in [
+            "s.source_files = '*.swift'",
+            "  s.source_files = '*.{swift,m}'",
+            "pod.ios.source_files = \"*.{h,swift,mm}\" # one module\r\n",
+            "pod.source_files='*.{m,swift}'",
+        ] {
+            assert!(podspec_includes_flat_swift(declaration), "{declaration}");
+        }
+        for declaration in [
+            "s.source_files = '*.{h,m}'",
+            "s.source_files = '*.{swiftinterface,m}'",
+            "s.source_files = 'Sub/*.swift'",
+            "s.source_files = '**/*.{m,swift}'",
+            "s.source_files = 'One.swift'",
+            "s.source_files = '*.{swift,m}' + more",
+            "s.source_files = '*.{swift,#{other}}'",
+            "s.osx.source_files = '*.swift'",
+            "# s.source_files = '*.swift'",
+        ] {
+            assert!(!podspec_includes_flat_swift(declaration), "{declaration}");
+        }
     }
 
     #[test]
