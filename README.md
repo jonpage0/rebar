@@ -11,6 +11,7 @@
 <p align="center">
   <a href="#install"><strong>Install</strong></a> ·
   <a href="#tools">Tools</a> ·
+  <a href="#what-we-tested">Test results</a> ·
   <a href="#how-we-decide-which-tools-belong">Tool criteria</a> ·
   <a href="#harnesses">Harnesses</a> ·
   <a href="#languages-and-runtimes">Languages</a> ·
@@ -241,6 +242,21 @@ Each captured node has `kind`, `text` and zero-based `start_byte` and `end_byte`
 - **Keep native tools for routine work:** Use your harness's native file tools for small reads, small surgical edits, creating new files, and routine `.md`, `.sql`, config, or plain-text files.
 - In Claude Code, load the deferred tools you need with `ToolSearch`, for example `select:mcp__rebar__lsp_rename`.
 - The [session-start instructions](rules/rebar.md) favor native tools for routine edits and one-off analysis. Choose Rebar for ambiguous symbol identity, a reviewed transaction that protects existing work or an unchanged saved result. Keep project checks. Opt out of startup guidance with `--no-rules`. The [optional reference](skills/rebar/SKILL.md) covers patch syntax and advanced eval helpers.
+
+## What we tested
+
+**Native Codex finished fastest overall in a small pilot.** We ran the same four tasks once per setup in fresh Codex sessions with GPT-6.3 Astra at medium effort. All 16 runs passed and preserved existing work. The three Rebar setups used **v0.5.1** with the same tools and skill. Only the startup instructions varied.
+
+| Setup | Tasks using Rebar | Total tool calls | Time across four tasks |
+| --- | ---: | ---: | ---: |
+| Native Codex | 0/4 | 9 | 49.0 s |
+| Rebar without a startup rule | 0/4 | 9 | 53.3 s |
+| Rebar with [selective guidance](rules/rebar.md) | 2/4 | 13 | 55.5 s |
+| Rebar with [v0.5.1 guidance](https://github.com/jonpage0/rebar/blob/v0.5.1/rules/rebar.md) | 4/4 | 20 | 66.6 s |
+
+With selective guidance, Codex used Rebar to trace aliases and rename a shared symbol. It used native tools for a one-line edit and a Python function count. This sample illustrates tool choice. It's too small to establish a general speed or safety advantage.
+
+**v0.6.0 release checks.** On macOS, 164 Rust tests and 67 Bun tests passed, including [end-to-end checks](tests/mcp_e2e.test.ts) for re-exports, selective undo and saved syntax matches. With each of the four [macOS and Linux binaries](https://github.com/jonpage0/rebar/releases/tag/v0.6.0) (ARM64 and x64), we searched code, previewed and applied an edit, then undid it.
 
 ## How we decide which tools belong
 
