@@ -42,8 +42,8 @@ compute_sha256() {
   fi
 }
 
-script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-repo_root=$(CDPATH= cd -- "$script_dir/.." && pwd)
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+repo_root=$(CDPATH='' cd -- "$script_dir/.." && pwd)
 
 mode=""
 target=""
@@ -114,6 +114,7 @@ done
 [ -n "$mode" ] || { usage; exit 2; }
 
 template_manifest="${repo_root}/packaging/plugin.json"
+template_mcp="${repo_root}/packaging/mcp_config.json"
 template_launcher="${repo_root}/packaging/bin/launch.sh"
 template_logo="${repo_root}/packaging/assets/logo.svg"
 rules_src="${repo_root}/rules/rebar.md"
@@ -121,6 +122,7 @@ skill_src="${repo_root}/skills/rebar/SKILL.md"
 readme_src="${repo_root}/README.md"
 
 [ -f "$template_manifest" ] || die "missing ${template_manifest}"
+[ -f "$template_mcp" ] || die "missing ${template_mcp}"
 [ -f "$template_launcher" ] || die "missing ${template_launcher}"
 [ -f "$template_logo" ] || die "missing ${template_logo}"
 [ -f "$rules_src" ] || die "missing ${rules_src}"
@@ -164,7 +166,7 @@ fi
 command -v zip >/dev/null 2>&1 || die "zip command is required to build plugin archives"
 
 mkdir -p -- "$dist_dir"
-dist_dir=$(CDPATH= cd -- "$dist_dir" && pwd)
+dist_dir=$(CDPATH='' cd -- "$dist_dir" && pwd)
 
 stage=""
 cleanup() {
@@ -195,55 +197,8 @@ cat > "${plugin_dir}/plugin.json" <<EOF
 }
 EOF
 
-# Write mcp_config.json (all 10 lean tool schemas eager at session start, paired with compact 4-line routing rules).
-# Antigravity expands ${PLUGIN_ROOT} in "args" (not "command"), so both offline
-# and universal packages invoke /bin/sh "${PLUGIN_ROOT}/bin/launch.sh"; in
-# offline packages launch.sh immediately execs the bundled bin/rebar with
-# zero network access.
-cat > "${plugin_dir}/mcp_config.json" <<'EOF'
-{
-  "mcpServers": {
-    "tools": {
-      "command": "/bin/sh",
-      "args": [
-        "${PLUGIN_ROOT}/bin/launch.sh"
-      ],
-      "tools": {
-        "open_workspace": {
-          "eager": true
-        },
-        "close_workspace": {
-          "eager": true
-        },
-        "lsp": {
-          "eager": true
-        },
-        "lsp_rename": {
-          "eager": true
-        },
-        "ast_grep": {
-          "eager": true
-        },
-        "ast_edit": {
-          "eager": true
-        },
-        "eval": {
-          "eager": true
-        },
-        "snapshot_read": {
-          "eager": true
-        },
-        "block_edit": {
-          "eager": true
-        },
-        "undo": {
-          "eager": true
-        }
-      }
-    }
-  }
-}
-EOF
+# Use the same eager tools and launcher as the embedded installer.
+cp -- "$template_mcp" "${plugin_dir}/mcp_config.json"
 
 if [ "$repo" = "jonpage0/rebar" ]; then
   cp -- "$template_launcher" "${plugin_dir}/bin/launch.sh"
@@ -265,6 +220,7 @@ cp -- "$template_logo" "${plugin_dir}/assets/logo.svg"
 cp -- "$rules_src" "${plugin_dir}/rules/AGENTS.md"
 cp -- "$skill_src" "${plugin_dir}/skills/rebar/SKILL.md"
 cp -- "$readme_src" "${plugin_dir}/README.md"
+cp -- "${repo_root}/LICENSE-MIT" "${repo_root}/LICENSE-APACHE" "$plugin_dir/"
 
 # Locate agy CLI for strict validation when enabled.
 agy_bin=""
@@ -276,7 +232,7 @@ if [ "$skip_validate" -eq 0 ]; then
   if [ -n "$agy_bin" ]; then
     "$agy_bin" plugin validate --strict "$plugin_dir" >&2
   else
-    printf 'pack-plugin.sh: note: agy not found on PATH; skipping `agy plugin validate --strict`\n' >&2
+    printf 'pack-plugin.sh: agy not on PATH, skipping strict plugin validation\n' >&2
   fi
 fi
 

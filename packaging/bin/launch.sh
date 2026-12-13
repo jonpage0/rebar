@@ -14,8 +14,8 @@ die() {
 
 # Resolve PLUGIN_ROOT relative to this script when not provided by Antigravity.
 if [ -z "${PLUGIN_ROOT:-}" ]; then
-  script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-  PLUGIN_ROOT=$(CDPATH= cd -- "$script_dir/.." && pwd)
+  script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+  PLUGIN_ROOT=$(CDPATH='' cd -- "$script_dir/.." && pwd)
 fi
 
 # 1. Offline bundled binary takes precedence (zero network or PLUGIN_DATA required).

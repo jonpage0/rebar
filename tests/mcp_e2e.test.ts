@@ -1324,7 +1324,7 @@ test('durable edit journal survives MCP server restart, supports offline rebar u
       version: string;
       schema_footprint: { tool_count: number; tools_list_bytes: number; total_est_tokens: number };
     };
-    expect(docJson.version).toBe('0.4.0');
+    expect(docJson.version).toBe((await Bun.file(join(REPO_ROOT, 'package.json')).json()).version);
     expect(docJson.schema_footprint.tool_count).toBe(11);
     expect(docJson.schema_footprint.tools_list_bytes).toBeGreaterThan(2000);
     expect(docJson.schema_footprint.total_est_tokens).toBeGreaterThan(500);

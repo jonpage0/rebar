@@ -19,7 +19,7 @@ Usage:
   install.sh [options] [-- <rebar install args...>]
 
 Options:
-  --version <tag|latest>   Release tag or version to install (default: latest; e.g. v0.4.0 or 0.4.0)
+  --version <tag|latest>   Release tag or version to install (default: latest; e.g. v0.5.0 or 0.5.0)
   --repo <owner/repo>      GitHub repository slug (default: $REBAR_REPO or jonpage0/rebar)
   --bin-dir <dir>          Directory for the rebar binary (default: $REBAR_BIN_DIR or ~/.local/bin)
   --binary-only            Only install the rebar binary; skip running `rebar install`

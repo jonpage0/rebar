@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://rebar.fm">
+  <a href="https://github.com/jonpage0/rebar">
     <img src="packaging/assets/logo.svg" width="76" height="76" alt="Rebar logo" />
   </a>
 </p>
@@ -15,7 +15,7 @@
   <a href="#languages-and-runtimes">Languages</a> ·
   <a href="#cli-and-configuration">CLI</a> ·
   <a href="#security-and-privacy">Security</a> ·
-  <a href="https://rebar.fm/llms.txt">llms.txt</a>
+  <a href="skills/rebar/SKILL.md">Agent playbook</a>
 </p>
 
 Rebar is a standalone local [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server and multi-harness installer for **Antigravity**, **Claude Code**, **Codex**, and **OpenCode**. It ships as one native Rust binary with no Bun or Node dependency to run the MCP server.
@@ -38,13 +38,13 @@ Your harness keeps its own loop, permissions, and built-in file tools. Rebar rei
 Downloads the latest matching prebuilt binary (`darwin-arm64`, `darwin-x64`, `linux-x64`, or `linux-arm64`) from GitHub Releases, verifies its SHA-256 against `checksums.sha256`, installs `~/.local/bin/rebar`, and configures every detected harness:
 
 ```sh
-curl -fsSL https://rebar.fm/install | sh
+curl -fsSL https://github.com/jonpage0/rebar/releases/latest/download/install.sh | sh
 ```
 
 Preview planned changes first without modifying anything:
 
 ```sh
-curl -fsSL https://rebar.fm/install | sh -s -- --dry-run
+curl -fsSL https://github.com/jonpage0/rebar/releases/latest/download/install.sh | sh -s -- --dry-run
 ```
 
 Pass `-s -- --binary-only` to install `~/.local/bin/rebar` without modifying harness configs.
@@ -54,20 +54,24 @@ Pass `-s -- --binary-only` to install `~/.local/bin/rebar` without modifying har
 Paste this into Claude Code, Codex, OpenCode, or Antigravity:
 
 ```text
-Install Rebar by running `curl -fsSL https://rebar.fm/install | sh`, then run `rebar doctor` and report installed harnesses, healthy language servers, and any missing prerequisites. (Docs: https://rebar.fm/llms.txt)
+Install Rebar by running `curl -fsSL https://github.com/jonpage0/rebar/releases/latest/download/install.sh | sh`, then run `"$HOME/.local/bin/rebar" doctor` and report installed harnesses, healthy language servers and any missing prerequisites.
 ```
 
 ### Verify and update
 
 ```sh
-rebar doctor
+"$HOME/.local/bin/rebar" doctor
 ```
 
-**Verify:** `rebar doctor` probes installed language servers with a real LSP `initialize` handshake, checks optional `eval` runtimes (`python3`, `bun`, `node`), shows `[installed]` for each detected harness, and reports the MCP schema footprint for all 11 tools.
+If your shell cannot find `rebar`, add `$HOME/.local/bin` to your `PATH`.
+
+`rebar doctor` probes installed language servers with a real LSP `initialize` handshake, checks optional `eval` runtimes (`python3`, `bun`, `node`), shows `[installed]` for each detected harness, and reports the MCP schema footprint for all 11 tools.
 
 Then start a fresh thread in your agent and ask it to check diagnostics on a code file or set a variable in `eval` and print it on the next turn.
 
-Upgrade anytime (verifies SHA-256, replaces the binary atomically, and refreshes embedded rules & plugins):
+**Upgrading from the published v0.4.0 build?** Run the installer again to get the new update command. Open a fresh agent session after upgrading to load the new tools. Existing MCP clients must pass the preview's `plan_id` when applying a rename or AST rewrite.
+
+Starting with v0.5.0, Rebar can verify and install the latest release and refresh its embedded rules and plugins.
 
 ```sh
 rebar update           # upgrade to the latest release and refresh harnesses
@@ -75,12 +79,12 @@ rebar update --check   # check for a newer release without modifying anything
 ```
 
 <details>
-<summary>Direct GitHub install &amp; private fork authentication</summary>
+<summary>Install a specific release or a private fork</summary>
 
-Install directly from GitHub without going through `rebar.fm`:
+Pin both the installer and the binary to v0.5.0.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/jonpage0/rebar/main/scripts/install.sh | sh
+curl -fsSL https://github.com/jonpage0/rebar/releases/download/v0.5.0/install.sh | sh -s -- --version v0.5.0
 ```
 
 If you fork Rebar as a private repository, `install.sh` and `rebar update` automatically use authenticated `gh` CLI (`gh auth login`) or `GH_TOKEN` / `GITHUB_TOKEN`:
@@ -107,7 +111,7 @@ cargo build --release
 Or install the binary directly via Cargo:
 
 ```sh
-cargo install --git https://github.com/jonpage0/rebar --tag v0.4.0
+cargo install --locked --git https://github.com/jonpage0/rebar --tag v0.5.0
 rebar install
 ```
 
@@ -200,7 +204,7 @@ Rebar exposes **11 local MCP tools** over stdio MCP (`2024-11-05`, `2025-03-26`,
 - **Preview before mutating:** Call `lsp_rename` and `ast_edit` without `apply: true` first to inspect matches and any unlisted-file warnings, then repeat with the returned `plan_id`, `apply: true` and `diagnostics: true`. A change to the files, workspace or matching edits requires a new preview. The MCP tools now reject direct unreviewed applies. Rewrites must also parse after replacement.
 - **Keep native tools for routine work:** Use your harness's native file tools for small reads, small surgical edits, creating new files, and routine `.md`, `.sql`, config, or plain-text files.
 - **Claude Code deferred tools:** If `mcp__rebar__*` tools are deferred, load them via `ToolSearch` (e.g. `select:mcp__rebar__lsp,mcp__rebar__lsp_rename,mcp__rebar__ast_grep,mcp__rebar__ast_edit`) before editing or refactoring code.
-- **Compact session-start routing & on-demand playbook:** `rebar install` installs a compact 4-line routing block ([rules/rebar.md](rules/rebar.md), also served at [rebar.fm/rules.md](https://rebar.fm/rules.md); opt out with `--no-rules`) that loads once at session start — including explicit `ToolSearch` loading for Claude Code's deferred `mcp__rebar__*` tools — while detailed `block_edit` patch grammar and `eval` bridge helpers stay off Turn 1 inside [skills/rebar/SKILL.md](skills/rebar/SKILL.md).
+- **Compact session-start routing & on-demand playbook:** `rebar install` installs a compact 4-line routing block ([rules/rebar.md](rules/rebar.md), opt out with `--no-rules`) that loads once at session start — including explicit `ToolSearch` loading for Claude Code's deferred `mcp__rebar__*` tools — while detailed `block_edit` patch grammar and `eval` bridge helpers stay off Turn 1 inside [skills/rebar/SKILL.md](skills/rebar/SKILL.md).
 
 ## Harnesses
 
@@ -233,7 +237,7 @@ rebar config reset                             # restore defaults
 
 ## Languages and runtimes
 
-- **Zero external runtimes required:** `snapshot_read`, `block_edit`, `undo`, `ast_grep`, `ast_edit`, and workspace management work out of the box.
+- **Zero external runtimes required:** `snapshot_read`, `block_edit`, `undo`, `ast_grep`, `ast_edit`, `result_read`, and workspace management work out of the box.
 - **Optional `eval` runtimes:** local `python3` (3.9+) for `py` cells; `bun` or `node` for `js` cells.
 - **Auto-detected language servers (`lsp`, `lsp_rename`):**
 
@@ -295,7 +299,7 @@ REBAR_BIN="$PWD/target/release/rebar" bun test
 
 ### Deploy `rebar.fm` (Cloudflare Worker)
 
-`site/` contains the Cloudflare Worker serving `https://rebar.fm/install`, `/llms.txt`, `/rules.md`, and the landing page:
+`site/` contains the Cloudflare Worker for `https://rebar.fm/install`, `/llms.txt`, `/rules.md`, and the landing page:
 
 ```sh
 cd site
@@ -319,7 +323,7 @@ Artifacts are written to `dist/` (`rebar-<version>-<target>.zip`, `rebar-<versio
 
 ### Cut a release
 
-Tagging `v<version>` (for example, `git tag v0.4.0 && git push origin v0.4.0`) triggers `.github/workflows/release.yml`, building native binaries for `darwin-arm64`, `darwin-x64`, `linux-x64`, and `linux-arm64`, generating `checksums.sha256`, packing all four offline ZIPs plus the universal ZIP and `marketplace.json`, and attaching `install.sh` and all artifacts to the GitHub Release.
+Pushing a new `v<version>` tag triggers `.github/workflows/release.yml`. It builds macOS and Linux binaries for arm64 and x64, creates the four offline plugin ZIPs and the universal ZIP, and publishes the assets with the installer, marketplace manifest and SHA-256 checksums.
 
 Forking under another GitHub owner/org? Update `jonpage0/rebar` in `Cargo.toml`, `packaging/plugin.json`, `packaging/bin/launch.sh`, `scripts/install.sh`, `scripts/pack-plugin.sh`, `src/update.rs`, and `site/cloudflare.config.ts` (or pass `--repo <owner>/<repo>` / `REBAR_REPO`).
 
