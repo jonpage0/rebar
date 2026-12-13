@@ -63,7 +63,7 @@ Install Rebar by running `curl -fsSL https://rebar.fm/install | sh`, then run `r
 rebar doctor
 ```
 
-**Verify:** `rebar doctor` probes installed language servers with a real LSP `initialize` handshake, checks optional `eval` runtimes (`python3`, `bun`, `node`), shows `[installed]` for each detected harness, and reports the MCP schema footprint (`10 tools`, `~1.9k est. tokens`).
+**Verify:** `rebar doctor` probes installed language servers with a real LSP `initialize` handshake, checks optional `eval` runtimes (`python3`, `bun`, `node`), shows `[installed]` for each detected harness, and reports the MCP schema footprint for all 11 tools.
 
 Then start a fresh thread in your agent and ask it to check diagnostics on a code file or set a variable in `eval` and print it on the next turn.
 
@@ -172,25 +172,32 @@ Optionally add [rules/rebar.md](rules/rebar.md) to your agent rules (`AGENTS.md`
 
 ## Tools
 
-Rebar exposes **10 local MCP tools** over stdio MCP (`2024-11-05`, `2025-03-26`, `2025-06-18`):
+Rebar exposes **11 local MCP tools** over stdio MCP (`2024-11-05`, `2025-03-26`, `2025-06-18`):
 
 | Tool | Purpose | Reach for it when… |
 | --- | --- | --- |
 | `lsp` | Definitions, types, implementations, references, hover, symbols, call hierarchy, `diagnostics`, and blast-radius `impact` | Changing a signature, checking callers/tests before refactoring, locating declarations, or verifying files after edits |
 | `lsp_rename` | Semantic cross-file symbol rename with preview and workspace coverage guard | Renaming any function, type, method, field, or variable (never regex/sed) |
 | `ast_grep` | Structural syntax search ignoring comments and strings (`lang` auto-inferred) | Finding all call sites, expressions, or syntax shapes across files |
-| `ast_edit` | Structural syntax rewrite with preview (`apply: true`, `diagnostics: true`) | Applying the same AST-level rewrite across many call sites |
+| `ast_edit` | Structural syntax rewrite with preview (`plan_id`, `apply: true`, `diagnostics: true`) | Applying the same AST-level rewrite across many call sites |
 | `snapshot_read` | Verified `[path#TAG]` range, multi-range, tail, and folded `:outline` reads with session dedup | Inspecting large files or taking a verified snapshot before `block_edit` |
 | `block_edit` | Stale-safe AST/Markdown block edits (`PUT N*:`, `PUT sym:Name:`), multi-file batches, and `CUT`/`@reg` moves with 2-line context echoes | Editing whole declarations, large blocks, or coordinated multi-file hunks |
 | `undo` | List, dry-run, and SHA-256 conflict-checked rollback of `tx_N` edit transactions | Reversing a bad `block_edit`, `ast_edit`, or `lsp_rename` in a dirty worktree |
+| `result_read` | Read a page of a saved result or a reviewed diff | Filter or page through `res_N` without starting an eval kernel |
 | `eval` | Persistent Python (`py`) and JavaScript/Bun (`js`) kernels with `tool.*` bridges and `res_N` result search | Stateful analysis across turns or filtering oversized `res_N` tool outputs |
 | `open_workspace` | Open an isolated workspace handle (optional for one-off lookups) | Reusing persistent eval kernels, snapshots, and registers across turns |
 | `close_workspace` | Release workspace language servers, kernels, snapshots, and temp results | Cleaning up when completely finished with a workspace |
 
+### Verified lookups and saved results
+
+- When an index points to another checkout, use `lsp` with `action: "locate"`. Pass a destination workspace, relative document path in `file`, SHA-256 in `version`, optional UTF-8 `start_byte` and a `symbol`. Matching offsets become one-based LSP positions. Changed bytes trigger live symbol lookup when requested. Multiple declarations are reported separately.
+- `lsp` diagnostics accepts a single `file` or an explicit batch of 1–64 `files`. The wildcard covers cached files. A call can succeed while the report still contains errors or unchecked files.
+- `impact` collects up to 200 static locations independently of the display limit. Check the coverage notice. For any saved page or preview diff, call `result_read` with the same `workspace` and `id` from the result or `diff_id`. Use `query`, `regex`, `offset` and `limit` (1–100) to search or continue from `next_offset`.
+
 ### For coding agents
 
 - **Workspace resolution:** Pass a handle from `open_workspace`/`snapshot_read(root)`, pass an absolute directory path directly in `workspace` (auto-reuses an open workspace), or omit `workspace` when targeting an absolute `file`/`path` (auto-infers the enclosing repo root).
-- **Preview before mutating:** Call `lsp_rename` and `ast_edit` without `apply: true` first to inspect matches and any unlisted-file warnings, then apply with `apply: true` and `diagnostics: true`.
+- **Preview before mutating:** Call `lsp_rename` and `ast_edit` without `apply: true` first to inspect matches and any unlisted-file warnings, then repeat with the returned `plan_id`, `apply: true` and `diagnostics: true`. A change to the files, workspace or matching edits requires a new preview. The MCP tools now reject direct unreviewed applies. Rewrites must also parse after replacement.
 - **Keep native tools for routine work:** Use your harness's native file tools for small reads, small surgical edits, creating new files, and routine `.md`, `.sql`, config, or plain-text files.
 - **Claude Code deferred tools:** If `mcp__rebar__*` tools are deferred, load them via `ToolSearch` (e.g. `select:mcp__rebar__lsp,mcp__rebar__lsp_rename,mcp__rebar__ast_grep,mcp__rebar__ast_edit`) before editing or refactoring code.
 - **Compact session-start routing & on-demand playbook:** `rebar install` installs a compact 4-line routing block ([rules/rebar.md](rules/rebar.md), also served at [rebar.fm/rules.md](https://rebar.fm/rules.md); opt out with `--no-rules`) that loads once at session start — including explicit `ToolSearch` loading for Claude Code's deferred `mcp__rebar__*` tools — while detailed `block_edit` patch grammar and `eval` bridge helpers stay off Turn 1 inside [skills/rebar/SKILL.md](skills/rebar/SKILL.md).
@@ -199,10 +206,10 @@ Rebar exposes **10 local MCP tools** over stdio MCP (`2024-11-05`, `2025-03-26`,
 
 | Harness | What `rebar install` configures | MCP server name | Exposure & extras |
 | --- | --- | --- | --- |
-| **Antigravity** | Installs plugin bundle in `~/.gemini/config/plugins/rebar` and detected T3 Code embedded profiles | `rebar_tools` | All 10 lean MCP tools eager + compact 4-line `rules/AGENTS.md` + `skills/rebar/SKILL.md` |
+| **Antigravity** | Installs plugin bundle in `~/.gemini/config/plugins/rebar` and detected T3 Code embedded profiles | `rebar_tools` | All 11 lean MCP tools eager + compact 4-line `rules/AGENTS.md` + `skills/rebar/SKILL.md` |
 | **Claude Code** | Registers MCP server in `~/.claude.json` and detected `~/.claude-*/.claude.json` profiles (`0600`) | `rebar` | Deferred MCP tools + direct `ToolSearch` block in `CLAUDE.md` + `skills/rebar/SKILL.md` |
-| **Codex** | Registers `[mcp_servers.rebar]` in `~/.codex/config.toml` (`0600`) | `rebar` | All 10 lean MCP tools eager + compact 4-line `AGENTS.md` block + `skills/rebar/SKILL.md` |
-| **OpenCode** | Registers MCP server in `~/.config/opencode/opencode.json` (`0600`) | `rebar` (`tools["rebar"]` in Code Mode) | All 10 lean tools pinned in Code Mode + compact 4-line `AGENTS.md` block + `skills/rebar/SKILL.md` + v2 server & TUI plugin |
+| **Codex** | Registers `[mcp_servers.rebar]` in `~/.codex/config.toml` (`0600`) | `rebar` | All 11 lean MCP tools eager + compact 4-line `AGENTS.md` block + `skills/rebar/SKILL.md` |
+| **OpenCode** | Registers MCP server in `~/.config/opencode/opencode.json` (`0600`) | `rebar` (`tools["rebar"]` in Code Mode) | All 11 lean tools pinned in Code Mode + compact 4-line `AGENTS.md` block + `skills/rebar/SKILL.md` + v2 server & TUI plugin |
 
 ### OpenCode plugin & `rebar config`
 
@@ -210,7 +217,7 @@ Installing into OpenCode embeds a zero-dependency OpenCode v2 plugin at `~/.conf
 
 - **Auto-injected LSP diagnostics** after OpenCode's native `edit`, `write`, and `patch` calls (event-driven only, reusing the active workspace handle).
 - **Pre-tool guardrails** flagging bulk shell renames (`sed -i` / `perl -pi` on code) and `edit(replaceAll: true)` identifier renames (`warn` by default, or `block` / `off`).
-- **Code Mode tool pinning & opt-in compaction context** (all 10 lean tools pinned into Code Mode at session start with zero per-turn hook injection; compaction context off by default — customize via `rebar config` or `/rebar-config`).
+- **Code Mode tool pinning & opt-in compaction context** (all 11 lean tools pinned into Code Mode at session start with zero per-turn hook injection; compaction context off by default — customize via `rebar config` or `/rebar-config`).
 - **Chat commands & TUI:** `/rebar [status|config|toggle|doctor|undo|stats]`, `/rebar-config`, `/rebar-ui` (Command Palette: `Rebar: Configure Settings`), `/rebar-doctor`, `/rebar-undo`, `/rebar-stats`.
 
 Configure globally (`~/.config/rebar/config.json`) or per project (`.rebar/config.json`):
@@ -237,7 +244,10 @@ rebar config reset                             # restore defaults
 | **Rust** | `rust-analyzer` |
 | **Go** | `gopls` |
 | **C / C++** | `clangd` |
+| **Swift** | `sourcekit-lsp` from the Swift toolchain or Xcode |
 | **Zig** | `zls` |
+
+For Swift, Rebar discovers [SourceKit-LSP](https://github.com/swiftlang/sourcekit-lsp) on PATH or via Xcode. Package.swift, buildServer.json, .bsp and compilation database markers select the nearest build root. Without build settings, Swift checks are labeled partial. On macOS an `ios` directory can use the iPhone Simulator SDK, literal CocoaPods deployment targets and flat Swift source sets. This fallback cannot reconstruct an Xcode scheme, dependencies or device runtime. Verify the actual target with Xcode. Use `rebar doctor --file path/to/File.swift` to inspect server selection.
 
 When no language server is installed for a language, `lsp` with `action: "impact"` degrades transparently to a tree-sitter syntactic scan plus HEAD-anchored git co-change partners (labeled clearly so heuristics are never confused with verified LSP callers). Run `rebar doctor --workspace <DIR>` to see exact server selection for any repo.
 
@@ -246,7 +256,7 @@ When no language server is installed for a language, `lsp` with `action: "impact
 | Command | Description |
 | --- | --- |
 | `rebar` / `rebar serve` | Run the MCP stdio server |
-| `rebar doctor [--workspace DIR] [--json]` | Probe language servers, eval runtimes, harness profiles, and schema footprint |
+| `rebar doctor [--workspace DIR] [--file PATH] [--json]` | Probe language servers, eval runtimes, harness profiles, and schema footprint |
 | `rebar install [options]` | Install binary, MCP entries, rules, and OpenCode plugin across detected harnesses |
 | `rebar update [--check\|--version TAG\|--force\|--binary-only]` | Download SHA-256-verified release binary, replace atomically, and refresh harnesses |
 | `rebar uninstall [options]` | Cleanly remove Rebar registrations, plugins, and marked rule blocks |
@@ -267,7 +277,7 @@ When no language server is installed for a language, `lsp` with `action: "impact
 ## Security and privacy
 
 - **Local execution boundary:** Rebar runs locally as your OS user, and `eval` can execute local Python/JavaScript code. Only enable it for agents and workspaces you trust.
-- **Zero runtime network traffic:** Source code never leaves your machine. `usage.jsonl` stays local and records only tool names, timings, error flags, client name, and workspace directory basename (never file paths or contents).
+- **Zero runtime network traffic:** Source code never leaves your machine. `usage.jsonl` stays local and records only tool names, timings, outcome labels, error flags, client name, and workspace directory basename (never file paths or contents).
 - **Verified installs and strict file modes:** `install.sh`, `rebar update`, and `bin/launch.sh` fail closed on SHA-256 verification against `checksums.sha256`. `rebar install` and `rebar config` preserve `0600` permissions on `~/.claude.json`, `~/.codex/config.toml`, `~/.config/opencode/opencode.json`, and `~/.config/rebar/config.json`.
 
 <details>

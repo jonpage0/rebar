@@ -105,7 +105,7 @@ export default {
               title: `${badge(hasPins ? `${oc.codemode.pin_tools.length} pinned` : "lazy")} Code Mode Tool Pinning`,
               description: hasPins
                 ? "Unpin Rebar tools (switch to lazy/on-demand Code Mode)"
-                : "Pin all 10 lean Rebar tools into Code Mode",
+                : "Pin all 11 Rebar tools into Code Mode",
               category: "Code Mode",
               value: {
                 action: "set",

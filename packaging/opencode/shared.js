@@ -10,6 +10,7 @@ export const DEFAULT_PIN_TOOLS = [
   "open_workspace",
   "close_workspace",
   "eval",
+  "result_read",
   "lsp",
   "lsp_rename",
   "ast_grep",
@@ -61,6 +62,7 @@ export const CODE_EXTENSIONS = new Set([
   ".cpp",
   ".cxx",
   ".hpp",
+  ".swift",
   ".zig",
 ]);
 
@@ -221,7 +223,7 @@ export function extractEditedFiles(toolName, input, workspaceDir, maxFiles = 4) 
 }
 
 const CODE_EXT_RE =
-  /\.(?:tsx?|jsx?|mjs|cjs|mts|cts|rs|py|pyi|go|c|h|cc|cpp|cxx|hpp|zig)\b/i;
+  /\.(?:tsx?|jsx?|mjs|cjs|mts|cts|rs|py|pyi|go|c|h|cc|cpp|cxx|hpp|swift|zig)\b/i;
 
 export function detectShellBulkRename(command) {
   if (typeof command !== "string") return null;
@@ -233,7 +235,7 @@ export function detectShellBulkRename(command) {
   const hasSedSubst = /\bs\/[^/\s]+\/[^/\n]*\//.test(cmd) || /\bs\|[^|\s]+\|[^|\n]*\|/.test(cmd);
   if (hasSedInPlace && hasSedSubst) {
     const targetsMultiple =
-      /\b(?:xargs|find|rg|grep|fd)\b/.test(cmd) || /\*\.?(?:ts|tsx|js|jsx|rs|py|go|c|cpp|zig)\b/i.test(cmd);
+      /\b(?:xargs|find|rg|grep|fd)\b/.test(cmd) || /\*\.?(?:ts|tsx|js|jsx|rs|py|go|c|cpp|swift|zig)\b/i.test(cmd);
     if (targetsMultiple || CODE_EXT_RE.test(cmd)) {
       return {
         kind: "shell_bulk_rename",
@@ -360,11 +362,8 @@ export function filterAndFormatDiagnostics(rawText, severity = "error") {
   if (!text) return null;
 
   const lines = text.split(/\r?\n/);
-  const hasExplicitFailure = lines.some((line) =>
-    /(?:unchecked|cannot start|failed to start|broken|blocked by|not installed|timed out|pending flycheck)/i.test(
-      line,
-    ),
-  );
+  const failure = /(?:unchecked|cannot start|failed to start|broken|blocked by|not installed|timed out|pending flycheck|no language server found|no built-in language server mapping|file not found|results may be incomplete|not checked by)/i;
+  const hasExplicitFailure = lines.some((line) => failure.test(line));
   if (!hasExplicitFailure && /^[^\n]*:\s*no issues(?:\s*\([^)]*\))?\s*$/i.test(text)) {
     return null;
   }
@@ -377,7 +376,6 @@ export function filterAndFormatDiagnostics(rawText, severity = "error") {
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) continue;
-    const isError = /\[error\]/i.test(trimmed);
     const isWarning = /\[warning\]/i.test(trimmed);
     const isInfoOrHint = /\[(?:info|information|hint)\]/i.test(trimmed);
 
@@ -394,9 +392,7 @@ export function filterAndFormatDiagnostics(rawText, severity = "error") {
   const hasDiagnosticOrFailure = kept.some(
     (line) =>
       /\[(?:error|warning|info|information|hint)\]/i.test(line) ||
-      /(?:unchecked|cannot start|failed to start|broken|blocked by|not installed|timed out|pending flycheck)/i.test(
-        line,
-      ),
+      failure.test(line),
   );
   if (!hasDiagnosticOrFailure) {
     return null;

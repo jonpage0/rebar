@@ -1,8 +1,8 @@
 //! Standalone native JSON-RPC 2.0 MCP stdio server.
 //!
 //! Supports MCP protocol versions `2024-11-05`, `2025-03-26`, and `2025-06-18`,
-//! exposing the 10 core coding tools (`open_workspace`, `eval`, `lsp`, `ast_grep`,
-//! `snapshot_read`, `block_edit`, `ast_edit`, `lsp_rename`, `undo`, `close_workspace`),
+//! exposing the 11 core coding tools (`open_workspace`, `eval`, `lsp`, `ast_grep`,
+//! `snapshot_read`, `block_edit`, `ast_edit`, `lsp_rename`, `result_read`, `undo`, `close_workspace`),
 //! `structuredContent`, `notifications/cancelled`, and graceful shutdown.
 //!
 //! Stdout is strictly reserved for newline-delimited JSON-RPC 2.0 frames; all
@@ -32,7 +32,7 @@ pub const SERVER_NAME: &str = "rebar";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 pub const SERVER_INSTRUCTIONS: &str = "\
-Rebar provides local LSP navigation/impact/diagnostics, semantic renames (`lsp_rename`), AST search/rewrites (`ast_grep`, `ast_edit`), snapshot-verified `snapshot_read`/`block_edit`, transactional `undo`, and persistent Python/JS `eval`. Pass a `workspace` handle or absolute directory path (auto-reuses open handles), or omit `workspace` when targeting an absolute `file`/`path`. Preview `lsp_rename` and `ast_edit` before passing `apply: true`. Report LSP startup failures or unchecked files instead of assuming zero errors.";
+Rebar provides local LSP navigation/impact/diagnostics, semantic renames (`lsp_rename`), AST search/rewrites (`ast_grep`, `ast_edit`), snapshot-verified `snapshot_read`/`block_edit`, transactional `undo`, and persistent Python/JS `eval`. Pass a `workspace` handle or absolute directory path (auto-reuses open handles), or omit `workspace` when targeting an absolute `file`/`path`. Preview `lsp_rename` and `ast_edit`, then pass `plan_id` with `apply: true`. Use `result_read` for saved pages. Report LSP startup failures or unchecked files instead of assuming zero errors.";
 
 /// Measured byte size and estimated token footprint of Rebar's MCP startup metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -86,7 +86,7 @@ fn required_workspace_schema() -> Value {
     })
 }
 
-/// Build the catalog of the 10 core rebar MCP tools.
+/// Build the catalog of the 11 core rebar MCP tools.
 pub fn builtin_catalog() -> Vec<McpTool> {
     let readonly_actions: Vec<Value> = LSP_READONLY_ACTIONS
         .iter()
@@ -116,7 +116,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
         })),
         McpTool::new(
             "eval",
-            "Run stateful Python (`py`) or JS/Bun (`js`) in a persistent workspace kernel. Inside cells, await `tool.lsp`, `tool.ast_grep`, `tool.snapshot_read`, `tool.result`, `tool.last_result`, or `tool.results`.",
+            "Use result_read for saved pages. Run stateful Python (`py`) or JS/Bun (`js`) in a persistent workspace kernel. Inside cells, await `tool.lsp`, `tool.ast_grep`, `tool.snapshot_read`, `tool.result`, `tool.last_result`, or `tool.results`.",
             json!({
                 "type": "object",
                 "properties": {
@@ -140,8 +140,25 @@ pub fn builtin_catalog() -> Vec<McpTool> {
             }),
         ),
         McpTool::new(
+            "result_read",
+            "Read or search a saved res_N page in the same workspace without running eval. Offsets are zero-based.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "workspace": required_workspace_schema(),
+                    "id": {"type":"string","minLength":1},
+                    "offset": {"type":"integer","minimum":0},
+                    "limit": {"type":"integer","minimum":1,"maximum":100},
+                    "query": {"type":"string"},
+                    "regex": {"type":"boolean"}
+                },
+                "required": ["workspace","id"],
+                "additionalProperties":false
+            }),
+        ),
+        McpTool::new(
             "lsp",
-            "Read-only LSP queries: diagnostics, definitions, types, implementations, references, hover, symbols, call hierarchy, blast-radius impact, and server status.",
+            "Read-only LSP queries: diagnostics, definitions, types, implementations, references, hover, symbols, call hierarchy, impact, file status and locate (verify indexed version and resolve live symbol).",
             json!({
                 "type": "object",
                 "properties": {
@@ -154,6 +171,9 @@ pub fn builtin_catalog() -> Vec<McpTool> {
                         "type": "string",
                         "description": "File path (or \"*\" with query for workspace symbols)."
                     },
+                    "files": {"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":64,"description":"Explicit diagnostics batch instead of file."},
+                    "version": {"type":"string","description":"For locate, pass agent-context version (SHA-256), relative document in file, and destination workspace."},
+                    "start_byte": {"type":"integer","minimum":0,"description":"Indexed UTF-8 span start for locate. Ignored on mismatch."},
                     "line": {
                         "type": "integer",
                         "minimum": 1,
@@ -166,7 +186,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
                     },
                     "symbol": {
                         "type": "string",
-                        "description": "Symbol text on `line` to resolve column."
+                        "description": "Symbol on line, or declaration name for locate."
                     },
                     "occurrence": {
                         "type": "integer",
@@ -260,7 +280,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
         ),
         McpTool::new(
             "ast_edit",
-            "Rewrite matched AST syntax (`pat` -> `out`) across files. Previews by default; pass `apply: true` to write.",
+            "Rewrite matched AST syntax (`pat` -> `out`) across files. Preview first. Repeat with `plan_id` and `apply: true` to write.",
             json!({
                 "type": "object",
                 "properties": {
@@ -270,6 +290,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
                     "lang": { "type": "string", "minLength": 1 },
                     "pat": { "type": "string", "minLength": 1 },
                     "out": { "type": "string" },
+                    "plan_id": {"type":"string","description":"Required on apply. Copy from the preview."},
                     "apply": {
                         "type": "boolean",
                         "description": "False/omitted to preview; true to write."
@@ -285,7 +306,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
         ),
         McpTool::new(
             "lsp_rename",
-            "Semantic cross-file symbol rename via LSP with workspace coverage guard. Previews by default; pass `apply: true` to write (`force: true` only after verifying unlisted code mentions are unrelated).",
+            "Semantic cross-file symbol rename via LSP with workspace coverage guard. Preview first. Repeat with `plan_id` and `apply: true` (`force: true` only after verifying unlisted code mentions are unrelated).",
             json!({
                 "type": "object",
                 "properties": {
@@ -294,6 +315,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
                     "line": { "type": "number", "minimum": 1 },
                     "symbol": { "type": "string", "minLength": 1 },
                     "new_name": { "type": "string", "minLength": 1 },
+                    "plan_id": {"type":"string","description":"Required on apply. Copy from the preview."},
                     "apply": {
                         "type": "boolean",
                         "description": "False/omitted to preview; true to write."
@@ -755,6 +777,8 @@ impl McpServer {
                         client_version,
                         workspace,
                         tool: name.to_string(),
+                        outcome: outcome_label(name, sub_action.as_deref(), &tool_result)
+                            .map(str::to_owned),
                         sub_action,
                         ok,
                         error_kind,
@@ -1293,6 +1317,49 @@ fn extract_trace_context(params: &Map<String, Value>) -> Option<stats::TraceCont
         .and_then(stats::parse_traceparent)
 }
 
+// Emit only a closed vocabulary. Successful requests may still report problems.
+fn outcome_label(name: &str, action: Option<&str>, result: &ToolResult) -> Option<&'static str> {
+    let data = result.structured_content.as_ref();
+    if result.is_error {
+        return match name {
+            "lsp" if action == Some("diagnostics") => Some("diagnostics_unchecked"),
+            "ast_edit" | "lsp_rename" if action == Some("apply") => Some("apply_refused"),
+            "block_edit" => Some("edit_failed"),
+            _ => None,
+        };
+    }
+    match name {
+        "lsp" if action == Some("diagnostics") => {
+            let d = data?;
+            if d["unchecked"].as_u64().unwrap_or(0) > 0 {
+                Some("diagnostics_partial")
+            } else if d["issues"].as_u64().unwrap_or(0) > 0 {
+                Some("diagnostics_issues")
+            } else if d["checked"].as_u64().unwrap_or(0) > 0 {
+                Some("diagnostics_clean")
+            } else {
+                None
+            }
+        }
+        "lsp" if action == Some("locate") => Some(if data?["matches"] == true {
+            "indexed_match"
+        } else {
+            "indexed_drift"
+        }),
+        "lsp" if action == Some("impact") && data?["partial"] == true => Some("impact_partial"),
+        "result_read" => Some("result_page"),
+        "ast_edit" | "lsp_rename" if data.is_some_and(|v| v["plan_id"].is_string()) => {
+            Some("preview")
+        }
+        "ast_edit" | "lsp_rename" | "block_edit"
+            if data.is_some_and(|v| v["changed"].as_u64().unwrap_or(0) > 0) =>
+        {
+            Some("edit_committed")
+        }
+        _ => None,
+    }
+}
+
 fn inspect_tool_output(result: &ToolResult) -> (usize, bool) {
     let mut bytes_out = 0usize;
     let mut truncated = false;
@@ -1443,7 +1510,7 @@ mod tests {
         assert_eq!(ping["id"], "p1");
         assert_eq!(ping["result"], json!({}));
 
-        // 3. tools/list returns strictly the 10 core tools
+        // 3. tools/list returns strictly the 11 core tools
         let listed = send_and_recv(
             &mut client_write,
             &mut client_read,
@@ -1457,6 +1524,7 @@ mod tests {
             vec![
                 "open_workspace",
                 "eval",
+                "result_read",
                 "lsp",
                 "ast_grep",
                 "snapshot_read",
@@ -1915,7 +1983,7 @@ mod tests {
     #[test]
     fn schema_footprint_and_traceparent_extraction_work() {
         let sf = schema_footprint();
-        assert_eq!(sf.tool_count, 10);
+        assert_eq!(sf.tool_count, 11);
         assert!(sf.tools_list_bytes > 2_000);
         assert_eq!(sf.instructions_bytes, SERVER_INSTRUCTIONS.len());
         assert_eq!(sf.total_bytes, sf.tools_list_bytes + sf.instructions_bytes);
@@ -2120,7 +2188,7 @@ mod tests {
                 "{optional_ws} should allow omitting workspace: {req:?}"
             );
         }
-        for required_ws in ["eval", "undo", "close_workspace"] {
+        for required_ws in ["eval", "result_read", "undo", "close_workspace"] {
             let tool = tools.iter().find(|t| t["name"] == required_ws).unwrap();
             let req = tool["inputSchema"]["required"].as_array().unwrap();
             assert!(

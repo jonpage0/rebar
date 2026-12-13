@@ -21,11 +21,12 @@ pub const DEFAULT_AUTO_DIAGNOSTICS_MAX_FILES: usize = 4;
 /// Maximum permitted value for `opencode.auto_diagnostics_max_files`.
 pub const MAX_AUTO_DIAGNOSTICS_MAX_FILES: usize = 20;
 
-/// Default Rebar MCP tools pinned into OpenCode's Code Mode catalog (all 10 lean tools).
+/// Default Rebar MCP tools pinned into OpenCode's Code Mode catalog (all 11 lean tools).
 pub const DEFAULT_CODEMODE_PIN_TOOLS: &[&str] = &[
     "open_workspace",
     "close_workspace",
     "eval",
+    "result_read",
     "lsp",
     "lsp_rename",
     "ast_grep",
@@ -879,7 +880,7 @@ mod tests {
                 .preserve_workspace_handle
         );
         assert!(!initial.config.opencode.session_context.inject_lsp_status);
-        assert_eq!(initial.config.opencode.codemode.pin_tools.len(), 10);
+        assert_eq!(initial.config.opencode.codemode.pin_tools.len(), 11);
         assert_eq!(
             initial.config.opencode.codemode.pin_tools,
             DEFAULT_CODEMODE_PIN_TOOLS

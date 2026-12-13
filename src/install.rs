@@ -2903,7 +2903,7 @@ url = "https://mcp.posthog.com/mcp"
         assert!(!codex.join("AGENTS.md").exists());
         assert!(user_bin.join(BINARY_FILENAME).is_file());
 
-        // Antigravity & T3 plugin bundles installed (all 10 lean tools eager + skill, no default rules wall);
+        // Antigravity & T3 plugin bundles installed (all 11 lean tools eager + skill, no default rules wall);
         // legacy plugins & mcp entry cleaned.
         for plugin_dir in [
             gemini.join("config/plugins/rebar"),
@@ -2916,7 +2916,7 @@ url = "https://mcp.posthog.com/mcp"
             )
             .unwrap();
             let eager_tools = mcp_doc["mcpServers"]["tools"]["tools"].as_object().unwrap();
-            assert_eq!(eager_tools.len(), 10);
+            assert_eq!(eager_tools.len(), 11);
             assert!(eager_tools
                 .values()
                 .all(|cfg| cfg.get("eager") == Some(&Value::Bool(true))));

@@ -183,61 +183,35 @@ export default {
     };
 
     const runWarmLspDiagnostics = async (event, files, severity) => {
+      const unchecked = (reason) => `Rebar unchecked (${files.length} file(s)): ${reason}`;
       const lspTool = await findRebarTool("lsp");
-      if (!lspTool) return null;
-
+      if (!lspTool) return unchecked("LSP tool unavailable");
       let handle = await ensureWarmWorkspaceHandle(event, false);
-      if (!handle) return null;
-
-      const blocks = [];
-      for (let i = 0; i < files.length; i += 1) {
-        const file = files[i];
-        const callOnce = async (wsHandle) => {
-          const { execCtx, cleanup } = makeToolExecContext(event, `diag_${i}`);
-          try {
-            return await lspTool.execute(
-              { workspace: wsHandle, action: "diagnostics", file },
-              execCtx,
-            );
-          } finally {
-            cleanup();
-          }
-        };
-
-        let rawText = "";
+      if (!handle) return unchecked("could not open the workspace");
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const { execCtx, cleanup } = makeToolExecContext(event, "diagnostics");
         try {
-          const res = await callOnce(handle);
-          rawText = extractToolText(res);
+          const target = files.length === 1 ? { file: files[0] } : { files };
+          const result = await lspTool.execute(
+            { workspace: handle, action: "diagnostics", ...target },
+            execCtx,
+          );
+          const raw = extractToolText(result);
+          if (result?.isError || !raw.trim()) throw new Error(raw || "empty LSP response");
+          const filtered = filterAndFormatDiagnostics(raw, severity);
+          if (!filtered) return null;
+          return [`<rebar-diagnostics severity="${severity}">`, filtered, "</rebar-diagnostics>"].join("\n");
         } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          // If the workspace handle expired after a server restart, open a fresh handle and retry once.
-          if (/unknown workspace|workspace.*not found/i.test(msg)) {
-            const refreshed = await ensureWarmWorkspaceHandle(event, true);
-            if (!refreshed) break;
-            handle = refreshed;
-            try {
-              const retryRes = await callOnce(handle);
-              rawText = extractToolText(retryRes);
-            } catch {
-              continue;
-            }
-          } else {
-            continue;
+          const message = err instanceof Error ? err.message : String(err);
+          if (attempt === 0 && /unknown workspace|workspace.*not found/i.test(message)) {
+            handle = await ensureWarmWorkspaceHandle(event, true);
+            if (handle) continue;
           }
-        }
-
-        const filtered = filterAndFormatDiagnostics(rawText, severity);
-        if (filtered) {
-          blocks.push(filtered);
+          return unchecked(message);
+        } finally {
+          cleanup();
         }
       }
-
-      if (blocks.length === 0) return null;
-      return [
-        `<rebar-diagnostics severity="${severity}">`,
-        ...blocks,
-        "</rebar-diagnostics>",
-      ].join("\n");
     };
 
     // 1. Code Mode tool pinning (`context.tool.transform`).
@@ -342,15 +316,19 @@ export default {
         event.tool,
         event.input,
         workspaceDir,
-        oc.auto_diagnostics_max_files,
+        Number.MAX_SAFE_INTEGER,
       );
       if (files.length === 0) return;
+      const selected = files.slice(0, oc.auto_diagnostics_max_files);
 
       const diagNotice = await runWarmLspDiagnostics(
         event,
-        files,
+        selected,
         oc.auto_diagnostics_severity || "error",
       );
+      if (files.length > selected.length && event.result) {
+        appendNoticeToToolResult(event.result, `Rebar unchecked: ${files.length - selected.length} file(s) over the auto-diagnostics cap.`);
+      }
       if (diagNotice && event.result) {
         appendNoticeToToolResult(event.result, diagNotice);
       }

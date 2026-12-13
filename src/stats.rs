@@ -33,6 +33,7 @@ pub const CATALOG_TOOLS: &[&str] = &[
     "ast_grep",
     "ast_edit",
     "eval",
+    "result_read",
     "snapshot_read",
     "block_edit",
     "undo",
@@ -148,6 +149,9 @@ pub struct UsageEvent {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_kind: Option<String>,
+    /// Local outcome independent of MCP transport success. Never includes document text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
     pub duration_ms: u64,
     pub bytes_out: usize,
     #[serde(default)]
@@ -981,6 +985,7 @@ pub struct StatsReport {
     pub ok_calls: usize,
     pub error_calls: usize,
     pub truncated_calls: usize,
+    pub outcomes: std::collections::BTreeMap<String, usize>,
     pub tools: Vec<ToolStats>,
     pub unused_tools: Vec<String>,
     pub clients: Vec<ClientStats>,
@@ -1075,6 +1080,7 @@ pub fn summarize_stats(
                 ok_calls: 0,
                 error_calls: 0,
                 truncated_calls: 0,
+                outcomes: Default::default(),
                 tools: Vec::new(),
                 unused_tools: collect_unused_tools(catalog_tools, &HashSet::new()),
                 clients: Vec::new(),
@@ -1090,6 +1096,7 @@ pub fn summarize_stats(
     let mut ok_calls = 0usize;
     let mut error_calls = 0usize;
     let mut truncated_calls = 0usize;
+    let mut outcomes = std::collections::BTreeMap::new();
     let mut sessions: HashSet<String> = HashSet::new();
     let mut tool_map: HashMap<String, ToolAccum> = HashMap::new();
     let mut client_map: HashMap<String, ClientAccum> = HashMap::new();
@@ -1118,6 +1125,9 @@ pub fn summarize_stats(
         }
 
         total_calls += 1;
+        if let Some(outcome) = event.outcome {
+            *outcomes.entry(outcome).or_insert(0) += 1;
+        }
         if event.ok {
             ok_calls += 1;
         } else {
@@ -1237,6 +1247,7 @@ pub fn summarize_stats(
         ok_calls,
         error_calls,
         truncated_calls,
+        outcomes,
         tools,
         unused_tools,
         clients,
@@ -1309,6 +1320,14 @@ pub fn format_stats_report(report: &StatsReport, show_clients: bool) -> String {
         );
     }
 
+    if !report.outcomes.is_empty() {
+        let labels = report
+            .outcomes
+            .iter()
+            .map(|(name, n)| format!("{name}={n}"))
+            .collect::<Vec<_>>();
+        let _ = writeln!(out, "Recorded outcomes: {}", labels.join(", "));
+    }
     if !report.tools.is_empty() {
         let tool_w = report
             .tools
@@ -1448,6 +1467,7 @@ mod tests {
             sub_action: None,
             ok: true,
             error_kind: None,
+            outcome: None,
             duration_ms: 25,
             bytes_out: 512,
             truncated: false,

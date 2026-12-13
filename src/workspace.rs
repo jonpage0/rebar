@@ -46,7 +46,7 @@ pub struct WorkspaceState {
     pub eval_manager: EvalManager,
     pub lsp_manager: Arc<LspManager>,
     pub journal: EditJournal,
-    pub results: ResultStore,
+    pub results: Arc<ResultStore>,
     pub cancel: CancellationToken,
 }
 
@@ -141,7 +141,7 @@ impl WorkspaceScope {
             EditJournal::new()
         };
 
-        let results = ResultStore::new(artifacts_dir.clone());
+        let results = Arc::new(ResultStore::new(artifacts_dir.clone()));
         let state = Arc::new(WorkspaceState {
             id,
             cwd,
@@ -314,6 +314,12 @@ async fn dispatch_bridge_tool(
                     )));
                 }
             }
+            if args["action"] == "locate" {
+                return lsp::locate(&state.lsp_manager, &state.cwd, args, cancel).await;
+            }
+            if args["action"] == "diagnostics" && args.get("files").is_some() {
+                return lsp::batch(&state.lsp_manager, &state.cwd, args, cancel).await;
+            }
             let parsed: LspArgs = serde_json::from_value(args)
                 .map_err(|e| RebarError::InvalidInput(format!("Invalid lsp arguments: {e}")))?;
             let mut detailed = lsp::run_lsp_detailed_with_budget(
@@ -399,6 +405,46 @@ async fn dispatch_tool(
             .await
         }
         "ast_grep" | "lsp" => dispatch_bridge_tool(state, name, args, cancel).await,
+        "result_read" => {
+            let mut params: ResultQueryArgs = serde_json::from_value(args)?;
+            if params.id.as_deref().is_none_or(str::is_empty)
+                || !(1..=100).contains(&params.limit.unwrap_or(20))
+            {
+                return Err(RebarError::InvalidInput(
+                    "Pass a saved result id and a limit from 1 to 100.".into(),
+                ));
+            }
+            params.limit = Some(params.limit.unwrap_or(20));
+            let mut page = state.results.query_json(&params)?;
+            let obj = page.as_object_mut().expect("result pages are objects");
+            for k in ["path", "text_path", "shown", "truncated"] {
+                obj.remove(k);
+            }
+            let mut remaining = state.preview_bytes.saturating_sub(512);
+            let items = obj
+                .get_mut("items")
+                .and_then(Value::as_array_mut)
+                .expect("paged results always contain items");
+            let mut returned = 0;
+            for item in items.iter() {
+                let len = serde_json::to_vec(item)?.len() + 1;
+                if returned > 0 && len > remaining {
+                    break;
+                }
+                remaining = remaining.saturating_sub(len);
+                returned += 1;
+            }
+            items.truncate(returned);
+            let next = params.offset.saturating_add(returned);
+            page["returned"] = serde_json::json!(returned);
+            if next < page["matched"].as_u64().unwrap_or(0) as usize {
+                page["next_offset"] = serde_json::json!(next);
+            }
+            Ok(ToolResult::with_structured(
+                vec![ContentItem::text(page.to_string())],
+                page,
+            ))
+        }
         "block_edit" => {
             let parsed: EditArgs = serde_json::from_value(args).map_err(|e| {
                 RebarError::InvalidInput(format!("Invalid block_edit arguments: {e}"))
@@ -408,6 +454,8 @@ async fn dispatch_tool(
                 edit::run_edit_detailed(&state.cwd, &state.edit_store, parsed, cancel.clone())
                     .await?;
             let file_count = outcome.mutations.len();
+            outcome.tool_result.structured_content =
+                Some(serde_json::json!({"changed":file_count}));
             let tx_summary = if file_count == 1 {
                 "edit 1 file".to_string()
             } else {
@@ -437,6 +485,13 @@ async fn dispatch_tool(
             Ok(outcome.tool_result)
         }
         "ast_edit" => {
+            let mut args = args;
+            let review = crate::review::Review::begin(
+                &state.id,
+                name,
+                &mut args,
+                Arc::clone(&state.results),
+            )?;
             let parsed: AstEditArgs = serde_json::from_value(args).map_err(|e| {
                 RebarError::InvalidInput(format!("Invalid ast_edit arguments: {e}"))
             })?;
@@ -447,11 +502,12 @@ async fn dispatch_tool(
                 compact_summary_fragment(&parsed.pat, 40),
                 compact_summary_fragment(&parsed.out, 40),
             );
-            let mut outcome = ast::run_ast_edit_detailed_with_budget(
+            let mut outcome = ast::run_ast_edit_reviewed(
                 &state.cwd,
                 parsed,
                 state.preview_bytes,
                 cancel.clone(),
+                Some(review),
             )
             .await?;
             if !apply {
@@ -464,6 +520,8 @@ async fn dispatch_tool(
                     append_footer(&mut outcome.tool_result, ResultStore::format_footer(&meta));
                 }
             } else {
+                outcome.tool_result.structured_content =
+                    Some(serde_json::json!({"changed":outcome.mutations.len()}));
                 if let Some(tx_id) = state
                     .journal
                     .record("ast_edit", tx_summary, outcome.mutations)
@@ -489,15 +547,29 @@ async fn dispatch_tool(
             Ok(outcome.tool_result)
         }
         "lsp_rename" => {
+            let mut args = args;
+            let review = crate::review::Review::begin(
+                &state.id,
+                name,
+                &mut args,
+                Arc::clone(&state.results),
+            )?;
             let parsed: LspRenameArgs = serde_json::from_value(args).map_err(|e| {
                 RebarError::InvalidInput(format!("Invalid lsp_rename arguments: {e}"))
             })?;
             let apply = parsed.apply;
             let tx_summary = format!("rename `{}` -> `{}`", parsed.symbol, parsed.new_name);
-            let mut outcome =
-                lsp::run_lsp_rename_detailed(&state.lsp_manager, &state.cwd, parsed, cancel)
-                    .await?;
+            let mut outcome = lsp::run_lsp_rename_reviewed(
+                &state.lsp_manager,
+                &state.cwd,
+                parsed,
+                cancel,
+                Some(review),
+            )
+            .await?;
             if apply && !outcome.mutations.is_empty() {
+                outcome.tool_result.structured_content =
+                    Some(serde_json::json!({"changed":outcome.mutations.len()}));
                 let mutations: Vec<FileMutation> = outcome
                     .mutations
                     .into_iter()

@@ -45,7 +45,10 @@ pub enum Command {
     Serve,
     /// Check available language servers, eval runtimes, and detected coding-agent harnesses.
     Doctor {
-        /// Optional project directory to inspect TypeScript server resolution for (defaults to cwd).
+        /// Check the selected language server and project root for a specific source file.
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+        /// Project directory for TypeScript selection, or root for a relative --file.
         #[arg(long, value_name = "DIR")]
         workspace: Option<PathBuf>,
         /// Output machine-readable JSON instead of human-readable text.
@@ -354,6 +357,12 @@ const LSP_CHECKS: &[CheckSpec] = &[
         hint: "xcode-select --install (macOS) or install clangd via your package manager",
     },
     CheckSpec {
+        name: "sourcekit-lsp",
+        category: "lsp",
+        language: "Swift",
+        hint: crate::lsp::SWIFT_INSTALL_HINT,
+    },
+    CheckSpec {
         name: "zls",
         category: "lsp",
         language: "Zig",
@@ -453,7 +462,11 @@ fn probe_spec_at_path(spec: &CheckSpec, found_path: Option<PathBuf>) -> BinaryCh
 }
 
 fn probe_spec(spec: &CheckSpec) -> BinaryCheck {
-    probe_spec_at_path(spec, which::which(spec.name).ok())
+    let path = match spec.name {
+        "sourcekit-lsp" => crate::lsp::sourcekit_lsp_path(),
+        name => which::which(name).ok(),
+    };
+    probe_spec_at_path(spec, path)
 }
 
 fn probe_specs_parallel(specs: &[CheckSpec]) -> Vec<BinaryCheck> {
@@ -699,7 +712,45 @@ pub async fn run() -> RebarResult<()> {
             let server = McpServer::new();
             server.run_stdio().await
         }
-        Command::Doctor { workspace, json } => {
+        Command::Doctor {
+            workspace,
+            file,
+            json,
+        } => {
+            if let Some(file) = file {
+                let path = if file.is_absolute() {
+                    file
+                } else {
+                    workspace
+                        .clone()
+                        .unwrap_or(std::env::current_dir()?)
+                        .join(file)
+                }
+                .canonicalize()?;
+                let root = match workspace {
+                    Some(dir) => dir.canonicalize()?,
+                    None => crate::lsp::infer_workspace_root_for_path(&path),
+                };
+                let manager = crate::lsp::LspManager::new();
+                let answer = crate::lsp::status_for_file(
+                    &manager,
+                    &root,
+                    &path.to_string_lossy(),
+                    &tokio_util::sync::CancellationToken::new(),
+                )
+                .await;
+                manager.shutdown_all().await;
+                let result = answer?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&result.structured_content)?
+                    );
+                } else {
+                    println!("{}", result.plain_text());
+                }
+                return Ok(());
+            }
             let report = run_doctor_for_workspace(workspace.as_deref());
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -1021,6 +1072,7 @@ mod tests {
         assert_eq!(
             doctor_cli.command,
             Some(Command::Doctor {
+                file: None,
                 workspace: None,
                 json: false,
             })
@@ -1031,6 +1083,7 @@ mod tests {
         assert_eq!(
             doctor_json.command,
             Some(Command::Doctor {
+                file: None,
                 workspace: Some(PathBuf::from("/tmp/proj")),
                 json: true,
             })
@@ -1282,6 +1335,7 @@ mod tests {
                 "rust-analyzer",
                 "gopls",
                 "clangd",
+                "sourcekit-lsp",
                 "zls",
             ]
         );
@@ -1298,13 +1352,19 @@ mod tests {
         assert!(rendered.contains("bun"));
         assert!(rendered.contains("node"));
 
-        assert_eq!(report.schema_footprint.tool_count, 10);
+        assert_eq!(report.schema_footprint.tool_count, CATALOG_TOOLS.len());
         assert!(report.schema_footprint.tools_list_bytes > 1000);
         assert!(report.schema_footprint.total_est_tokens > 250);
 
         let json_val = serde_json::to_value(&report).unwrap();
-        assert_eq!(json_val["language_servers"].as_array().unwrap().len(), 10);
-        assert_eq!(json_val["schema_footprint"]["tool_count"], 10);
+        assert_eq!(
+            json_val["language_servers"].as_array().unwrap().len(),
+            LSP_CHECKS.len()
+        );
+        assert_eq!(
+            json_val["schema_footprint"]["tool_count"],
+            CATALOG_TOOLS.len()
+        );
     }
 
     #[cfg(unix)]

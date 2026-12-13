@@ -18,13 +18,27 @@ Use the `rebar` MCP server (`rebar_tools` in Antigravity plugins) when accuracy 
 
 - **Before changing a signature or deleting/refactoring a shared symbol:** call `lsp` with `action: "impact"` (`depth: 1..4`, includes tree-sitter fallback + git co-change partners; `cochange: false` to omit) or `action: "references"`.
 - **Navigation:** `lsp` supports `definition`, `type_definition`, `implementation`, `hover`, `symbols` (`file: "<path>"` or `file: "*"` with `query`), `incoming_calls`, `outgoing_calls`, `diagnostics`, and `status`. `lsp` is strictly read-only.
-- **Cross-file symbol renames:** call `lsp_rename` without `apply` first to preview locations and inspect any workspace coverage-guard warnings. Pass `apply: true` + `diagnostics: true` to execute; pass `force: true` only after verifying unlisted code mentions are unrelated same-name symbols.
+- **Cross-file symbol renames:** call `lsp_rename` without `apply` first to preview locations and inspect any workspace coverage-guard warnings. Repeat the exact request with the returned `plan_id`, `apply: true` and `diagnostics: true`. Pass `force: true` only after verifying unlisted code mentions are unrelated same-name symbols.
 - **Failure handling:** if an LSP fails to start or reports unchecked files, report the exact failure and fix hint rather than assuming zero errors. Run `rebar doctor` to probe servers and runtimes.
+
+### Check the live worktree
+
+- Run `lsp` with `action: "status"` and `file` or use `rebar doctor --file PATH` to see the root, server and fallback mode. A ready server still needs a diagnostics call.
+- For agent-context code hits, verify the source and environment. Use `action: "locate"` with the destination `workspace`, the relative `document` in `file`, and its SHA-256 `version`. Supply `symbol` to identify a live declaration and optionally `start_byte` for matching bytes. Resolve ambiguity locally. Never patch an indexed offset directly.
+- For a group of changes, use `action: "diagnostics"` with `files` (1–64 explicit paths) instead of `file`. A wildcard only checks cached files. Preserve independent build and test checks.
+- Swift uses SourceKit-LSP. SwiftPM, build-server and compilation database roots take priority. Standalone Swift and iOS Simulator checks are partial. Confirm native app behavior and deployment settings with the project's Xcode build and tests.
+- For impact, `limit` controls displayed rows. Review coverage notices and follow saved pages. Syntax and Git suggestions are heuristic.
 
 ## AST Search & Rewrites
 
 - `ast_grep` matches syntax patterns ignoring comments/strings (`$X` = single node, `$$$ARGS` = sequence; omit `lang` to infer per file extension across `.ts`/`.tsx`).
-- `ast_edit` rewrites matched syntax (`pat` -> `out`). Preview first (omit `apply`), then pass `apply: true` with `diagnostics: true`. Use `lsp_rename` instead for semantic symbol renames.
+- `ast_edit` rewrites matched syntax (`pat` -> `out`). Preview first (omit `apply`), then repeat with the returned `plan_id`, `apply: true` and `diagnostics: true`. Use `lsp_rename` instead for semantic symbol renames.
+
+### Review and apply
+
+The MCP preview includes a workspace-specific `plan_id` and a `diff_id` for paging the diff. Keep the same workspace and arguments. A stale plan, a new match or a malformed AST replacement requires a new preview. The rename coverage override cannot bypass a stale plan. Do not reuse plans across server restarts.
+
+Use `result_read` with `workspace`, `id` (for example `res_3`), optional `query`, `regex`, zero-based `offset` and `limit` (1–100, default 20). Follow `next_offset` until absent. No Python or JS runtime is needed.
 
 ## Snapshot Reads & `block_edit` Patch Grammar
 

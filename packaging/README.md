@@ -4,7 +4,7 @@
 
 # Rebar Plugin
 
-LSP, AST, persistent eval, and transactional edits for AI coding agents — 10 lean eager local MCP tools + compact 4-line routing rules + bundled `rebar` skill backed by one native Rust binary ([rebar.fm](https://rebar.fm)).
+LSP, AST, persistent eval, and transactional edits for AI coding agents — 11 lean eager local MCP tools + compact 4-line routing rules + bundled `rebar` skill backed by one native Rust binary ([rebar.fm](https://rebar.fm)).
 
 ## Tools
 
@@ -13,6 +13,8 @@ LSP, AST, persistent eval, and transactional edits for AI coding agents — 10 l
 - **Snapshot-verified block edits (`snapshot_read`, `block_edit`):** Folded `:outline` reads, stale-safe `[path#TAG]` snapshots, `sym:` declaration edits, cross-file cut-and-move, 2-line context echoes, and instant post-edit diagnostics (`diagnostics: true`).
 - **Transactional undo (`undo`):** Durable SHA-256 conflict-checked rollback of committed `tx_N` multi-file edits without `git checkout` (also available offline via `rebar undo`).
 - **Persistent kernels & workspace lifecycle (`eval`, `open_workspace`, `close_workspace`):** Stateful Python (`py`) and JavaScript/Bun (`js`) kernels with `tool.lsp` / `tool.ast_grep` / `tool.read` bridges and searchable `res_N` output handles.
+
+- **Review and retrieval** — Preview `ast_edit` or `lsp_rename`, read the diff via `result_read`, and repeat with the returned `plan_id` and `apply: true`. Use `lsp` with `action: "locate"` to validate indexed code in the active worktree. Batch diagnostics with `files`.
 
 ## Runtime & Verification
 

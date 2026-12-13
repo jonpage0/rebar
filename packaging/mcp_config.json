@@ -27,6 +27,9 @@
         "eval": {
           "eager": true
         },
+        "result_read": {
+          "eager": true
+        },
         "snapshot_read": {
           "eager": true
         },

@@ -87,7 +87,13 @@ async function openWorkspace(callRaw: RawCaller, path: string): Promise<string> 
   return textPayload.workspace;
 }
 
-test('listTools exposes exactly the 10 complementary tools with no legacy or context tools', async () => {
+function planId(preview: string): string {
+  const id = preview.match(/plan_id: (plan_[a-f0-9]{64})/)?.[1];
+  if (!id) throw new Error("Missing plan ID in " + preview);
+  return id;
+}
+
+test('listTools exposes exactly the 11 complementary tools with no legacy or context tools', async () => {
   await withServer(async ({ client, callRaw, call, cwd }) => {
     const { tools } = await client.listTools();
     const names = tools.map(t => t.name).sort();
@@ -100,6 +106,7 @@ test('listTools exposes exactly the 10 complementary tools with no legacy or con
       'lsp',
       'lsp_rename',
       'open_workspace',
+      'result_read',
       'snapshot_read',
       'undo',
     ]);
@@ -292,6 +299,110 @@ test('Live TypeScript LSP, AST grep, and eval tool bridges (lsp, ast_grep, snaps
   });
 }, 45_000);
 
+test.skipIf(!Bun.which('sourcekit-lsp') || !Bun.which('swift'))('real SourceKit-LSP handles a cold Swift package, fixes, cross-file navigation, rename and undo', async () => {
+  await withServer(async ({ call, cwd }) => {
+    const module = join(cwd, 'Sources', 'Sound');
+    await mkdir(module, { recursive: true });
+    await writeFile(join(cwd, 'Package.swift'), '// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name:"Sound", targets:[.target(name:"Sound")])\n');
+    const def = join(module, 'Tone.swift');
+    const use = join(module, 'Mixer.swift');
+    const original = 'func run() -> Int { twice(3) }\n';
+    await writeFile(def, 'public func twice(_ x: Int) -> Int { x * 2 }\n');
+    await writeFile(use, original);
+    const build = Bun.spawn(['swift', 'build', '--package-path', cwd], { stdout: 'ignore', stderr: 'inherit' });
+    expect(await build.exited).toBe(0);
+    await writeFile(use, 'func run() -> Int { twice("bad") }\n');
+    const check = { workspace: cwd, action: 'diagnostics', file: use };
+    expect(await call('lsp', check)).toContain('[error]');
+    await writeFile(use, original);
+    expect(await call('lsp', check)).toContain('no issues (via sourcekit-lsp)');
+    const target = { workspace: cwd, file: def, line: 1, symbol: 'twice' };
+    expect(await call('lsp', { ...target, action: 'definition', file: use })).toContain('Tone.swift');
+    expect(await call('lsp', { ...target, action: 'hover' })).toContain('Int');
+    expect(await call('lsp', { ...target, action: 'references' })).toContain('Mixer.swift');
+    const rename = { ...target, new_name: 'doubled' };
+    const preview = await call('lsp_rename', rename);
+    expect(preview).toContain('Mixer.swift');
+    await call('lsp_rename', { ...rename, apply: true, plan_id: planId(preview) });
+    expect(await readFile(use, 'utf8')).toContain('doubled(3)');
+    await call('undo', { workspace: cwd });
+    expect(await readFile(use, 'utf8')).toBe(original);
+  });
+}, 120_000);
+
+test('AST plans bind the workspace, match set and bytes, and reject malformed output', async () => {
+  await withServer(async ({ call, callRaw, cwd }) => {
+    const a=join(cwd,'a.ts');
+    const b=join(cwd,'b.ts');
+    const workspace=await openWorkspace(callRaw,cwd);
+    const original='const value = foo(1);\n';
+    await writeFile(a,original);
+    const pattern={ workspace, path:'.', pat:'foo($X)',out:'bar($X)' };
+    const preview=await callRaw('ast_edit',pattern);
+    const { plan_id, diff_id }=preview.structuredContent as {plan_id:string; diff_id:string};
+    expect(plan_id).toEqual(planId(extractText(preview)));
+    const diff=await call('result_read',{workspace,id:diff_id,query:'bar'});
+    expect(diff).toContain('+const value = bar(1);');
+    const apply={...pattern,plan_id,apply:true};
+    expect(await call('ast_edit',{...pattern,apply:true},true)).toContain('plan_id');
+    expect(await call('ast_edit',{...apply,workspace:await openWorkspace(callRaw,cwd)},true)).toContain('Preview again');
+    expect(await call('ast_edit',{...pattern,out:'broken('},true)).toContain('invalid syntax');
+    await writeFile(b,'const other = foo(2);\n');
+    expect(await call('ast_edit',apply,true)).toContain('Preview again');
+    expect(await readFile(b,'utf8')).toContain('foo(2)');
+    expect(await readFile(a,'utf8')).toBe(original);
+    await rm(b);
+    await writeFile(a,'// new context\n'+original);
+    expect(await call('ast_edit',apply,true)).toContain('Preview again');
+    expect(await readFile(a,'utf8')).toBe('// new context\n'+original);
+  });
+});
+
+test('live lookup verifies indexed bytes and only translates matching UTF-8 spans', async () => {
+  await withServer(async ({ callRaw, call, cwd }) => {
+    const file='lib.ts';
+    const bytes='// 🏔\nexport function identity(x: number){return x;}\n';
+    const version=new Bun.CryptoHasher('sha256').update(bytes).digest('hex');
+    await writeFile(join(cwd,'tsconfig.json'),'{}');
+    await writeFile(join(cwd,file),bytes);
+    const input={workspace:cwd,file,action:'locate',start_byte:Buffer.byteLength('// 🏔\n'),version};
+    const matching=await callRaw('lsp',input);
+    expect(matching.structuredContent).toMatchObject({matches:true,span_start:{line:2,column:1}});
+    expect(await call('lsp',{...input,start_byte:4},true)).toContain('UTF-8');
+    await writeFile(join(cwd,file),'\n\n'+bytes);
+    const moved=await callRaw('lsp',{...input,symbol:'identity'});
+    expect(moved.structuredContent).toMatchObject({matches:false,resolution:'unique',candidates:[{line:4}]});
+    expect(moved.structuredContent).not.toHaveProperty('span_start');
+    expect(await call('lsp',{...input,file:join(cwd,file)},true)).toContain('relative');
+    expect(await call('lsp',{...input,file:'absent.ts'},true)).toContain('not found');
+  });
+},45_000);
+
+test('impact pages keep all collected references and batches distinguish skipped files', async () => {
+  await withServer(async ({ callRaw, call, cwd }) => {
+    await writeFile(join(cwd,'tsconfig.json'),'{}');
+    await writeFile(join(cwd,'lib.ts'),'export const answer = 42;\n');
+    await writeFile(join(cwd,'note.md'),'hi');
+    for(const file of ['a.ts','b.ts','c.test.ts']){
+      await writeFile(join(cwd,file),'import { answer } from "./lib";\nexport const n: string = answer;\n');
+    }
+    const input={workspace:cwd,file:'lib.ts'};
+    const impact=await call('lsp',{...input,action:'impact',symbol:'answer',line:1,limit:1,cochange:false});
+    expect(impact).toContain('more affected location');
+    expect(impact).not.toContain('Coverage warning');
+    const id=impact.match(/res_\d+/)?.[0];
+    const page=await callRaw('result_read',{workspace:cwd,id,limit:1});
+    expect(page.structuredContent).toMatchObject({returned:1,next_offset:1});
+    expect(await call('result_read',{workspace:cwd,id,offset:1})).toContain('c.test.ts');
+    const status=await callRaw('lsp',{...input, action:'status'});
+    expect(status.structuredContent).toMatchObject({state:'ready'});
+    const batch=await callRaw('lsp',{workspace:cwd,action:'diagnostics',files:['lib.ts','note.md','missing.ts','a.ts','a.ts']});
+    expect(batch.structuredContent).toMatchObject({checked:2,unchecked:2,files:{
+      'lib.ts':{state:'clean'},'a.ts':{state:'issues'},'missing.ts':{state:'missing'},'note.md':{state:'unsupported'}
+    }});
+  });
+},45_000);
+
 test('ast_edit and lsp_rename preview without writing; apply respects syntax and symbol identity', async () => {
   await withServer(async ({ call, callRaw, cwd }) => {
     const definition = join(cwd, 'math.ts');
@@ -312,7 +423,7 @@ test('ast_edit and lsp_rename preview without writing; apply respects syntax and
     expect(astPreview).toContain('sum(2, 1)');
     expect(await readFile(consumer, 'utf8')).toBe(original);
 
-    await call('ast_edit', { ...pattern, apply: true });
+    await call('ast_edit', { ...pattern, apply: true, plan_id: planId(astPreview) });
     const swapped = original.replace('value = sum(1, 2)', 'value = sum(2, 1)');
     expect(await readFile(consumer, 'utf8')).toBe(swapped);
 
@@ -329,7 +440,12 @@ test('ast_edit and lsp_rename preview without writing; apply respects syntax and
     expect(await call('lsp', { ...target, action: 'rename', apply: true }, true)).toMatch(/read-only/);
 
     // lsp_rename apply updates definition and consumer references only.
-    await call('lsp_rename', { ...target, apply: true });
+    await writeFile(consumer, swapped + 'sum(3, 4);\n');
+    expect(await call('lsp_rename', { ...target, apply: true, plan_id: planId(preview) }, true)).toContain('Preview again');
+    expect(await readFile(definition, 'utf8')).toContain('function sum(');
+    await writeFile(consumer, swapped);
+    const current = await call('lsp_rename', target);
+    await call('lsp_rename', { ...target, apply: true, plan_id: planId(current) });
     expect(await readFile(consumer, 'utf8')).toBe(
       swapped.replace('{ sum }', '{ add }').replace('value = sum', 'value = add'),
     );
@@ -590,25 +706,29 @@ test('unified transactional undo lists, dry-runs, detects external conflicts, an
     expect(await readFile(notesFile, 'utf8')).toBe('line one\nline TWO\nline three\n');
 
     // tx_2: ast_edit(apply: true) on app.ts
-    const astOut = await call('ast_edit', {
+    const rewrite = {
       workspace,
       path: 'app.ts',
       pat: 'compute($A, $B)',
       out: 'compute($B, $A)',
-      apply: true,
+    };
+    const astOut = await call('ast_edit', {
+      ...rewrite, apply: true, plan_id: planId(await call('ast_edit', rewrite)),
     });
     expect(astOut).toContain('Transaction: tx_2');
     const swappedApp = 'import { compute } from "./math";\nexport const result = compute(2, 1);\n';
     expect(await readFile(appFile, 'utf8')).toBe(swappedApp);
 
     // tx_3: lsp_rename(apply: true) renaming compute -> calculate across math.ts and app.ts
-    const renameOut = await call('lsp_rename', {
+    const rename = {
       workspace,
       file: 'math.ts',
       line: 1,
       symbol: 'compute',
       new_name: 'calculate',
-      apply: true,
+    };
+    const renameOut = await call('lsp_rename', {
+      ...rename, apply: true, plan_id: planId(await call('lsp_rename', rename)),
     });
     expect(renameOut).toContain('Transaction: tx_3');
     const renamedMath = 'export function calculate(a: number, b: number): number { return a + b; }\n';
@@ -1205,7 +1325,7 @@ test('durable edit journal survives MCP server restart, supports offline rebar u
       schema_footprint: { tool_count: number; tools_list_bytes: number; total_est_tokens: number };
     };
     expect(docJson.version).toBe('0.4.0');
-    expect(docJson.schema_footprint.tool_count).toBe(10);
+    expect(docJson.schema_footprint.tool_count).toBe(11);
     expect(docJson.schema_footprint.tools_list_bytes).toBeGreaterThan(2000);
     expect(docJson.schema_footprint.total_est_tokens).toBeGreaterThan(500);
   } finally {

@@ -398,12 +398,12 @@ impl ResultStore {
                 .saturating_sub(meta.shown)
                 .clamp(1, DEFAULT_PREVIEW_ITEMS);
             format!(
-                "[Full result saved as {} ({} total, showing {}). Inspect all via `await tool.result(\"{}\")`; next page: JS `await tool.result(\"{}\", {{ offset: {}, limit: {} }})` / Py `await tool.result(\"{}\", offset={}, limit={})` (also supports query/regex)]",
+                "[Full result saved as {} ({} total, showing {}). Page via result_read (id, offset={next_offset}). In eval use `await tool.result(\"{}\")`; next page: JS `await tool.result(\"{}\", {{ offset: {}, limit: {} }})` / Py `await tool.result(\"{}\", offset={}, limit={})` (also supports query/regex)]",
                 meta.id, meta.total, meta.shown, meta.id, meta.id, next_offset, next_limit, meta.id, next_offset, next_limit
             )
         } else {
             format!(
-                "[Result handle: {} ({} items) — reusable in eval via `await tool.result(\"{}\")`]",
+                "[Result handle: {} ({} items) — use result_read or eval via `await tool.result(\"{}\")`]",
                 meta.id, meta.total, meta.id
             )
         }
@@ -847,7 +847,7 @@ mod tests {
         );
         assert_eq!(
             ResultStore::format_footer(&m1),
-            "[Result handle: res_1 (3 items) — reusable in eval via `await tool.result(\"res_1\")`]"
+            "[Result handle: res_1 (3 items) — use result_read or eval via `await tool.result(\"res_1\")`]"
         );
 
         let m2 = store

@@ -4,7 +4,6 @@ import os from "node:os";
 import path from "node:path";
 
 import {
-  appendNoticeToToolResult,
   detectEditReplaceAllRename,
   detectShellBulkRename,
   extractEditedFiles,
@@ -289,8 +288,8 @@ describe("OpenCode server & TUI plugins end-to-end", () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  test("pins all 10 lean Code Mode tools by default without overriding explicit codemode: false, and allows unpinning", async () => {
-    // 1. Default config pins all 10 Rebar tools while respecting explicit codemode: false.
+  test("pins all 11 lean Code Mode tools by default without overriding explicit codemode: false, and allows unpinning", async () => {
+    // 1. Default config pins all 11 Rebar tools while respecting explicit codemode: false.
     const defaultMock = createMockServerContext(tmpDir);
     await serverPlugin.setup(defaultMock.context);
     expect(defaultMock.tools.get("rebar_lsp").options.codemode).toEqual({ pinned: true });
@@ -308,6 +307,26 @@ describe("OpenCode server & TUI plugins end-to-end", () => {
     expect(unpinnedMock.tools.get("rebar_lsp").options.codemode).toBe(true);
     expect(unpinnedMock.tools.get("rebar_lsp_rename").options.codemode).toBe(true);
     expect(unpinnedMock.tools.get("rebar_eval").options.codemode).toBe(false);
+  });
+
+  test("batches Swift edits, discloses capped paths, and surfaces unavailable tools", async () => {
+    const mock = createMockServerContext(tmpDir, { lspResponse: "File not found: missing.swift" });
+    await serverPlugin.setup(mock.context);
+    const result = { output: "Patched" };
+    const patchText = ["A", "B", "C", "D", "E"].map((n) => "*** Update File: " + n + ".swift").join("\n");
+    for (const hook of mock.toolHooks["execute.after"]) {
+      await hook({ tool: "patch", id: "patch1", sessionID: "s1", status: "completed", input: { patchText }, result });
+    }
+    expect(mock.getLspCalls()).toHaveLength(1);
+    expect(mock.getLspCalls()[0].files).toHaveLength(4);
+    expect(result.output).toContain("File not found");
+    expect(result.output).toContain("1 file(s) over");
+    mock.tools.get("rebar_lsp").execute = async () => { throw new Error("transport unavailable"); };
+    for (const hook of mock.toolHooks["execute.after"]) {
+      await hook({ tool: "edit", id: "edit2", sessionID: "s1", status: "completed", input: { path: "x.swift" }, result });
+    }
+    expect(result.output).toContain("transport unavailable");
+    expect(filterAndFormatDiagnostics("No language server found for Python.", "error")).toContain("Python");
   });
 
   test("auto-injects LSP diagnostics after edit/write/patch, retries stale workspace, and respects config toggle", async () => {

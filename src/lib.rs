@@ -10,6 +10,7 @@ pub mod journal;
 pub mod lsp;
 pub mod mcp;
 pub mod results;
+mod review;
 pub mod stats;
 pub mod types;
 pub mod update;

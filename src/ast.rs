@@ -195,6 +195,16 @@ pub async fn run_ast_edit_detailed_with_budget(
     preview_bytes: usize,
     cancel: CancellationToken,
 ) -> RebarResult<AstEditOutcome> {
+    run_ast_edit_reviewed(cwd, args, preview_bytes, cancel, None).await
+}
+
+pub(crate) async fn run_ast_edit_reviewed(
+    cwd: &Path,
+    args: AstEditArgs,
+    preview_bytes: usize,
+    cancel: CancellationToken,
+    review: Option<crate::review::Review>,
+) -> RebarResult<AstEditOutcome> {
     if cancel.is_cancelled() {
         return Err(RebarError::Cancelled("ast_edit cancelled.".to_string()));
     }
@@ -227,6 +237,7 @@ pub async fn run_ast_edit_detailed_with_budget(
             glob_filter.as_ref(),
             preview_bytes,
             &cancel,
+            review,
         )
     })
     .await
@@ -692,6 +703,7 @@ fn execute_ast_edit(
     glob_filter: Option<&CompiledGlob>,
     preview_bytes: usize,
     cancel: &CancellationToken,
+    mut review: Option<crate::review::Review>,
 ) -> RebarResult<AstEditOutcome> {
     check_cancelled(cancel, "ast_edit")?;
 
@@ -808,6 +820,23 @@ fn execute_ast_edit(
             )));
         }
 
+        let updated = rewrite_text(&source, &non_overlapping);
+        if let Some((line, col)) = find_first_parse_error(
+            &file.lang.ast_grep(&updated).root(),
+            &LineIndex::new(&updated),
+        ) {
+            parse_errors.push(format!(
+                "{}:{line}:{col}: replacement produces invalid syntax",
+                file.rel_path
+            ));
+            continue;
+        }
+        if let Some(r) = review.as_mut() {
+            for edit in &non_overlapping {
+                r.bind(&(edit.start, edit.end, &edit.after))?;
+            }
+            r.text(&file.abs_path, &file.rel_path, &source, &updated)?;
+        }
         planned_files.push(PlannedFileEdit {
             abs_path: file.abs_path.clone(),
             rel_path: file.rel_path.clone(),
@@ -832,7 +861,18 @@ fn execute_ast_edit(
     let files_touched = planned_files.len();
     let writing = args.apply && total_replacements > 0;
 
+    if args.apply {
+        if let Some(r) = review.take() {
+            r.finish(&mut ToolResult::text(""))?;
+        }
+    }
     if writing {
+        for file in &planned_files {
+            check_cancelled(cancel, "ast_edit")?;
+            if fs::read(&file.abs_path)? != file.source.as_bytes() {
+                return Err(crate::review::stale());
+            }
+        }
         let (mutations, touched_files) = commit_planned_edits(&planned_files, cancel)?;
 
         let summary =
@@ -918,8 +958,12 @@ fn execute_ast_edit(
             ));
         }
 
+        let mut tool_result = ToolResult::text(preview_lines.join("\n"));
+        if let Some(r) = review {
+            r.finish(&mut tool_result)?;
+        }
         Ok(AstEditOutcome {
-            tool_result: ToolResult::text(preview_lines.join("\n")),
+            tool_result,
             mutations: Vec::new(),
             touched_files: Vec::new(),
             stored,
@@ -938,6 +982,14 @@ fn read_unix_mode(_path: &Path) -> Option<u32> {
     None
 }
 
+fn rewrite_text(source: &str, edits: &[PlannedEdit]) -> String {
+    let mut updated = source.to_owned();
+    for edit in edits.iter().rev() {
+        updated.replace_range(edit.start..edit.end, &edit.after);
+    }
+    updated
+}
+
 /// Stage all file rewrites in memory, gate on cancellation once before mutating disk,
 /// attempt best-effort rollback of earlier files if a mid-batch write fails, and return
 /// journal mutations + touched file paths for committed writes.
@@ -949,10 +1001,7 @@ fn commit_planned_edits(
         Vec::with_capacity(planned_files.len());
     for file in planned_files {
         check_cancelled(cancel, "ast_edit")?;
-        let mut updated = file.source.clone();
-        for edit in file.edits.iter().rev() {
-            updated.replace_range(edit.start..edit.end, &edit.after);
-        }
+        let updated = rewrite_text(&file.source, &file.edits);
         let canonical_path =
             fs::canonicalize(&file.abs_path).unwrap_or_else(|_| file.abs_path.clone());
         let before_mode = read_unix_mode(&file.abs_path);

@@ -34,6 +34,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::types::{RebarError, RebarResult, ToolResult};
 
+mod requests;
+pub(crate) use requests::{batch, locate, status_for_file};
+
 /// Read-only actions exposed by the `lsp` tool (used for MCP `tools/list` and runtime enforcement).
 pub const LSP_READONLY_ACTIONS: &[&str] = &[
     "diagnostics",
@@ -46,6 +49,7 @@ pub const LSP_READONLY_ACTIONS: &[&str] = &[
     "incoming_calls",
     "outgoing_calls",
     "impact",
+    "locate",
     "status",
 ];
 
@@ -215,6 +219,7 @@ enum LanguageFamily {
     Python,
     Go,
     Cpp,
+    Swift,
     Zig,
 }
 
@@ -225,6 +230,7 @@ impl LanguageFamily {
         LanguageFamily::Python,
         LanguageFamily::Go,
         LanguageFamily::Cpp,
+        LanguageFamily::Swift,
         LanguageFamily::Zig,
     ];
 
@@ -235,6 +241,7 @@ impl LanguageFamily {
             Self::Python => "python",
             Self::Go => "go",
             Self::Cpp => "cpp",
+            Self::Swift => "swift",
             Self::Zig => "zig",
         }
     }
@@ -246,6 +253,7 @@ impl LanguageFamily {
             Self::Python => "Python",
             Self::Go => "Go",
             Self::Cpp => "C/C++",
+            Self::Swift => "Swift",
             Self::Zig => "Zig",
         }
     }
@@ -269,6 +277,13 @@ impl LanguageFamily {
                 ".clangd",
                 "Makefile",
             ],
+            Self::Swift => &[
+                "Package.swift",
+                "buildServer.json",
+                ".bsp",
+                "compile_commands.json",
+                "compile_flags.txt",
+            ],
             Self::Zig => &["build.zig", "build.zig.zon", "zls.json"],
         }
     }
@@ -282,6 +297,7 @@ impl LanguageFamily {
             Self::Python => "Install `basedpyright-langserver`, `pyright-langserver`, or `ty`.",
             Self::Go => "Run `go install golang.org/x/tools/gopls@latest`.",
             Self::Cpp => "Install `clangd` (e.g. `xcode-select --install` on macOS).",
+            Self::Swift => SWIFT_INSTALL_HINT,
             Self::Zig => "Install `zls` matching your Zig toolchain.",
         }
     }
@@ -296,6 +312,29 @@ struct ServerCandidate {
     settings: Value,
 }
 
+pub(crate) const SWIFT_INSTALL_HINT: &str =
+    "Install a Swift toolchain with sourcekit-lsp on PATH, or select Xcode with xcode-select on macOS.";
+
+/// Respect an explicitly selected Swift toolchain on PATH. The system shim on
+/// macOS resolves via the active developer directory, as does xcrun.
+pub(crate) fn sourcekit_lsp_path() -> Option<PathBuf> {
+    if let Ok(path) = which::which("sourcekit-lsp") {
+        return Some(path);
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok((status, stdout, _)) = run_command_with_timeout_sync(
+        Path::new("/usr/bin/xcrun"),
+        &["--find", "sourcekit-lsp"],
+        Duration::from_secs(3),
+    ) {
+        let path = PathBuf::from(stdout.trim());
+        if status.success() && path.is_absolute() && path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
 fn detect_language(path: &Path) -> Option<(LanguageFamily, &'static str)> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
@@ -308,6 +347,7 @@ fn detect_language(path: &Path) -> Option<(LanguageFamily, &'static str)> {
         "go" => Some((LanguageFamily::Go, "go")),
         "c" => Some((LanguageFamily::Cpp, "c")),
         "cpp" | "cc" | "cxx" | "h" | "hpp" | "hxx" | "hh" => Some((LanguageFamily::Cpp, "cpp")),
+        "swift" => Some((LanguageFamily::Swift, "swift")),
         "zig" => Some((LanguageFamily::Zig, "zig")),
         _ => None,
     }
@@ -478,6 +518,20 @@ fn find_project_root_for_family(family: LanguageFamily, target_file: &Path, cwd:
                 start_dir
             }
         }
+        LanguageFamily::Swift => {
+            // Prefer actual build settings over a directory-name hint. Keep
+            // fallback iOS clients separate from macOS files in the same repo.
+            let root = find_project_root(target_file, cwd, family.root_markers());
+            if has_any_marker(&root, family.root_markers()) {
+                return root;
+            }
+            start_dir
+                .ancestors()
+                .take_while(|dir| !clamped_to_cwd || dir.starts_with(&norm_cwd))
+                .find(|dir| is_ios_root(dir))
+                .map(Path::to_path_buf)
+                .unwrap_or(root)
+        }
         _ => find_project_root(target_file, cwd, family.root_markers()),
     }
 }
@@ -493,6 +547,10 @@ fn find_project_root_for_family(family: LanguageFamily, target_file: &Path, cwd:
 pub(crate) fn infer_workspace_root_for_path(target: &Path) -> PathBuf {
     const PROJECT_MARKERS: &[&str] = &[
         "Cargo.toml",
+        "Package.swift",
+        "buildServer.json",
+        ".bsp",
+        "compile_flags.txt",
         "package.json",
         "tsconfig.json",
         "jsconfig.json",
@@ -624,6 +682,7 @@ fn infer_coverage_support_lang(path: &Path) -> Option<SupportLang> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
         "rs" => Some(SupportLang::Rust),
+        "swift" => Some(SupportLang::Swift),
         "ts" | "mts" | "cts" => Some(SupportLang::TypeScript),
         "tsx" => Some(SupportLang::Tsx),
         "js" | "jsx" | "mjs" | "cjs" => Some(SupportLang::JavaScript),
@@ -645,6 +704,9 @@ fn is_text_literal_node_kind(kind: &str) -> bool {
             | "string"
             | "string_literal"
             | "raw_string_literal"
+            | "line_string_literal"
+            | "multi_line_string_literal"
+            | "multi_line_comment"
             | "string_content"
             | "string_fragment"
             | "interpreted_string_literal"
@@ -661,7 +723,11 @@ fn is_text_literal_node_kind(kind: &str) -> bool {
 fn is_code_interpolation_node_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "template_substitution" | "interpolation" | "formatted_expression" | "jsx_expression"
+        "template_substitution"
+            | "interpolation"
+            | "interpolated_expression"
+            | "formatted_expression"
+            | "jsx_expression"
     )
 }
 
@@ -1166,7 +1232,7 @@ pub fn lsp_probe_args_for_binary(binary_name: &str) -> &'static [&'static str] {
         | "pyright" => &["--stdio"],
         "ty" => &["server"],
         "gopls" => &["serve"],
-        "rust-analyzer" | "clangd" | "zls" => &[],
+        "rust-analyzer" | "clangd" | "sourcekit-lsp" | "zls" => &[],
         _ => &[],
     }
 }
@@ -2184,6 +2250,125 @@ pub async fn probe_lsp_binary(
     })
 }
 
+fn is_ios_root(dir: &Path) -> bool {
+    dir.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("ios"))
+}
+
+/// Read literal deployment settings only. Never evaluate a Podfile or podspec.
+fn ios_deployment_target(root: &Path, sdk: &Path) -> Option<String> {
+    let version = regex::Regex::new(r#"(?m)^\s*(?::ios\s*=>|platform\s+:ios\s*,|\w+\.ios\.deployment_target\s*=|\w+\.platform\s*=\s*:ios\s*,)\s*['"](\d+(?:\.\d+){0,2})['"]"#).ok()?;
+    let mut specs = std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension().is_some_and(|s| s == "podspec")
+                || path.file_name().is_some_and(|s| s == "Podfile")
+        })
+        .collect::<Vec<_>>();
+    specs.sort();
+    for spec in specs {
+        if let Some(v) = std::fs::read_to_string(spec)
+            .ok()
+            .and_then(|s| version.captures(&s).map(|c| c[1].to_owned()))
+        {
+            return Some(v);
+        }
+    }
+    let settings: Value =
+        serde_json::from_slice(&std::fs::read(sdk.join("SDKSettings.json")).ok()?).ok()?;
+    settings["DefaultDeploymentTarget"]
+        .as_str()
+        .map(str::to_owned)
+}
+
+async fn swift_init_options(root: &Path) -> RebarResult<Value> {
+    if !cfg!(target_os = "macos")
+        || !is_ios_root(root)
+        || has_any_marker(root, LanguageFamily::Swift.root_markers())
+    {
+        return Ok(json!({}));
+    }
+    let sdk = tokio::time::timeout(Duration::from_secs(5),
+        Command::new("/usr/bin/xcrun").args(["--sdk", "iphonesimulator", "--show-sdk-path"])
+            .kill_on_drop(true).output())
+        .await.ok().and_then(Result::ok).filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .map(|s| s.trim().to_owned()).filter(|p| Path::new(p).is_dir())
+        .ok_or_else(|| RebarError::Unavailable(
+            "Swift iOS file unchecked: xcrun could not resolve the iPhone Simulator SDK. Select Xcode or configure a build server.".into()))?;
+    let arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x86_64"
+    };
+    let deployment = ios_deployment_target(root, Path::new(&sdk)).ok_or_else(||
+        RebarError::Unavailable("Swift iOS file unchecked: could not resolve an iOS deployment target. Configure a build server.".into()))?;
+    let mut flags = vec![
+        "-target".to_owned(),
+        format!("{arch}-apple-ios{deployment}-simulator"),
+    ];
+    // CocoaPods modules with a flat, literal '*.swift' source set can resolve
+    // sibling types even without a generated build server. Do not evaluate Ruby.
+    let flat =
+        regex::Regex::new(r#"(?m)^\s*\w+\.source_files\s*=\s*['"]\*\.swift['"]\s*$"#).unwrap();
+    if let Ok(entries) = std::fs::read_dir(root) {
+        let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        if paths.iter().any(|p| {
+            p.extension().is_some_and(|e| e == "podspec")
+                && std::fs::read_to_string(p).is_ok_and(|s| flat.is_match(&s))
+        }) {
+            flags.extend(
+                paths
+                    .iter()
+                    .filter(|p| p.extension().is_some_and(|e| e == "swift") && p.is_file())
+                    .map(|p| p.to_string_lossy().into_owned()),
+            );
+        }
+    }
+    Ok(json!({"fallbackBuildSystem": {
+        "sdk": sdk,
+        "swiftCompilerFlags": flags
+    }}))
+}
+
+/// Some workspaces keep large local data stores next to Cargo.toml. Only
+/// exclude a top-level .noindex directory if the project also ignores it.
+/// Keep ordinary ignored Rust source and explicit workspace settings intact.
+fn rust_init_options(root: &Path) -> Value {
+    let ignore_file = root.join(".gitignore");
+    if !ignore_file.is_file() || root.join("rust-analyzer.toml").is_file() {
+        return json!({});
+    }
+    let (ignored, error) = ignore::gitignore::Gitignore::new(ignore_file);
+    if error.is_some() {
+        return json!({});
+    }
+    let mut exclude = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.ends_with(".noindex")
+                && entry.file_type().is_ok_and(|t| t.is_dir())
+                && ignored.matched(entry.path(), true).is_ignore()
+            {
+                exclude.push(name);
+            }
+        }
+    }
+    if exclude.is_empty() {
+        json!({})
+    } else {
+        exclude.sort();
+        json!({"files":{"exclude":exclude}})
+    }
+}
+
 async fn discover_candidates(
     family: LanguageFamily,
     root_dir: &Path,
@@ -2218,7 +2403,13 @@ async fn discover_candidates(
         }
         LanguageFamily::Rust => {
             if let Ok(p) = which::which("rust-analyzer") {
-                push_unique("rust-analyzer", p, &[], json!({}), json!({}));
+                push_unique(
+                    "rust-analyzer",
+                    p,
+                    &[],
+                    rust_init_options(root_dir),
+                    json!({}),
+                );
             }
         }
         LanguageFamily::Python => {
@@ -2304,6 +2495,17 @@ async fn discover_candidates(
         LanguageFamily::Cpp => {
             if let Ok(p) = which::which("clangd") {
                 push_unique("clangd", p, &["--background-index"], json!({}), json!({}));
+            }
+        }
+        LanguageFamily::Swift => {
+            if let Some(path) = sourcekit_lsp_path() {
+                push_unique(
+                    "sourcekit-lsp",
+                    path,
+                    &[],
+                    swift_init_options(root_dir).await?,
+                    json!({}),
+                );
             }
         }
         LanguageFamily::Zig => {
@@ -2526,6 +2728,7 @@ struct LspClient {
     /// Distinct TypeScript/JavaScript `tsconfig.json`/`jsconfig.json` directories already primed
     /// with at least one `didOpen` document in this long-lived server process.
     primed_ts_projects: Mutex<HashSet<PathBuf>>,
+    swift_index_ready: tokio::sync::OnceCell<bool>,
     server_capabilities: RwLock<Value>,
     dynamic_capabilities: Arc<Mutex<HashMap<String, String>>>,
     progress: Arc<Mutex<ProgressState>>,
@@ -2769,6 +2972,7 @@ impl LspClient {
             diagnostics_notify,
             open_docs: Mutex::new(HashMap::new()),
             primed_ts_projects: Mutex::new(HashSet::new()),
+            swift_index_ready: tokio::sync::OnceCell::new(),
             server_capabilities: RwLock::new(json!({})),
             dynamic_capabilities,
             progress,
@@ -3042,9 +3246,44 @@ impl LspClient {
         dyn_caps.values().any(|m| m == dynamic_method)
     }
 
-    async fn supports_pull_diagnostics(&self) -> bool {
-        self.supports_capability("diagnosticProvider", "textDocument/diagnostic")
+    /// A newly opened SwiftPM package can return an empty diagnostic pull
+    /// before its build settings and cross-file index become available. Wait
+    /// once per process, after didOpen, without imposing a fixed sleep.
+    async fn ensure_swift_index(&self, cancel: &CancellationToken) -> RebarResult<bool> {
+        if self.language_family != LanguageFamily::Swift
+            || !self.root_dir.join("Package.swift").is_file()
+        {
+            return Ok(true);
+        }
+        self.swift_index_ready
+            .get_or_try_init(|| async {
+                match self
+                    .request_rpc(
+                        "workspace/synchronize",
+                        json!({"index":true}),
+                        DEFAULT_REQUEST_TIMEOUT,
+                        cancel,
+                    )
+                    .await?
+                {
+                    Ok(_) => Ok(true),
+                    Err(err) if err.is_method_not_found() => Ok(false),
+                    Err(err) => Err(RebarError::External(format!(
+                        "SourceKit-LSP index synchronization failed: {err}"
+                    ))),
+                }
+            })
             .await
+            .copied()
+    }
+
+    async fn supports_pull_diagnostics(&self) -> bool {
+        // SourceKit-LSP registers diagnostic pulls after the first didOpen.
+        // The cold request must not wait for a publish that will never come.
+        self.language_family == LanguageFamily::Swift
+            || self
+                .supports_capability("diagnosticProvider", "textDocument/diagnostic")
+                .await
     }
 
     async fn save_includes_text(&self) -> bool {
@@ -3239,8 +3478,13 @@ impl LspClient {
                     || (started_seq > before.flycheck_started_seq
                         && completed_seq <= target_completed_seq);
                 if still_running {
+                    let stage = if flycheck_empty {
+                        "workspace indexing or startup"
+                    } else {
+                        "cargo check (flycheck)"
+                    };
                     return Ok(Some(format!(
-                        "cargo check ({} flycheck) is still running after {}s; results may be incomplete",
+                        "{} {stage} is still running after {}s, results may be incomplete",
                         self.server_id,
                         wait_timeout.as_secs()
                     )));
@@ -3655,6 +3899,7 @@ impl LspClient {
         min_revision: u64,
         before_progress: ProgressSnapshot,
         expect_flycheck_run: bool,
+        batch_wait: Option<&tokio::sync::OnceCell<Option<String>>>,
         cwd: &Path,
         cancel: &CancellationToken,
     ) -> RebarResult<DiagnosticsReport> {
@@ -3665,8 +3910,21 @@ impl LspClient {
         // `textDocument/publishDiagnostics` bracketed by `$/progress` `flycheck` tokens. Wait for
         // flycheck to finish BEFORE reading published diagnostics or pulling native diagnostics.
         let mut incomplete_reason = if self.language_family == LanguageFamily::Rust {
-            self.wait_for_rust_flycheck(before_progress, expect_flycheck_run, cancel)
-                .await?
+            let wait = || self.wait_for_rust_flycheck(before_progress, expect_flycheck_run, cancel);
+            match batch_wait {
+                Some(cell) => cell.get_or_try_init(wait).await?.clone(),
+                None => wait().await?,
+            }
+        } else if !self.ensure_swift_index(cancel).await? {
+            Some("SourceKit-LSP could not confirm SwiftPM index readiness".to_string())
+        } else if self.language_family == LanguageFamily::Swift
+            && !has_any_marker(&self.root_dir, LanguageFamily::Swift.root_markers())
+        {
+            Some(if cfg!(target_os="macos") && is_ios_root(&self.root_dir) {
+                "iOS Simulator SDK fallback, no project build settings. Verify target, dependencies and signing with Xcode"
+            } else {
+                "standalone Swift without project build settings. Verify project dependencies and target separately"
+            }.to_string())
         } else {
             None
         };
@@ -3834,7 +4092,9 @@ impl LspClient {
             };
 
             if let Some(record) = maybe_record {
-                if record.revision > min_revision {
+                if record.revision > min_revision
+                    && record.version.is_none_or(|v| v == expected_version)
+                {
                     if record.version == Some(expected_version) {
                         let workspace_blocking_errors = self
                             .rust_workspace_blocking_errors(&key, &record.diagnostics, cwd)
@@ -3866,6 +4126,21 @@ impl LspClient {
 
             let now = Instant::now();
             if now >= deadline {
+                if !self
+                    .diagnostics
+                    .lock()
+                    .await
+                    .published
+                    .get(&key)
+                    .is_some_and(|r| {
+                        r.revision > min_revision && r.version.is_none_or(|v| v == expected_version)
+                    })
+                {
+                    return Err(RebarError::External(format!(
+                        "{} timed out waiting for current diagnostics. File unchecked.",
+                        self.server_id
+                    )));
+                }
                 let still_busy = !self.progress.lock().await.active.is_empty();
                 if still_busy && incomplete_reason.is_none() {
                     incomplete_reason = Some(format!(
@@ -4494,6 +4769,7 @@ pub fn is_test_path(rel_path: &str) -> bool {
             || file_name.contains(".spec.")
             || file_name.contains("_test.")
             || file_name.starts_with("test_")
+            || file_name.ends_with("tests.swift")
         {
             return true;
         }
@@ -6041,7 +6317,7 @@ fn is_only_queried_declaration(locations: &[Location], uri: &Url, pos: Position)
 // WorkspaceEdit Extraction, Snippet Preview, and Application
 // =============================================================================
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 enum PlannedWorkspaceOp {
     TextEdits {
         uri: Url,
@@ -6533,6 +6809,7 @@ async fn collect_files_in_dir(root: &Path) -> Vec<PathBuf> {
 async fn apply_workspace_edit_files(
     edit: &WorkspaceEdit,
     cwd: &Path,
+    reviewed: Option<&BTreeMap<PathBuf, String>>,
 ) -> RebarResult<AppliedWorkspaceEdit> {
     let ops = extract_workspace_ops(edit);
     if ops.is_empty() {
@@ -6573,6 +6850,11 @@ async fn apply_workspace_edit_files(
                 })?;
                 let norm_path = canonicalize_or_normalize(&path);
                 let before_bytes = tokio::fs::read(&norm_path).await?;
+                if reviewed
+                    .is_some_and(|files| files.get(&norm_path) != Some(&sha256_hex(&before_bytes)))
+                {
+                    return Err(crate::review::stale());
+                }
                 let before_mode = tokio::fs::metadata(&norm_path)
                     .await
                     .ok()
@@ -6593,6 +6875,11 @@ async fn apply_workspace_edit_files(
             }
         }
         staged.sort_by(|a, b| a.rel.cmp(&b.rel));
+        for item in &staged {
+            if tokio::fs::read(&item.norm_path).await? != item.before_bytes {
+                return Err(crate::review::stale());
+            }
+        }
 
         let mut written_backups: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(staged.len());
         for item in staged {
@@ -6947,8 +7234,9 @@ async fn apply_workspace_edit_to_disk(
     client: &LspClient,
     edit: &WorkspaceEdit,
     cwd: &Path,
+    reviewed: Option<&BTreeMap<PathBuf, String>>,
 ) -> RebarResult<(String, Vec<LspDiskMutation>, Vec<PathBuf>)> {
-    let applied = apply_workspace_edit_files(edit, cwd).await?;
+    let applied = apply_workspace_edit_files(edit, cwd, reviewed).await?;
 
     // Close open documents removed or moved away from their old paths.
     for closed_path in applied.paths_to_close {
@@ -7063,6 +7351,11 @@ pub async fn run_lsp_detailed_with_budget(
     };
 
     if action == "status" {
+        if let Some(file) = args.file.as_deref().filter(|p| *p != "*") {
+            return Ok(LspDetailedResult::plain(
+                requests::status_for_file(manager, cwd, file, &cancel).await?,
+            ));
+        }
         return Ok(LspDetailedResult::plain(run_status(manager, cwd).await?));
     }
 
@@ -7099,6 +7392,15 @@ pub async fn run_lsp_detailed_with_budget(
     // Sync any other open documents from disk so cross-file queries never see stale overlays.
     let before_reconcile_progress = client.progress_snapshot().await;
     let reconciled_any = client.reconcile_open_docs(Some(&target_key)).await;
+    if client.language_family == LanguageFamily::Swift
+        && action != "diagnostics"
+        && action != "symbols"
+    {
+        client
+            .sync_file_from_disk(&target_file, language_id, false)
+            .await?;
+        client.ensure_swift_index(&cancel).await?;
+    }
 
     match action {
         "diagnostics" => {
@@ -7123,6 +7425,7 @@ pub async fn run_lsp_detailed_with_budget(
                     before_rev,
                     before_progress,
                     changed_or_opened || reconciled_any,
+                    None,
                     cwd,
                     cancel,
                 )
@@ -7189,18 +7492,32 @@ pub async fn run_lsp_detailed_with_budget(
                 Some(blockers)
             };
 
+            let partial = report.incomplete_reason.is_some() || blocking_note.is_some();
+            let issues = report
+                .diagnostics
+                .iter()
+                .filter(|d| is_error_or_warning(d.severity))
+                .count();
+            let diagnostic_result = |text: String| {
+                ToolResult::with_structured(
+                    vec![crate::types::ContentItem::text(text)],
+                    json!({"file":rel_path,"server":server_id,"issues":issues,
+                    "checked":usize::from(!partial),"unchecked":usize::from(partial),
+                    "state":if partial{"partial"}else if issues>0{"issues"}else{"clean"}}),
+                )
+            };
             if report.diagnostics.is_empty() {
                 if let Some(reason) = report.incomplete_reason {
-                    return Ok(LspDetailedResult::plain(ToolResult::text(format!(
-                        "{rel_path}: check still running, results may be incomplete ({reason}) (via {server_id})"
+                    return Ok(LspDetailedResult::plain(diagnostic_result(format!(
+                        "{rel_path}: no diagnostics returned. Partial check, results may be incomplete ({reason}) (via {server_id})"
                     ))));
                 }
                 if let Some(blockers) = blocking_note {
-                    return Ok(LspDetailedResult::plain(ToolResult::text(format!(
+                    return Ok(LspDetailedResult::plain(diagnostic_result(format!(
                         "{rel_path}: not checked by rustc (via {server_id}) — another target/file in this Rust workspace has compile errors ({blockers}). Fix those errors first and re-check."
                     ))));
                 }
-                return Ok(LspDetailedResult::plain(ToolResult::text(format!(
+                return Ok(LspDetailedResult::plain(diagnostic_result(format!(
                     "{rel_path}: no issues (via {server_id})"
                 ))));
             }
@@ -7224,7 +7541,7 @@ pub async fn run_lsp_detailed_with_budget(
             if let Some(reason) = &report.incomplete_reason {
                 let _ = write!(
                     status_suffix,
-                    "\nNote: check still running, results may be incomplete ({reason})."
+                    "\nNote: partial check, results may be incomplete ({reason})."
                 );
             } else if let Some(blockers) = &blocking_note {
                 let _ = write!(
@@ -7247,7 +7564,7 @@ pub async fn run_lsp_detailed_with_budget(
             };
             let summary = format!("lsp diagnostics {rel_path} ({total} issue(s), via {server_id})");
             Ok(LspDetailedResult {
-                tool_result: ToolResult::text(preview_text),
+                tool_result: diagnostic_result(preview_text),
                 stored: Some((
                     summary,
                     total,
@@ -7861,6 +8178,7 @@ async fn run_lsp_impact_tier1(
         .await;
 
     let target_key = uri_norm_key(&uri);
+    client.ensure_swift_index(cancel).await?;
     let mut line_cache = SourceLineCache::default();
 
     // 1. Try call hierarchy (`prepareCallHierarchy` + bounded BFS over `incomingCalls`).
@@ -8193,9 +8511,9 @@ async fn run_impact(
         .limit
         .unwrap_or(IMPACT_DEFAULT_LIMIT)
         .clamp(1, IMPACT_MAX_LIMIT);
-    let collect_limit = args
-        .limit
-        .map_or(IMPACT_MAX_LIMIT, |n| n.clamp(1, IMPACT_MAX_LIMIT));
+    // Coverage, saved pages, tests and co-change exclusions must be based on
+    // the collected graph, never on the number of rows requested for display.
+    let collect_limit = IMPACT_MAX_LIMIT;
 
     let target_rel_path = format_rel_path(target_file, cwd);
     let target_line_1based = position.line.saturating_add(1);
@@ -8249,7 +8567,11 @@ async fn run_impact(
             .await?
             {
                 Ok(mut verified) => {
-                    if let Some(ref scan) = workspace_scan {
+                    if verified.0.len() >= collect_limit {
+                        tier1_coverage_notice = Some(format!(
+                            "Coverage partial: reached the {collect_limit}-location traversal cap. More references may exist."
+                        ));
+                    } else if let Some(ref scan) = workspace_scan {
                         let impact_covered = |entries: &[ImpactEntry]| -> HashSet<PathBuf> {
                             let mut set = HashSet::with_capacity(entries.len() + 1);
                             set.insert(canonicalize_or_normalize(target_file));
@@ -8291,12 +8613,11 @@ async fn run_impact(
                                 guard = evaluate_coverage_guard(scan, &impact_covered(&verified.0));
                             }
                         }
-                        tier1_coverage_notice = format_coverage_guard_notice(
-                            &guard,
-                            "impact",
-                            &client.server_id,
-                            false,
-                        );
+                        tier1_coverage_notice = if verified.0.len() >= collect_limit {
+                            Some(format!("Coverage partial: reached the {collect_limit}-location traversal cap. More references may exist."))
+                        } else {
+                            format_coverage_guard_notice(&guard, "impact", &client.server_id, false)
+                        };
                     }
                     tier1_result = Some(verified);
                 }
@@ -8438,7 +8759,14 @@ async fn run_impact(
     };
 
     Ok(LspDetailedResult {
-        tool_result: ToolResult::text(formatted.preview_text),
+        tool_result: ToolResult::with_structured(
+            vec![crate::types::ContentItem::text(formatted.preview_text)],
+            json!({
+                "partial":tier1_coverage_notice.is_some() || !matches!(source,ImpactSource::LspVerified),
+                "coverage_notice":tier1_coverage_notice,"source":source.source_id(),
+                "locations":entries.len(),"traversal_limit":collect_limit,"preview_limit":preview_limit
+            }),
+        ),
         stored,
         next_offset: formatted.next_offset,
     })
@@ -8944,6 +9272,39 @@ pub async fn collect_post_edit_diagnostics(
     touched_files: &[PathBuf],
     cancel: CancellationToken,
 ) -> Option<String> {
+    collect_diagnostic_set(manager, cwd, touched_files, cancel)
+        .await
+        .map(|r| r.render())
+}
+
+struct DiagnosticSetReport {
+    checked: usize,
+    items: Vec<(String, Diagnostic)>,
+    unchecked: Vec<(String, String)>,
+    servers: Vec<String>,
+}
+
+impl DiagnosticSetReport {
+    fn render(&self) -> String {
+        format_post_edit_diagnostics(self.checked, &self.items, &self.unchecked, &self.servers)
+    }
+
+    fn unavailable(unchecked: Vec<(String, String)>) -> Self {
+        Self {
+            checked: 0,
+            items: Vec::new(),
+            unchecked,
+            servers: Vec::new(),
+        }
+    }
+}
+
+async fn collect_diagnostic_set(
+    manager: &LspManager,
+    cwd: &Path,
+    touched_files: &[PathBuf],
+    cancel: CancellationToken,
+) -> Option<DiagnosticSetReport> {
     if touched_files.is_empty() {
         return None;
     }
@@ -8965,10 +9326,11 @@ pub async fn collect_post_edit_diagnostics(
         let is_file = tokio::fs::metadata(&norm)
             .await
             .is_ok_and(|meta| meta.is_file());
+        let rel_path = format_rel_path(&norm, cwd);
         if !is_file {
+            unchecked.push((rel_path, "file not found or not a regular file".into()));
             continue;
         }
-        let rel_path = format_rel_path(&norm, cwd);
         if let Some((family, language_id)) = detect_language(&norm) {
             candidates.push((norm, rel_path, family, language_id));
         } else {
@@ -8983,14 +9345,14 @@ pub async fn collect_post_edit_diagnostics(
         if unchecked.is_empty() {
             return None;
         }
-        return Some(format_post_edit_diagnostics(0, &[], &unchecked, &[]));
+        return Some(DiagnosticSetReport::unavailable(unchecked));
     }
 
     if cancel.is_cancelled() {
         for (_, rel_path, _, _) in candidates {
             unchecked.push((rel_path, "diagnostics cancelled".to_string()));
         }
-        return Some(format_post_edit_diagnostics(0, &[], &unchecked, &[]));
+        return Some(DiagnosticSetReport::unavailable(unchecked));
     }
 
     struct SyncedDiagTarget {
@@ -9075,7 +9437,7 @@ pub async fn collect_post_edit_diagnostics(
         if unchecked.is_empty() {
             return None;
         }
-        return Some(format_post_edit_diagnostics(0, &[], &unchecked, &[]));
+        return Some(DiagnosticSetReport::unavailable(unchecked));
     }
 
     let mut reconciled_clients: HashSet<(String, PathBuf)> = HashSet::new();
@@ -9095,6 +9457,18 @@ pub async fn collect_post_edit_diagnostics(
     let mut checked_servers: BTreeSet<String> = BTreeSet::new();
     let mut collected: Vec<(String, Diagnostic)> = Vec::new();
 
+    // All documents have been synchronized. Cargo checks a whole root, so
+    // wait once per server, even when cold indexing exceeds the time budget.
+    // The cache lives for this request only. Per-file pulls still run below.
+    let mut rust_waits = HashMap::new();
+    for target in &synced_targets {
+        if target.family == LanguageFamily::Rust && target.changed_or_opened {
+            reconciled_clients.insert((
+                target.family.id().to_string(),
+                target.client.root_dir.clone(),
+            ));
+        }
+    }
     for target in synced_targets {
         if cancel.is_cancelled() {
             unchecked.push((target.rel_path, "diagnostics cancelled".to_string()));
@@ -9114,6 +9488,7 @@ pub async fn collect_post_edit_diagnostics(
                 target.before_rev,
                 target.before_progress,
                 expect_flycheck,
+                Some(rust_waits.entry(client_key).or_default()),
                 cwd,
                 &cancel,
             )
@@ -9136,7 +9511,9 @@ pub async fn collect_post_edit_diagnostics(
                             .await
                         {
                             Ok((uri, ver, changed)) => fb
-                                .fetch_diagnostics(&uri, ver, rev, prog, changed, cwd, &cancel)
+                                .fetch_diagnostics(
+                                    &uri, ver, rev, prog, changed, None, cwd, &cancel,
+                                )
                                 .await
                                 .map(|rep| (fb.server_id.clone(), rep)),
                             Err(sync_err) => Err(sync_err),
@@ -9159,7 +9536,7 @@ pub async fn collect_post_edit_diagnostics(
                 if let Some(reason) = rep.incomplete_reason {
                     unchecked.push((
                         target.rel_path.clone(),
-                        format!("check still running, results may be incomplete ({reason})"),
+                        format!("partial check, results may be incomplete ({reason})"),
                     ));
                 } else if has_blockers {
                     let blockers = rep
@@ -9193,13 +9570,12 @@ pub async fn collect_post_edit_diagnostics(
         return None;
     }
 
-    let servers_vec: Vec<String> = checked_servers.into_iter().collect();
-    Some(format_post_edit_diagnostics(
-        checked_files,
-        &collected,
-        &unchecked,
-        &servers_vec,
-    ))
+    Some(DiagnosticSetReport {
+        checked: checked_files,
+        items: collected,
+        unchecked,
+        servers: checked_servers.into_iter().collect(),
+    })
 }
 
 /// Re-synchronize currently active language servers after an `undo` restores or deletes files.
@@ -9301,6 +9677,16 @@ pub async fn run_lsp_rename_detailed(
     args: LspRenameArgs,
     cancel: CancellationToken,
 ) -> RebarResult<LspRenameOutcome> {
+    run_lsp_rename_reviewed(manager, cwd, args, cancel, None).await
+}
+
+pub(crate) async fn run_lsp_rename_reviewed(
+    manager: &LspManager,
+    cwd: &Path,
+    args: LspRenameArgs,
+    cancel: CancellationToken,
+    mut review: Option<crate::review::Review>,
+) -> RebarResult<LspRenameOutcome> {
     if args.line < 1 {
         return Err(RebarError::InvalidInput(
             "line must be >= 1 (1-based).".to_string(),
@@ -9329,6 +9715,7 @@ pub async fn run_lsp_rename_detailed(
         .sync_file_from_disk(&target_file, language_id, false)
         .await?;
 
+    client.ensure_swift_index(&cancel).await?;
     let target_text = tokio::fs::read_to_string(&target_file).await?;
     let position = resolve_position_in_text(
         &target_text,
@@ -9414,6 +9801,9 @@ pub async fn run_lsp_rename_detailed(
     }
 
     let Some(workspace_edit) = workspace_edit else {
+        if args.apply && review.is_some() {
+            return Err(crate::review::stale());
+        }
         if args.apply && !args.force {
             if let Some(ref guard) = coverage_guard {
                 if !guard.unlisted_code.is_empty() {
@@ -9441,6 +9831,60 @@ pub async fn run_lsp_rename_detailed(
         });
     };
 
+    let mut input_hashes = BTreeMap::new();
+    if let Some(r) = review.as_mut() {
+        let ops = extract_workspace_ops(&workspace_edit);
+        r.bind(&ops)?;
+        // Bind unlisted code too. Force can acknowledge a reviewed warning,
+        // never a new one discovered after the preview.
+        if let Some(guard) = &coverage_guard {
+            for m in &guard.unlisted_code {
+                r.bind(&(&m.rel_path, &m.code_lines))?;
+            }
+        }
+        let mut new_paths = HashSet::new();
+        for op in &ops {
+            match op {
+                PlannedWorkspaceOp::TextEdits { uri, edits } => {
+                    let path = canonicalize_with_ancestor(&uri.to_file_path().map_err(|_| {
+                        RebarError::InvalidInput("Expected a file URI in rename.".into())
+                    })?);
+                    if new_paths.contains(&path) {
+                        r.bind(&edits)?;
+                        continue;
+                    }
+                    let before = tokio::fs::read_to_string(&path).await?;
+                    let after = apply_text_edits_to_string(&before, edits)?;
+                    r.text(&path, &format_rel_path(&path, cwd), &before, &after)?;
+                    input_hashes.insert(path, sha256_hex(before.as_bytes()));
+                }
+                PlannedWorkspaceOp::CreateFile { uri, .. }
+                | PlannedWorkspaceOp::DeleteFile { uri, .. } => {
+                    let path = canonicalize_with_ancestor(&uri.to_file_path().map_err(|_| {
+                        RebarError::InvalidInput("Expected a file URI in rename.".into())
+                    })?);
+                    if matches!(op, PlannedWorkspaceOp::CreateFile { .. }) {
+                        new_paths.insert(path.clone());
+                    }
+                    r.resource(&path, &serde_json::to_string(op)?)?;
+                }
+                PlannedWorkspaceOp::RenameFile {
+                    old_uri, new_uri, ..
+                } => {
+                    for uri in [old_uri, new_uri] {
+                        let path =
+                            canonicalize_with_ancestor(&uri.to_file_path().map_err(|_| {
+                                RebarError::InvalidInput("Expected a file URI in rename.".into())
+                            })?);
+                        if uri == new_uri {
+                            new_paths.insert(path.clone());
+                        }
+                        r.resource(&path, &serde_json::to_string(op)?)?;
+                    }
+                }
+            }
+        }
+    }
     if !args.apply {
         let mut preview = format_rename_preview(&workspace_edit, cwd).await?;
         if let Some(ref guard) = coverage_guard {
@@ -9450,8 +9894,12 @@ pub async fn run_lsp_rename_detailed(
                 let _ = write!(preview, "\n\n{notice}");
             }
         }
+        let mut tool_result = ToolResult::text(preview);
+        if let Some(r) = review {
+            r.finish(&mut tool_result)?;
+        }
         Ok(LspRenameOutcome {
-            tool_result: ToolResult::text(preview),
+            tool_result,
             mutations: Vec::new(),
             touched_files: Vec::new(),
         })
@@ -9469,8 +9917,20 @@ pub async fn run_lsp_rename_detailed(
                 }
             }
         }
-        let (mut applied, mutations, touched_files) =
-            apply_workspace_edit_to_disk(&client, &workspace_edit, cwd).await?;
+        let reviewed = review.is_some();
+        if let Some(r) = review {
+            r.finish(&mut ToolResult::text(""))?;
+        }
+        if cancel.is_cancelled() {
+            return Err(RebarError::Cancelled("lsp_rename cancelled.".into()));
+        }
+        let (mut applied, mutations, touched_files) = apply_workspace_edit_to_disk(
+            &client,
+            &workspace_edit,
+            cwd,
+            reviewed.then_some(&input_hashes),
+        )
+        .await?;
         if args.diagnostics && !touched_files.is_empty() {
             if let Some(diag_block) =
                 collect_post_edit_diagnostics(manager, cwd, &touched_files, cancel.clone()).await
@@ -9856,6 +10316,61 @@ mod tests {
     }
 
     #[test]
+    fn rust_skips_only_explicitly_ignored_local_index_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in ["data.noindex", "unignored.noindex", "generated"] {
+            std::fs::create_dir(root.join(name)).unwrap();
+        }
+        std::fs::write(root.join(".gitignore"), "/data.noindex\n/generated\n").unwrap();
+        assert_eq!(
+            rust_init_options(root),
+            json!({"files":{"exclude":["data.noindex"]}})
+        );
+        std::fs::write(root.join("rust-analyzer.toml"), "").unwrap();
+        assert_eq!(rust_init_options(root), json!({}));
+    }
+
+    #[test]
+    fn swift_roots_deployment_targets_and_coverage_follow_the_source_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().canonicalize().unwrap();
+        let ios = cwd.join("modules/audio/ios");
+        std::fs::create_dir_all(&ios).unwrap();
+        let file = ios.join("Engine.swift");
+        std::fs::write(&file, "func start() {}\n").unwrap();
+        std::fs::write(
+            ios.join("Audio.podspec"),
+            "s.platforms = {\n  :ios => '18.0',\n}\n",
+        )
+        .unwrap();
+        assert_eq!(ios_deployment_target(&ios, &cwd).as_deref(), Some("18.0"));
+        assert_eq!(
+            detect_language(&file),
+            Some((LanguageFamily::Swift, "swift"))
+        );
+        assert_eq!(
+            find_project_root_for_family(LanguageFamily::Swift, &file, &cwd),
+            ios
+        );
+        let pkg = cwd.join("modules/audio");
+        std::fs::write(pkg.join("Package.swift"), "").unwrap();
+        assert_eq!(
+            find_project_root_for_family(LanguageFamily::Swift, &file, &cwd),
+            pkg
+        );
+        assert_eq!(infer_workspace_root_for_path(&file), pkg);
+        assert!(is_test_path("SoundTests.swift"));
+        let (code, text) = classify_file_symbol_mentions(
+            &file,
+            "func start() {}\n// start\nlet label = \"start\"\nlet s = \"\\(start())\"\n",
+            "start",
+        );
+        assert_eq!(code, vec![1, 4]);
+        assert_eq!(text, vec![2, 3]);
+    }
+
+    #[test]
     fn is_test_path_classifies_directories_and_filenames() {
         for path in [
             "tests/unit.rs",
@@ -10164,7 +10679,7 @@ mod tests {
         }))
         .unwrap();
 
-        let applied = apply_workspace_edit_files(&edit, &cwd).await.unwrap();
+        let applied = apply_workspace_edit_files(&edit, &cwd, None).await.unwrap();
         assert_eq!(applied.mutations.len(), 2);
         assert_eq!(applied.touched_files.len(), 2);
 
@@ -10266,7 +10781,7 @@ mod tests {
         }))
         .unwrap();
 
-        let applied = apply_workspace_edit_files(&edit, &cwd).await.unwrap();
+        let applied = apply_workspace_edit_files(&edit, &cwd, None).await.unwrap();
         assert_eq!(applied.mutations.len(), 3);
 
         // 1. Edited + renamed file coalesced into one mutation.
@@ -11449,6 +11964,7 @@ while True:
                 rev,
                 before,
                 changed,
+                None,
                 &cwd,
                 &CancellationToken::new(),
             )
@@ -11475,6 +11991,7 @@ while True:
                 rev1,
                 before1,
                 changed1,
+                None,
                 &cwd,
                 &CancellationToken::new(),
             )
@@ -11502,6 +12019,7 @@ while True:
                 after_save_rev,
                 after_save_prog,
                 false,
+                None,
                 &cwd,
                 &CancellationToken::new(),
             )
@@ -11530,6 +12048,7 @@ while True:
                 rev3,
                 before3,
                 true,
+                None,
                 &cwd,
                 &CancellationToken::new(),
             )
