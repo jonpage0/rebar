@@ -20,6 +20,7 @@ const EMBEDDED_PLUGIN_JSON: &str = include_str!("../packaging/plugin.json");
 const EMBEDDED_MCP_CONFIG_JSON: &str = include_str!("../packaging/mcp_config.json");
 const EMBEDDED_LAUNCH_SH: &str = include_str!("../packaging/bin/launch.sh");
 const EMBEDDED_RULES_MD: &str = include_str!("../rules/rebar.md");
+const CLAUDE_TOOL_HINT: &str = "If a chosen Rebar tool is deferred, load just that tool with `ToolSearch` (for example, `select:mcp__rebar__lsp_rename`).";
 const EMBEDDED_SKILL_MD: &str = include_str!("../skills/rebar/SKILL.md");
 const EMBEDDED_README_MD: &str = include_str!("../packaging/README.md");
 const EMBEDDED_LOGO_SVG: &str = include_str!("../packaging/assets/logo.svg");
@@ -72,9 +73,8 @@ pub struct InstallTarget {
     pub config_dir: PathBuf,
     /// For Antigravity/Custom: `config/plugins/rebar`. For Claude/Codex/OpenCode: the config file (`~/.claude.json`, `config.toml`, or `opencode.json`).
     pub plugin_dir: PathBuf,
-    /// Opt-in instruction file (`rules/AGENTS.md` inside Antigravity plugin, `CLAUDE.md` for Claude Code,
-    /// `AGENTS.md` for Codex and OpenCode) written only when `--with-rules` is passed and stripped
-    /// otherwise so stale rule walls are cleaned up on upgrade or uninstall.
+    /// Managed session-start guidance in the profile's instruction file.
+    /// Omitted when the user opts out with `--no-rules`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rules_path: Option<PathBuf>,
     /// On-demand `skills/rebar/SKILL.md` playbook path (inside `plugins/rebar/` for Antigravity,
@@ -860,13 +860,17 @@ fn write_atomic_following_symlink(path: &Path, contents: &str) -> RebarResult<()
     write_atomic_text(&target, contents)
 }
 
-fn apply_opt_in_rules_install(rules_path: &Path, dry_run: bool) -> RebarResult<(String, String)> {
+fn apply_opt_in_rules_install(
+    rules_path: &Path,
+    rules_body: &str,
+    dry_run: bool,
+) -> RebarResult<(String, String)> {
     let existing = match fs::read_to_string(rules_path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(err) => return Err(err.into()),
     };
-    let (next, action) = upsert_managed_rules_block(&existing, EMBEDDED_RULES_MD)?;
+    let (next, action) = upsert_managed_rules_block(&existing, rules_body)?;
     let label = match (dry_run, action) {
         (true, RulesBlockAction::Added) => "would add",
         (true, RulesBlockAction::Updated) => "would update",
@@ -964,18 +968,24 @@ fn apply_skill_uninstall(
 }
 
 fn apply_rules_for_target(
-    rules_path: Option<&Path>,
-    with_rules: bool,
-    dry_run: bool,
+    target: &InstallTarget,
+    options: &InstallOptions,
 ) -> RebarResult<(Option<String>, Option<String>)> {
-    let Some(rp) = rules_path else {
+    let Some(rp) = target.rules_path.as_deref() else {
         return Ok((None, None));
     };
-    if with_rules {
-        let (p, act) = apply_opt_in_rules_install(rp, dry_run)?;
+    if options.with_rules {
+        let claude_rules;
+        let rules = if target.kind == TargetKind::Claude {
+            claude_rules = format!("{}\n\n{CLAUDE_TOOL_HINT}", EMBEDDED_RULES_MD.trim_end());
+            claude_rules.as_str()
+        } else {
+            EMBEDDED_RULES_MD
+        };
+        let (p, act) = apply_opt_in_rules_install(rp, rules, options.dry_run)?;
         Ok((Some(p), Some(act)))
     } else {
-        match apply_rules_uninstall(rp, dry_run)? {
+        match apply_rules_uninstall(rp, options.dry_run)? {
             Some((p, act)) => Ok((Some(p), Some(act))),
             None => Ok((None, None)),
         }
@@ -1971,11 +1981,7 @@ fn install_claude_target(
     let legacy_mcp = has_claude_legacy_entries(&target.plugin_dir);
     let mut warnings = Vec::new();
 
-    let (rules_path, rules_action) = apply_rules_for_target(
-        target.rules_path.as_deref(),
-        options.with_rules,
-        options.dry_run,
-    )?;
+    let (rules_path, rules_action) = apply_rules_for_target(target, options)?;
     let (skill_path, skill_action) = apply_skill_for_target(
         target.skill_path.as_deref(),
         options.with_skill,
@@ -2074,11 +2080,7 @@ fn install_codex_target(
         ));
     }
 
-    let (rules_path, rules_action) = apply_rules_for_target(
-        target.rules_path.as_deref(),
-        options.with_rules,
-        options.dry_run,
-    )?;
+    let (rules_path, rules_action) = apply_rules_for_target(target, options)?;
     let (skill_path, skill_action) = apply_skill_for_target(
         target.skill_path.as_deref(),
         options.with_skill,
@@ -2284,11 +2286,7 @@ fn install_opencode_target(
         ));
     }
 
-    let (rules_path, rules_action) = apply_rules_for_target(
-        target.rules_path.as_deref(),
-        options.with_rules,
-        options.dry_run,
-    )?;
+    let (rules_path, rules_action) = apply_rules_for_target(target, options)?;
     let (skill_path, skill_action) = apply_skill_for_target(
         target.skill_path.as_deref(),
         options.with_skill,
@@ -3157,6 +3155,12 @@ command = "other"
         assert!(codex_after.starts_with(personal_codex.trim_end()));
         assert!(codex_after.contains(RULES_BLOCK_START));
         assert!(codex_after.contains(RULES_BLOCK_END));
+        assert!(codex_after.contains(&render_managed_rules_block(EMBEDDED_RULES_MD)));
+        assert!(codex_after.contains("Use native tools for routine edits"));
+        assert!(!codex_after.contains("ToolSearch"));
+        assert!(!codex_after.contains("After code edits run"));
+        assert!(claude_after.contains(CLAUDE_TOOL_HINT));
+        assert!(claude_after.contains(EMBEDDED_RULES_MD.trim()));
 
         assert!(alt_claude.join("CLAUDE.md").is_file());
 

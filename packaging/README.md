@@ -4,7 +4,7 @@
 
 # Rebar Plugin
 
-LSP, AST, persistent eval, and transactional edits for AI coding agents — 11 lean eager local MCP tools + compact 4-line routing rules + bundled `rebar` skill backed by one native Rust binary ([rebar.fm](https://rebar.fm)).
+Rebar adds 11 local MCP tools for code navigation, syntax search, persistent computation and transactional edits. Its startup guidance favors native tools for routine tasks. The bundled `rebar` skill covers advanced syntax. [Rebar](https://rebar.fm) runs as one native Rust binary.
 
 ## Tools
 
@@ -15,6 +15,12 @@ LSP, AST, persistent eval, and transactional edits for AI coding agents — 11 l
 - **Persistent kernels & workspace lifecycle (`eval`, `open_workspace`, `close_workspace`):** Stateful Python (`py`) and JavaScript/Bun (`js`) kernels with `tool.lsp` / `tool.ast_grep` / `tool.read` bridges and searchable `res_N` output handles.
 
 - **Review and retrieval** — Preview `ast_edit` or `lsp_rename`, read the diff via `result_read`, and repeat with the returned `plan_id` and `apply: true`. Use `lsp` with `action: "locate"` to validate indexed code in the active worktree. Batch diagnostics with `files`.
+
+## When to reach for Rebar
+
+Use native tools for routine tasks. For a public JS or TypeScript rename use `include_reexports: true` on the declaration to review related exports and callers together. To reverse an in-place edit while keeping newer changes on separate lines, use `undo` with `tx_id` and `preserve_edits: true`. Overlapping or ambiguous edits stop the reversal.
+
+For repeated analysis, `ast_grep` with `captures: true` saves each named syntax node's type, text and relative UTF-8 byte range. Use `result_read` for pages or `(await tool.result("res_1")).items` inside `eval` with the actual saved ID.
 
 ## Runtime & Verification
 

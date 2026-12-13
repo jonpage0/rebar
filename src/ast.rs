@@ -64,6 +64,9 @@ pub struct AstGrepArgs {
     /// Optional number of surrounding context lines.
     #[serde(default)]
     pub context: Option<usize>,
+    /// Save the named captures with each result for later programmatic use.
+    #[serde(default)]
+    pub captures: bool,
 }
 
 /// Arguments for the `ast_edit` tool (excluding `workspace`).
@@ -387,6 +390,7 @@ struct GrepMatch {
     end_line: usize,
     end_col: usize,
     text: String,
+    captures: Option<serde_json::Value>,
     context_lines: Vec<(usize, String, bool)>,
 }
 
@@ -475,6 +479,62 @@ fn required_grep_literals(pattern: &Pattern) -> Vec<String> {
     terms.into_iter().take(2).map(str::to_owned).collect()
 }
 
+// Limit additional data independently of the match count. Return an explicit
+// error if a capture would be lost, so an analysis cannot silently undercount.
+#[derive(Default)]
+struct CaptureBudget {
+    nodes: usize,
+    text_bytes: usize,
+}
+
+impl CaptureBudget {
+    fn collect<D: ast_grep_core::Doc>(
+        &mut self,
+        hit: &ast_grep_core::NodeMatch<'_, D>,
+    ) -> RebarResult<serde_json::Value> {
+        use ast_grep_core::meta_var::MetaVariable;
+        let env = hit.get_env();
+        let start = hit.range().start;
+        let mut captures = serde_json::Map::new();
+        for var in env.get_matched_variables() {
+            let (name, nodes) = match var {
+                MetaVariable::Capture(name, _) => {
+                    let nodes = env.get_match(&name).cloned().into_iter().collect();
+                    (name, nodes)
+                }
+                MetaVariable::MultiCapture(name) => {
+                    let mut nodes = env.get_multiple_matches(&name);
+                    nodes.retain(|n| n.is_named() && !n.is_extra());
+                    (name, nodes)
+                }
+                _ => continue,
+            };
+            let mut values = Vec::new();
+            for node in nodes {
+                let span = node.range();
+                if span.start < start || span.end > hit.range().end {
+                    return Err(RebarError::External(
+                        "Captured node was outside its match.".into(),
+                    ));
+                }
+                self.nodes += 1;
+                self.text_bytes = self.text_bytes.saturating_add(span.len());
+                if self.nodes > 100_000 || self.text_bytes > 8 * 1024 * 1024 {
+                    return Err(RebarError::InvalidInput(
+                        "Capture budget exceeded. Narrow the search or omit captures.".into(),
+                    ));
+                }
+                values.push(serde_json::json!({
+                    "kind":node.kind(), "text":node.text(),
+                    "start_byte":span.start-start, "end_byte":span.end-start,
+                }));
+            }
+            captures.insert(name, serde_json::Value::Array(values));
+        }
+        Ok(serde_json::Value::Object(captures))
+    }
+}
+
 fn execute_ast_grep(
     cwd: &Path,
     args: &AstGrepArgs,
@@ -504,6 +564,7 @@ fn execute_ast_grep(
 
     let context = args.context.unwrap_or(0);
     let mut matches: Vec<GrepMatch> = Vec::new();
+    let mut capture_budget = CaptureBudget::default();
     let mut hit_collect_cap = false;
     let mut compiled_any_lang = explicit_lang.is_some();
     let mut first_pattern_err: Option<String> = None;
@@ -577,6 +638,10 @@ fn execute_ast_grep(
                 end_line,
                 end_col,
                 text: matched_text,
+                captures: args
+                    .captures
+                    .then(|| capture_budget.collect(&node_match))
+                    .transpose()?,
                 context_lines,
             });
         }
@@ -644,7 +709,11 @@ fn execute_ast_grep(
         .collect::<HashSet<_>>()
         .len();
     let total = matches.len();
-    let preview_cap = args.limit.unwrap_or(DEFAULT_PREVIEW_ITEMS);
+    let preview_cap = args.limit.unwrap_or(if args.captures {
+        3
+    } else {
+        DEFAULT_PREVIEW_ITEMS
+    });
 
     let match_word = if total == 1 { "match" } else { "matches" };
     let file_word = if file_count == 1 { "file" } else { "files" };
@@ -659,16 +728,20 @@ fn execute_ast_grep(
         .collect();
     let items = serde_json::Value::Array(
         matches
-            .iter()
+            .iter_mut()
             .map(|m| {
-                serde_json::json!({
+                let mut item = serde_json::json!({
                     "path": m.rel_path,
                     "line": m.start_line,
                     "column": m.start_col,
                     "end_line": m.end_line,
                     "end_column": m.end_col,
                     "text": m.text,
-                })
+                });
+                if let Some(captures) = m.captures.take() {
+                    item["captures"] = captures;
+                }
+                item
             })
             .collect(),
     );
@@ -683,7 +756,8 @@ fn execute_ast_grep(
         all_formatted.join("\n")
     };
 
-    let body_byte_budget = preview_bytes.saturating_sub(AST_PREVIEW_FOOTER_RESERVE);
+    let footer_reserve = AST_PREVIEW_FOOTER_RESERVE + if args.captures { 160 } else { 0 };
+    let body_byte_budget = preview_bytes.saturating_sub(footer_reserve);
     let mut preview_lines: Vec<String> = Vec::with_capacity(total.min(preview_cap) + 1);
     let mut used_bytes: usize = 0;
     let mut byte_capped = false;
@@ -1511,6 +1585,32 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn captures_keep_typed_nodes_and_enforce_both_budgets() {
+        let ast = SupportLang::TypeScript.ast_grep("call('è', /* note */ n + 1, 5_000)");
+        let hit = ast.root().find("$FN($$$ARGS)").unwrap();
+        let result = CaptureBudget::default().collect(&hit).unwrap();
+        assert_eq!(result["FN"][0]["text"], "call");
+        assert_eq!(result["ARGS"][0]["kind"], "string");
+        assert_eq!(result["ARGS"][1]["text"], "n + 1");
+        assert_eq!(result["ARGS"][2]["text"], "5_000");
+        for capture in result["ARGS"].as_array().unwrap() {
+            let start = capture["start_byte"].as_u64().unwrap() as usize;
+            let end = capture["end_byte"].as_u64().unwrap() as usize;
+            assert_eq!(&hit.text()[start..end], capture["text"]);
+        }
+        let mut by_count = CaptureBudget {
+            nodes: 100_000,
+            text_bytes: 0,
+        };
+        assert!(by_count.collect(&hit).is_err());
+        let mut by_size = CaptureBudget {
+            nodes: 0,
+            text_bytes: 8 * 1024 * 1024,
+        };
+        assert!(by_size.collect(&hit).is_err());
+    }
+
+    #[test]
     fn grep_prefilter_only_uses_required_named_text() {
         let lang = SupportLang::TypeScript;
         let pat = compile_pattern("console.debug($$$ARGS)", lang).unwrap();
@@ -1540,6 +1640,7 @@ mod tests {
                     glob: None,
                     limit: Some(1),
                     context: Some(1),
+                    captures: false,
                 },
                 CancellationToken::new(),
             )
@@ -1587,6 +1688,7 @@ mod tests {
                 glob: None,
                 limit: None,
                 context: None,
+                captures: false,
             },
             CancellationToken::new(),
         )
@@ -1630,6 +1732,7 @@ mod tests {
                 glob: Some("*.ts".to_string()),
                 limit: None,
                 context: None,
+                captures: false,
             },
             CancellationToken::new(),
         )
@@ -1653,6 +1756,7 @@ mod tests {
                 glob: None,
                 limit: Some(1),
                 context: Some(1),
+                captures: false,
             },
             CancellationToken::new(),
         )
@@ -1679,6 +1783,7 @@ mod tests {
                 glob: None,
                 limit: None,
                 context: None,
+                captures: false,
             },
             CancellationToken::new(),
         )
@@ -1901,6 +2006,7 @@ mod tests {
                 glob: None,
                 limit: None,
                 context: None,
+                captures: false,
             },
             token.clone(),
         )
@@ -1944,6 +2050,7 @@ mod tests {
                 glob: None,
                 limit: None,
                 context: Some(usize::MAX),
+                captures: false,
             },
             CancellationToken::new(),
         )
@@ -2023,6 +2130,7 @@ mod tests {
                 glob: None,
                 limit: None,
                 context: None,
+                captures: false,
             },
             CancellationToken::new(),
         )
@@ -2081,6 +2189,7 @@ mod tests {
                 glob: None,
                 limit: None,
                 context: None,
+                captures: false,
             },
             CancellationToken::new(),
         )

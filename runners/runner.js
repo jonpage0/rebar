@@ -219,10 +219,14 @@
 
   const createRequireFn = mod.createRequire || (mod.default && mod.default.createRequire);
 
+  // A kernel can change directories between cells. Resolve against the current
+  // cell's working directory, even when the model saves a reference to require.
+  const localRequire = () => createRequireFn(path.join(process.cwd(), '__eval__.cjs'));
   function cellRequire(specifier) {
-    const req = createRequireFn(path.join(process.cwd(), '__eval__.cjs'));
-    return req(specifier);
+    return localRequire()(specifier);
   }
+  cellRequire.resolve = (specifier, options) => localRequire().resolve(specifier, options);
+  cellRequire.resolve.paths = (specifier) => localRequire().resolve.paths(specifier);
 
   function resolveExportTarget(entry, conditions) {
     if (typeof entry === 'string') return entry;

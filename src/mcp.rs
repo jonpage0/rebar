@@ -32,7 +32,7 @@ pub const SERVER_NAME: &str = "rebar";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 pub const SERVER_INSTRUCTIONS: &str = "\
-Rebar provides local LSP navigation/impact/diagnostics, semantic renames (`lsp_rename`), AST search/rewrites (`ast_grep`, `ast_edit`), snapshot-verified `snapshot_read`/`block_edit`, transactional `undo`, and persistent Python/JS `eval`. Pass a `workspace` handle or absolute directory path (auto-reuses open handles), or omit `workspace` when targeting an absolute `file`/`path`. Preview `lsp_rename` and `ast_edit`, then pass `plan_id` with `apply: true`. Use `result_read` for saved pages. Report LSP startup failures or unchecked files instead of assuming zero errors.";
+Prefer native tools for routine work. Rebar offers lsp impact/diagnostics, ast_grep, guarded snapshot_read + block_edit, undo, result_read and persistent eval. Preview lsp_rename or ast_edit, check coverage, repeat with plan_id and apply: true. Use the same workspace path or handle. Report unchecked diagnostics.";
 
 /// Measured byte size and estimated token footprint of Rebar's MCP startup metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -116,7 +116,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
         })),
         McpTool::new(
             "eval",
-            "Use result_read for saved pages. Run stateful Python (`py`) or JS/Bun (`js`) in a persistent workspace kernel. Inside cells, await `tool.lsp`, `tool.ast_grep`, `tool.snapshot_read`, `tool.result`, `tool.last_result`, or `tool.results`.",
+            "Persistent Python/JS as the host user. Print answers. Reuse (await tool.result('res_N')).items across turns. Await tool.ast_grep, tool.lsp, tool.snapshot_read, tool.last_result or tool.results. Page with result_read.",
             json!({
                 "type": "object",
                 "properties": {
@@ -218,7 +218,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
         ),
         McpTool::new(
             "ast_grep",
-            "Search code by AST syntax pattern (`$X` node, `$$$ARGS` sequence), ignoring comments and strings. Language is inferred per file extension when `lang` is omitted.",
+            "Match syntax ($X node, $$$ARGS sequence). For analysis use captures:true with a small preview. Saved rows include path, line, text and captures.NAME arrays of {kind,text,start_byte,end_byte}.",
             json!({
                 "type": "object",
                 "properties": {
@@ -227,7 +227,8 @@ pub fn builtin_catalog() -> Vec<McpTool> {
                     "lang": { "type": "string", "minLength": 1 },
                     "path": { "type": "string" },
                     "glob": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1 },
+                    "limit": { "type": "integer", "minimum": 1, "description":"Preview rows only." },
+                    "captures": {"type":"boolean","description":"Save named syntax nodes for eval or result_read. Default false."},
                     "context": { "type": "integer", "minimum": 0 }
                 },
                 "required": ["pat"],
@@ -306,7 +307,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
         ),
         McpTool::new(
             "lsp_rename",
-            "Semantic cross-file symbol rename via LSP with workspace coverage guard. Preview first. Repeat with `plan_id` and `apply: true` (`force: true` only after verifying unlisted code mentions are unrelated).",
+            "Preview a semantic rename. For project-wide JS/TS renames set include_reexports:true. Check the preview and repeat with plan_id and apply:true.",
             json!({
                 "type": "object",
                 "properties": {
@@ -315,6 +316,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
                     "line": { "type": "number", "minimum": 1 },
                     "symbol": { "type": "string", "minLength": 1 },
                     "new_name": { "type": "string", "minLength": 1 },
+                    "include_reexports": {"type":"boolean","description":"Follow unaliased JS/TS exports and consumers in one transaction. Retain explicit aliases and object keys."},
                     "plan_id": {"type":"string","description":"Required on apply. Copy from the preview."},
                     "apply": {
                         "type": "boolean",
@@ -335,7 +337,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
         ),
         McpTool::new(
             "undo",
-            "Reverse a persisted multi-file `tx_N` edit transaction with SHA-256 conflict checks.",
+            "Undo a tx_N. Set preserve_edits:true to retain newer work on other lines. Overlaps and ambiguous matches stop the entire reversal.",
             json!({
                 "type": "object",
                 "properties": {
@@ -352,6 +354,7 @@ pub fn builtin_catalog() -> Vec<McpTool> {
                         "type": "boolean",
                         "description": "Check conflicts and preview reversal without writing."
                     },
+                    "preserve_edits": {"type":"boolean","description":"In-place text edits only. Incompatible with force."},
                     "force": {
                         "type": "boolean",
                         "description": "Overwrite conflicting changes on disk."

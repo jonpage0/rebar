@@ -943,6 +943,33 @@ print(r1.text + '|' + r2.text);
       });
     });
 
+    test('require.resolve follows the current workspace across cells', async () => {
+      const base = await mkdtemp(join(tmpdir(), 'rebar-resolve-'));
+      try {
+        const sibling = join(base, 'sibling');
+        await mkdir(sibling);
+        await writeFile(join(base, 'local.cjs'), 'module.exports = 1;');
+        await writeFile(join(sibling, 'local.cjs'), 'module.exports = 2;');
+        await withWorker(command, [JS_RUNNER], async (client) => {
+          const first = await client.eval(
+            'const resolveHere = require.resolve; print(require(resolveHere("./local.cjs")))',
+            { cwd: base },
+          );
+          expect(first.stdout.trim()).toBe('1');
+          const next = await client.eval(
+            'print(require(resolveHere("./local.cjs")), typeof require(require.resolve("node:path")).join)',
+            { cwd: sibling },
+          );
+          expect(next.stdout.trim()).toBe('2 function');
+          const absent = await client.eval('require.resolve("./absent.cjs")', { cwd: sibling });
+          expect(absent.ok).toBe(false);
+          expect(absent.error).toContain('absent.cjs');
+        });
+      } finally {
+        await rm(base, { recursive: true, force: true });
+      }
+    });
+
     test('supports cwd switching, survives exceptions/SyntaxError/process.exit, and handles SIGINT', async () => {
       const dir = await mkdtemp(join(tmpdir(), 'agy-js-cwd-'));
       try {

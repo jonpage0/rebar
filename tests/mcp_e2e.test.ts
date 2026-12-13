@@ -161,6 +161,11 @@ test('listTools exposes exactly the 11 complementary tools with no legacy or con
     expect(undoProps.list?.type).toBe('boolean');
     expect(undoProps.dry_run?.type).toBe('boolean');
     expect(undoProps.force?.type).toBe('boolean');
+    expect(undoProps.preserve_edits?.type).toBe('boolean');
+    for (const [name, flag] of [['lsp_rename', 'include_reexports'], ['ast_grep', 'captures']] as const) {
+      const props = tools.find(tool => tool.name === name)!.inputSchema.properties as Record<string, {type: string}>;
+      expect(props[flag]?.type).toBe('boolean');
+    }
 
     const snapshotReadTool = tools.find(t => t.name === 'snapshot_read')!;
     const readProps = snapshotReadTool.inputSchema.properties as Record<string, unknown>;
@@ -476,6 +481,85 @@ test('ast_edit and lsp_rename preview without writing; apply respects syntax and
   });
 }, 45_000);
 
+for (const server of ['tsrs', 'tsgo']) {
+  test.skipIf(!Bun.which(server))(`project rename follows re-exports in one guarded transaction via ${server}`, async () => {
+    await withServer(async ({ call, callRaw, cwd }) => {
+      const before = {
+        'lib.ts': 'export function rank(n: number) { return n; }\nexport const api = { rank };\n',
+        'barrel.ts': '/*🍋*/ export { rank, rank as mobile } from "./lib";\n',
+        'entry.ts': 'export { rank, mobile } from "./barrel";\n',
+        'app.ts': 'import { rank, mobile } from "./entry";\nimport * as bar from "./barrel";\nexport const stats = { rank };\nexport const total = rank(1) + mobile(2) + bar.rank(3);\n',
+        'alias.ts': 'import { rank as order } from "./entry";\nexport const x = order(42);\n',
+        'other.ts': 'export const rank = "rank";\n',
+      };
+      const after = {
+        'lib.ts': 'export function score(n: number) { return n; }\nexport const api = { rank: score };\n',
+        'barrel.ts': '/*🍋*/ export { score, score as mobile } from "./lib";\n',
+        'entry.ts': 'export { score, mobile } from "./barrel";\n',
+        'app.ts': 'import { score, mobile } from "./entry";\nimport * as bar from "./barrel";\nexport const stats = { rank: score };\nexport const total = score(1) + mobile(2) + bar.score(3);\n',
+        'alias.ts': 'import { score as order } from "./entry";\nexport const x = order(42);\n',
+        'other.ts': before['other.ts'],
+      };
+      async function check(files: Record<string, string>) {
+        for (const [file, expected] of Object.entries(files)) {
+          expect(await readFile(join(cwd, file), 'utf8')).toBe(expected);
+        }
+      }
+      await writeFile(join(cwd, 'tsconfig.json'), '{}');
+      for (const [file, content] of Object.entries(before)) await writeFile(join(cwd, file), content);
+      const workspace = await openWorkspace(callRaw, cwd);
+      const local = { workspace, file: 'lib.ts', line: 1, symbol: 'rank', new_name: 'score' };
+      const target = { ...local, include_reexports: true };
+      const ordinary = await call('lsp_rename', local);
+      expect(ordinary).toContain('score as rank');
+      const preview = await call('lsp_rename', target);
+      expect(preview).toContain('Includes 2 unaliased re-export');
+      expect(preview).toContain('other.ts');
+      expect(preview).toContain('export const rank = "rank"');
+      expect(preview).not.toContain('score as rank');
+      await check(before);
+      const apply = { ...target, apply: true, plan_id: planId(preview) };
+      expect(await call('lsp_rename', apply, true)).toContain('Refused to apply');
+      expect(await call('lsp_rename', { ...apply, force: true, plan_id: planId(ordinary) }, true)).toContain('Preview again');
+      // Changing the warning on the same line must invalidate even a forced plan.
+      const other = join(cwd, 'other.ts');
+      await writeFile(other, 'export const rank = "different";\n');
+      expect(await call('lsp_rename', { ...apply, force: true }, true)).toContain('Preview again');
+      await writeFile(other, before['other.ts']);
+      const consumer = join(cwd, 'app.ts');
+      await writeFile(consumer, before['app.ts'] + '// concurrent change\n');
+      expect(await call('lsp_rename', { ...apply, force: true }, true)).toContain('Preview again');
+      await writeFile(consumer, before['app.ts']);
+      await check(before);
+      const barrel = join(cwd, 'barrel.ts');
+      const collision = before['barrel.ts'] + 'export const score = 2;\n';
+      await writeFile(barrel, collision);
+      expect(await call('lsp_rename', target, true)).toContain('already exports');
+      await check({ ...before, 'barrel.ts': collision });
+      await writeFile(barrel, before['barrel.ts']);
+      const fresh = await call('lsp_rename', target);
+      const result = await call('lsp_rename', { ...apply, force: true, plan_id: planId(fresh), diagnostics: true });
+      expect(result).toContain('Transaction: tx_1');
+      expect(result).toContain('0 errors');
+      await check(after);
+      expect(await call('undo', { workspace, list: true })).toContain('transactions (1)');
+      const later = '// user work\n';
+      await writeFile(consumer, after['app.ts'] + later);
+      const undo = { workspace, tx_id: 'tx_1', preserve_edits: true };
+      expect(await call('undo', { workspace, tx_id: 'tx_1' }, true)).toContain('Cannot undo');
+      expect(await call('undo', { ...undo, dry_run: true })).toContain('preserve newer edits');
+      const conflict = after['app.ts'].replace('score(1)', 'score(100)') + later;
+      await writeFile(consumer, conflict);
+      expect(await call('undo', undo, true)).toContain('Cannot undo');
+      await check({ ...after, 'app.ts': conflict });
+      await writeFile(consumer, after['app.ts'] + later);
+      expect(await call('undo', undo)).toContain('Undid tx_1');
+      await check({ ...before, 'app.ts': before['app.ts'] + later });
+    }, { env: { REBAR_TS_SERVER: server } });
+  }, 60_000);
+}
+
+
 test('cold snapshot_read + block_edit (line edit, stale refusal, PUT N*:, cross-file CUT/PUT move)', async () => {
   await withServer(async ({ call, callRaw, cwd: root }) => {
     const linesFile = join(root, 'lines.txt');
@@ -571,6 +655,42 @@ test('cold snapshot_read + block_edit (line edit, stale refusal, PUT N*:, cross-
     expect(finalB).toBe(
       'export function helper(n: number): number {\n  return n * 2;\n}\nexport const existing = 1;\n',
     );
+  });
+}, 30_000);
+
+test('saved captures expose syntax to JS, Python and result_read without another source scan', async () => {
+  await withServer(async ({ call, cwd }) => {
+    const file = join(cwd, 'calls.ts');
+    await writeFile(file, [
+      'publish("🍋", /* message */ 2_000, payload);',
+      'publish("test", config.wait ?? 999);',
+      'publish();',
+      'publish(log(2, 3), 15);',
+    ].join('\n'));
+    const args = { workspace: cwd, path: 'calls.ts', pat: 'publish($$$ARGS)' };
+    const plain = await call('ast_grep', args);
+    expect(plain).not.toContain('row.captures');
+    const plainPage = JSON.parse(await call('result_read', { workspace: cwd, id: 'res_1' }));
+    expect(plainPage.items[0].captures).toBeUndefined();
+    const preview = await call('ast_grep', { ...args, captures: true, limit: 1 });
+    expect(preview).toContain('4 total, showing 1');
+    expect(preview).toContain("tool.result('res_2')");
+    await rm(file);
+    const page = JSON.parse(await call('result_read', { workspace: cwd, id: 'res_2' }));
+    const first = page.items[0];
+    expect(first.captures.ARGS.map((n: {kind: string}) => n.kind)).toEqual(['string', 'number', 'identifier']);
+    const delay = first.captures.ARGS[1];
+    expect(delay.text).toBe('2_000');
+    expect(Buffer.from(first.text).subarray(delay.start_byte, delay.end_byte).toString()).toBe('2_000');
+    expect(page.items[1].captures.ARGS[1].kind).toBe('binary_expression');
+    expect(page.items[2].captures.ARGS).toEqual([]);
+    expect(page.items[3].captures.ARGS[0].text).toBe('log(2, 3)');
+    const js = await call('eval', { workspace: cwd, language: 'js',
+      code: "const rows=(await tool.result('res_2')).items; print(rows.map(r=>r.captures.ARGS.length).join(','))" });
+    expect(js).toContain('3,2,0,2');
+    const py = await call('eval', { workspace: cwd, language: 'py',
+      code: "print((await tool.result('res_2')).items[3]['captures']['ARGS'][1]['text'])" });
+    expect(py).toContain('15');
   });
 }, 30_000);
 
@@ -1329,7 +1449,9 @@ test('durable edit journal survives MCP server restart, supports offline rebar u
     expect(dryJson.dry_run).toBe(true);
     expect(await readFile(target, 'utf8')).toBe(modified);
 
-    const undoProc = Bun.spawnSync([BIN, 'undo', '--workspace', cwd, '--tx-id', 'tx_1'], {
+    const later = 'user=true\n';
+    await writeFile(target, modified + later);
+    const undoProc = Bun.spawnSync([BIN, 'undo', '--workspace', cwd, '--tx-id', 'tx_1', '--preserve-edits'], {
       cwd: REPO_ROOT,
       env: cliEnv,
       stdout: 'pipe',
@@ -1337,7 +1459,7 @@ test('durable edit journal survives MCP server restart, supports offline rebar u
     });
     expect(undoProc.exitCode).toBe(0);
     expect(undoProc.stdout.toString()).toContain('Undid tx_1');
-    expect(await readFile(target, 'utf8')).toBe(original);
+    expect(await readFile(target, 'utf8')).toBe(original + later);
 
     // rebar doctor --json reports schema_footprint alongside binaries and profiles.
     const docProc = Bun.spawnSync([BIN, 'doctor', '--json'], {

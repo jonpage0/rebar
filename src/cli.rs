@@ -69,10 +69,10 @@ pub enum Command {
         /// Remove legacy `agy-devkit`/`agy-rebar` plugins, standalone MCP entries, and old rule symlinks.
         #[arg(long)]
         clean_legacy: bool,
-        /// Compatibility alias (compact 4-line routing rules are installed by default; pass --no-rules to opt out).
+        /// Compatibility alias. Session guidance is installed by default.
         #[arg(long, hide = true, conflicts_with = "no_rules")]
         with_rules: bool,
-        /// Skip installing the compact 4-line rebar routing rules in Antigravity's plugin rules and Claude/Codex/OpenCode CLAUDE.md/AGENTS.md (removes managed rebar blocks if present).
+        /// Skip the selective session guidance and remove existing managed Rebar blocks.
         #[arg(long)]
         no_rules: bool,
         /// Skip installing the on-demand `rebar` skill (SKILL.md) into harness skill directories.
@@ -141,6 +141,9 @@ pub enum Command {
         /// Overwrite newer conflicting changes on disk.
         #[arg(long)]
         force: bool,
+        /// Keep later edits on other lines of an in-place text change.
+        #[arg(long, conflicts_with = "force")]
+        preserve_edits: bool,
         /// Output machine-readable JSON instead of human-readable text.
         #[arg(long)]
         json: bool,
@@ -869,6 +872,7 @@ pub async fn run() -> RebarResult<()> {
             list,
             dry_run,
             force,
+            preserve_edits,
             json,
         } => {
             let args = UndoArgs {
@@ -876,6 +880,7 @@ pub async fn run() -> RebarResult<()> {
                 list,
                 dry_run,
                 force,
+                preserve_edits,
             };
             let (cwd, outcome) = run_cli_undo(workspace, &args)?;
             if json {
@@ -1261,6 +1266,7 @@ mod tests {
                 list: false,
                 dry_run: true,
                 force: true,
+                preserve_edits: false,
                 json: true,
             })
         );

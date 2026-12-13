@@ -67,6 +67,8 @@ Request the host to execute one of the bridged workspace tools (`snapshot_read`,
 
 Workspace tool calls that produce structured lists (such as `ast_grep` and `lsp`) save their full output to `<artifacts_dir>/results/res_N.{json,txt}` and return a concise handle (`res_N`). Eval cells consume stored results directly via `tool.result(...)`, `tool.last_result()`, and `tool.results()` without re-running tools or flooding conversation context.
 
+An `ast_grep` request with `captures: true` saves a `captures` object on every match. Both `$X` and `$$$ARGS` use arrays keyed by name without dollar signs. Sequence captures include named, non-extra syntax nodes in source order. Each node has `kind`, `text`, `start_byte` and `end_byte`. Byte offsets refer to the match's own UTF-8 text and exclude the end. For example, `(await tool.result("res_1")).items[0].captures.ARGS[0].kind` reads the first argument's grammar type in JS. Ordinary results omit this field.
+
 #### `result` (`tool.result(...)` / `tool.last_result()`)
 - Worker sends `tool_call` with `name: "result"` and non-null filter fields in `args`:
   ```json
@@ -159,7 +161,7 @@ Emitted once per `eval` when execution finishes, fails, or is interrupted.
 ### JavaScript (`runners/runner.js`)
 - Universal CJS/ESM script (dynamic `import()` of Node built-ins) runnable on Bun 1.4+ and Node 20+ regardless of `package.json` `"type"`.
 - Persistent `node:vm` context across cells with top-level statement rewriting so `let`, `const`, `var` (including destructuring), `function` (hoisted, including `async`/generator), and `class` declarations persist on `globalThis` alongside top-level `await` and trailing expression evaluation.
-- Exposes `print(...)` (clean unquoted primitives + `util.inspect` for objects, returns `undefined`), `console.*`, `process` (with captured `stdout`/`stderr` and safe `exit`), `require`, dynamic `import()`, and `tool.{snapshot_read,read,lsp,ast_grep,result,last_result,results}`.
+- Exposes `print(...)` (clean unquoted primitives + `util.inspect` for objects, returns `undefined`), `console.*`, `process` (with captured `stdout`/`stderr` and safe `exit`), `require`, dynamic `import()`, and `tool.{snapshot_read,read,lsp,ast_grep,result,last_result,results}`. Both `require` and `require.resolve` resolve from the current cell's working directory.
 - `tool.result(idOrOpts?, opts?)` and `tool.last_result(opts?)` accept a result ID string, an options object (`{ id, query, offset, limit }`), `(id, opts)`, or no arguments, and return a plain VM-realm object `{ id, tool, summary, total, shown, truncated, path, text_path, items, ... }` with an enumerable lazy-cached `get text()` property backed by `text_path` when `"text"` is not inline.
 - `tool.results()` returns a VM-realm array of result metadata objects.
 - `SIGINT` during an active async cell cancels only that cell, returning `done` with `ok: false`, and keeps the worker alive.

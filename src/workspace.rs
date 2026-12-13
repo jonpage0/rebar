@@ -283,6 +283,7 @@ async fn dispatch_bridge_tool(
             let parsed: AstGrepArgs = serde_json::from_value(args).map_err(|e| {
                 RebarError::InvalidInput(format!("Invalid ast_grep arguments: {e}"))
             })?;
+            let captures = parsed.captures;
             let mut outcome = ast::run_ast_grep_detailed_with_budget(
                 &state.cwd,
                 parsed,
@@ -300,7 +301,14 @@ async fn dispatch_bridge_tool(
                     &outcome.full_text,
                     outcome.items,
                 )?;
-                append_footer(&mut outcome.tool_result, ResultStore::format_footer(&meta));
+                let mut hint = ResultStore::format_footer(&meta);
+                if captures {
+                    hint.push_str(&format!(
+                        "\nJS eval: const rows = (await tool.result('{}')).items\nUse row.captures.NAME for an array of {{kind,text,start_byte,end_byte}}.",
+                        meta.id
+                    ));
+                }
+                append_footer(&mut outcome.tool_result, hint);
             }
             Ok(outcome.tool_result)
         }
@@ -585,7 +593,7 @@ async fn dispatch_tool(
                 if let Some(tx_id) = state.journal.record("lsp_rename", tx_summary, mutations) {
                     append_footer(
                         &mut outcome.tool_result,
-                        format!("Transaction: {tx_id} (reversible via `undo`)"),
+                        format!("Transaction: {tx_id}. To keep later changes on other lines use undo(tx_id=\"{tx_id}\", preserve_edits=true)."),
                     );
                 }
             }

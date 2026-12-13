@@ -1,6 +1,6 @@
 [package]
 name = "rebar-mcp"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Structural Rust reinforcement for AI coding agents (Antigravity, Claude Code, Codex, OpenCode): persistent Python/JS eval, LSP navigation/impact/rename, AST search/rewrite, snapshot-verified block edits, transactional undo, and usage stats."

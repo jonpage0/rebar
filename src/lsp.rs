@@ -34,6 +34,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::types::{RebarError, RebarResult, ToolResult};
 
+mod reexports;
 mod requests;
 pub(crate) use requests::{batch, locate, status_for_file};
 
@@ -154,6 +155,9 @@ pub struct LspRenameArgs {
     pub symbol: String,
     /// New identifier name.
     pub new_name: String,
+    /// Also rename unaliased public re-exports and their consumers in JS/TS.
+    #[serde(default)]
+    pub include_reexports: bool,
     /// Omit or pass `false` to preview; pass `true` to recompute and apply workspace edits.
     #[serde(default)]
     pub apply: bool,
@@ -645,6 +649,8 @@ fn nearest_ts_config_dir(file_path: &Path, stop_dir: &Path) -> Option<PathBuf> {
 struct FileSymbolMention {
     abs_path: PathBuf,
     rel_path: String,
+    source_hash: [u8; 32],
+    first_code: Option<String>,
     code_lines: Vec<u32>,
     text_only_lines: Vec<u32>,
 }
@@ -893,6 +899,11 @@ async fn scan_workspace_symbol_mentions(
             scan.files.push(FileSymbolMention {
                 abs_path,
                 rel_path,
+                source_hash: sha256_bytes(&content),
+                first_code: code_lines
+                    .first()
+                    .and_then(|line| content.lines().nth(*line as usize - 1))
+                    .map(|line| clip_preview_text(line.trim())),
                 code_lines,
                 text_only_lines,
             });
@@ -971,10 +982,11 @@ fn format_coverage_guard_notice(
             "Coverage warning ({context_label}): {total} other {lang_label} file(s) in this workspace contain `{}` in code but were not returned by `{server_id}` (could be unindexed/excluded files, cross-package references, or unrelated same-name symbols):",
             report.symbol
         );
-        for m in report
+        for (index, m) in report
             .unlisted_code
             .iter()
             .take(COVERAGE_WARNING_FILE_LIMIT)
+            .enumerate()
         {
             let _ = write!(
                 out,
@@ -982,6 +994,11 @@ fn format_coverage_guard_notice(
                 m.rel_path,
                 format_line_list(&m.code_lines)
             );
+            if is_rename_preview && index < 4 {
+                if let Some(sample) = &m.first_code {
+                    let _ = write!(out, "  {sample}");
+                }
+            }
         }
         if total > COVERAGE_WARNING_FILE_LIMIT {
             let _ = write!(
@@ -992,7 +1009,7 @@ fn format_coverage_guard_notice(
         }
         if is_rename_preview {
             out.push_str(
-                "\nApplying with `apply: true` will refuse until these files are verified; re-run with `force: true` ONLY after confirming they are unrelated same-name symbols.",
+                "\nApply requires `force: true` only after confirming every unlisted mention is unrelated.",
             );
         }
     }
@@ -9735,6 +9752,11 @@ pub(crate) async fn run_lsp_rename_reviewed(
     let (client, language_id) = manager
         .get_or_start_for_file(&target_file, cwd, &cancel)
         .await?;
+    if args.include_reexports && client.language_family != LanguageFamily::TypeScript {
+        return Err(RebarError::InvalidInput(
+            "include_reexports requires a TypeScript or JavaScript project.".into(),
+        ));
+    }
 
     let target_uri_preview = path_to_url(&target_file)?;
     let target_key = uri_norm_key(&target_uri_preview);
@@ -9769,34 +9791,7 @@ pub(crate) async fn run_lsp_rename_reviewed(
         .wait_for_progress_idle(PROGRESS_WAIT_TIMEOUT, &cancel)
         .await;
 
-    let fetch_rename = || async {
-        let val = client
-            .request_raw(
-                "textDocument/rename",
-                json!({
-                    "textDocument": { "uri": uri.as_str() },
-                    "position": position,
-                    "newName": args.new_name
-                }),
-                DEFAULT_REQUEST_TIMEOUT,
-                &cancel,
-            )
-            .await?;
-        if val.is_null() {
-            RebarResult::Ok(None)
-        } else {
-            let edit: WorkspaceEdit = serde_json::from_value(val).map_err(|err| {
-                RebarError::External(format!(
-                    "Failed parsing textDocument/rename response: {err}"
-                ))
-            })?;
-            if extract_workspace_ops(&edit).is_empty() {
-                RebarResult::Ok(None)
-            } else {
-                RebarResult::Ok(Some(edit))
-            }
-        }
-    };
+    let fetch_rename = || reexports::request(&client, &uri, position, &args.new_name, &cancel);
 
     let mut workspace_edit = fetch_rename().await?;
     let mut coverage_guard = workspace_scan.as_ref().map(|scan| {
@@ -9861,6 +9856,26 @@ pub(crate) async fn run_lsp_rename_reviewed(
         });
     };
 
+    let (workspace_edit, links) = if args.include_reexports {
+        let (expanded, links) = tokio::time::timeout(
+            DEFAULT_REQUEST_TIMEOUT,
+            reexports::expand(&client, cwd, &workspace_edit, &args, &cancel),
+        )
+        .await
+        .map_err(|_| {
+            RebarError::External("Timed out following re-exports. No files changed.".into())
+        })??;
+        if let Some(scan) = &workspace_scan {
+            coverage_guard = Some(evaluate_coverage_guard(
+                scan,
+                &workspace_edit_covered_files(&expanded),
+            ));
+        }
+        (expanded, links)
+    } else {
+        (workspace_edit, 0)
+    };
+
     let mut input_hashes = BTreeMap::new();
     if let Some(r) = review.as_mut() {
         let ops = extract_workspace_ops(&workspace_edit);
@@ -9869,7 +9884,7 @@ pub(crate) async fn run_lsp_rename_reviewed(
         // never a new one discovered after the preview.
         if let Some(guard) = &coverage_guard {
             for m in &guard.unlisted_code {
-                r.bind(&(&m.rel_path, &m.code_lines))?;
+                r.bind(&(&m.rel_path, &m.code_lines, m.source_hash))?;
             }
         }
         let mut new_paths = HashSet::new();
@@ -9917,6 +9932,9 @@ pub(crate) async fn run_lsp_rename_reviewed(
     }
     if !args.apply {
         let mut preview = format_rename_preview(&workspace_edit, cwd).await?;
+        if links > 0 {
+            let _ = write!(preview, "\nIncludes {links} unaliased re-export(s) and their consumers in this transaction.");
+        }
         if let Some(ref guard) = coverage_guard {
             if let Some(notice) =
                 format_coverage_guard_notice(guard, "lsp_rename preview", &client.server_id, true)
@@ -12548,6 +12566,7 @@ while True:
                 line: 1,
                 symbol: "SharedToken".to_string(),
                 new_name: "RenamedToken".to_string(),
+                include_reexports: false,
                 apply: false,
                 diagnostics: false,
                 force: false,
@@ -12580,6 +12599,7 @@ while True:
                 line: 1,
                 symbol: "SharedToken".to_string(),
                 new_name: "RenamedToken".to_string(),
+                include_reexports: false,
                 apply: true,
                 diagnostics: false,
                 force: false,
@@ -12614,6 +12634,7 @@ while True:
                 line: 1,
                 symbol: "SharedToken".to_string(),
                 new_name: "RenamedToken".to_string(),
+                include_reexports: false,
                 apply: true,
                 diagnostics: false,
                 force: false,
@@ -12653,6 +12674,7 @@ while True:
                 line: 1,
                 symbol: "RenamedToken".to_string(),
                 new_name: "FinalToken".to_string(),
+                include_reexports: false,
                 apply: true,
                 diagnostics: false,
                 force: true,

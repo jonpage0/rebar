@@ -21,6 +21,8 @@ use uuid::Uuid;
 
 use crate::types::{RebarError, RebarResult};
 
+mod selective;
+
 /// Maximum number of recorded transactions retained per workspace journal.
 const MAX_TRANSACTIONS: usize = 100;
 
@@ -173,6 +175,9 @@ pub struct UndoArgs {
     /// When `true`, overwrite newer conflicting changes on disk.
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub force: bool,
+    /// Preserve later changes to other lines of eligible in-place text edits.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub preserve_edits: bool,
 }
 
 /// Result returned by [`EditJournal::undo`].
@@ -206,11 +211,13 @@ struct JournalMutation {
     before: BeforePayload,
     before_mode: Option<u32>,
     after_hash: Option<String>,
+    edited_lines: selective::LineStamps,
     deleted: bool,
 }
 
 impl JournalMutation {
-    fn from_in_memory(m: FileMutation) -> Self {
+    fn from_in_memory(m: FileMutation, budget: &mut usize) -> Self {
+        let edited_lines = selective::capture(&m, budget).unwrap_or_default();
         let before = match m.before_bytes {
             Some(bytes) => BeforePayload::InMemory(bytes),
             None => BeforePayload::Created,
@@ -221,6 +228,7 @@ impl JournalMutation {
             before,
             before_mode: m.before_mode,
             after_hash: m.after_hash,
+            edited_lines,
             deleted: m.deleted,
         }
     }
@@ -255,6 +263,7 @@ impl JournalMutation {
             before_blob_hash: self.blob_hash().map(ToString::to_string),
             before_mode: self.before_mode,
             after_hash: self.after_hash.clone(),
+            edited_lines: self.edited_lines.clone(),
             deleted: self.deleted,
         }
     }
@@ -303,6 +312,8 @@ struct PersistedMutation {
     before_mode: Option<u32>,
     #[serde(default)]
     after_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    edited_lines: selective::LineStamps,
     #[serde(default)]
     deleted: bool,
 }
@@ -405,6 +416,7 @@ impl EditJournal {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
 
+        let mut budget = selective::LINE_BUDGET;
         let mut tx = Transaction {
             id: format!("tx_{seq}"),
             seq,
@@ -414,7 +426,7 @@ impl EditJournal {
             reverted: false,
             mutations: mutations
                 .into_iter()
-                .map(JournalMutation::from_in_memory)
+                .map(|m| JournalMutation::from_in_memory(m, &mut budget))
                 .collect(),
             persisted: false,
         };
@@ -475,6 +487,11 @@ impl EditJournal {
 
     /// List, preview (`dry_run`), or apply reversal of a recorded transaction.
     pub fn undo(&self, cwd: &Path, args: &UndoArgs) -> RebarResult<UndoOutcome> {
+        if args.preserve_edits && args.force {
+            return Err(RebarError::InvalidInput(
+                "preserve_edits and force are mutually exclusive.".into(),
+            ));
+        }
         if args.list {
             return Ok(UndoOutcome {
                 tx_id: String::new(),
@@ -518,12 +535,17 @@ impl EditJournal {
                 })?,
         };
 
-        let tx_hydrated = hydrate_transaction(
+        let mut tx_hydrated = hydrate_transaction(
             &inner.transactions[target_idx],
             self.persistence.as_ref().map(|cfg| cfg.dir.as_path()),
             cwd,
             canonical_cwd.as_deref(),
         )?;
+        let kept = if args.preserve_edits {
+            selective::prepare(&inner.transactions[target_idx], &mut tx_hydrated, cwd)?
+        } else {
+            Vec::new()
+        };
 
         // Phase 1: Conflict check across all mutations in reverse recording order
         // before modifying a single file on disk.
@@ -537,11 +559,19 @@ impl EditJournal {
             for conflict in &conflicts {
                 let _ = write!(&mut msg, "\n- {conflict}");
             }
-            msg.push_str("\nPass force: true to overwrite newer changes.");
+            if args.preserve_edits {
+                msg.push_str("\nSelective undo could not verify non-overlapping edits. No files changed. Inspect the diff and reverse only the intended edits.");
+            } else {
+                msg.push_str("\nFor unrelated changes on other lines try preserve_edits: true. Pass force: true to overwrite newer changes.");
+            }
             return Err(RebarError::StaleSnapshot(msg));
         }
 
-        let plan = build_undo_plan(&tx_hydrated, cwd, canonical_cwd.as_deref());
+        let mut plan = build_undo_plan(&tx_hydrated, cwd, canonical_cwd.as_deref());
+        for path in kept {
+            plan.action_lines
+                .push(format!("preserve newer edits in {path}"));
+        }
 
         if args.dry_run {
             let text = format_undo_text(&tx_hydrated, &plan, &conflicts, true, args.force);
@@ -558,6 +588,9 @@ impl EditJournal {
         // Phase 2: Capture pre-undo disk state of every affected path, then apply mutations
         // in reverse order with rollback on any filesystem error.
         let pre_undo_states = capture_pre_undo_states(&tx_hydrated.mutations)?;
+        if args.preserve_edits {
+            selective::verify_inputs(&tx_hydrated.mutations, &pre_undo_states)?;
+        }
         apply_undo_mutations(&tx_hydrated.mutations, &pre_undo_states, args.force)?;
 
         inner.transactions[target_idx].reverted = true;
@@ -1372,6 +1405,7 @@ fn try_persist_transaction(
                 before_blob_hash: blob_hash.clone(),
                 before_mode: m.before_mode,
                 after_hash: m.after_hash.clone(),
+                edited_lines: m.edited_lines.clone(),
                 deleted: m.deleted,
             })
             .collect();
@@ -1646,6 +1680,7 @@ fn load_persisted_journal(
                 },
                 before_mode: m.before_mode,
                 after_hash: m.after_hash,
+                edited_lines: m.edited_lines,
                 deleted: m.deleted,
             })
             .collect();

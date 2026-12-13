@@ -36,7 +36,7 @@ Your harness keeps its own loop, permissions, and built-in file tools. Rebar rei
 
 ### One-command install (macOS & Linux)
 
-**Linux users on v0.5.1** — The published Linux binaries work on Ubuntu 24.04 (glibc 2.39). On Debian 12 (glibc 2.36) the ARM64 binary fails at startup and x64 prints a loader warning. On those systems use the Cargo build below with a current Rust toolchain and C/C++ build tools. Run `~/.cargo/bin/rebar install` after building.
+**Linux** — Starting with v0.6.0, the ARM64 and x64 binaries are built and tested on Debian 12 (glibc 2.36). If v0.5.1 fails to start or prints a loader warning on Debian 12, run the installer below to replace it.
 
 Downloads the latest matching prebuilt binary (`darwin-arm64`, `darwin-x64`, `linux-x64`, or `linux-arm64`) from GitHub Releases, verifies its SHA-256 against `checksums.sha256`, installs `~/.local/bin/rebar`, and configures every detected harness:
 
@@ -84,10 +84,10 @@ rebar update --check   # check for a newer release without modifying anything
 <details>
 <summary>Install a specific release or a private fork</summary>
 
-Pin both the installer and the binary to v0.5.1.
+Pin both the installer and the binary to v0.6.0.
 
 ```sh
-curl -fsSL https://github.com/jonpage0/rebar/releases/download/v0.5.1/install.sh | sh -s -- --version v0.5.1
+curl -fsSL https://github.com/jonpage0/rebar/releases/download/v0.6.0/install.sh | sh -s -- --version v0.6.0
 ```
 
 If you fork Rebar as a private repository, `install.sh` and `rebar update` automatically use authenticated `gh` CLI (`gh auth login`) or `GH_TOKEN` / `GITHUB_TOKEN`:
@@ -114,7 +114,7 @@ cargo build --release --locked
 Or install the binary directly via Cargo:
 
 ```sh
-cargo install --locked --git https://github.com/jonpage0/rebar --tag v0.5.1
+cargo install --locked --git https://github.com/jonpage0/rebar --tag v0.6.0
 "$HOME/.cargo/bin/rebar" install
 ```
 
@@ -125,7 +125,7 @@ Useful `rebar install` flags:
 | `--dry-run` | Preview detected profiles and planned changes without writing files |
 | `--target <auto\|all\|antigravity\|claude\|codex\|opencode>` | Limit installation to one harness (default: `auto`) |
 | `--profile <DIR>` | Add an explicit Antigravity config root (repeatable, e.g. `.agents`) |
-| `--no-rules` | Skip installing the compact 4-line routing rules in `CLAUDE.md` / `AGENTS.md` / Antigravity plugin rules (removes managed rebar rule blocks if present) |
+| `--no-rules` | Omit session-start guidance and remove existing managed Rebar blocks while keeping the tools available |
 | `--no-skill` | Skip installing the on-demand `skills/rebar/SKILL.md` playbook |
 | `--no-opencode-plugin` | Skip installing `~/.config/opencode/plugins/rebar` |
 | `--clean-legacy` | Remove old `agy-devkit` / `agy-rebar` entries and rule symlinks |
@@ -184,7 +184,7 @@ Rebar exposes **11 local MCP tools** over stdio MCP (`2024-11-05`, `2025-03-26`,
 | Tool | Purpose | Reach for it when… |
 | --- | --- | --- |
 | `lsp` | Definitions, types, implementations, references, hover, symbols, call hierarchy, `diagnostics`, and blast-radius `impact` | Changing a signature, checking callers/tests before refactoring, locating declarations, or verifying files after edits |
-| `lsp_rename` | Semantic cross-file symbol rename with preview and workspace coverage guard | Renaming any function, type, method, field, or variable (never regex/sed) |
+| `lsp_rename` | Semantic rename with a reviewed plan and workspace coverage check | Renaming a shared symbol among aliases, shadowed identifiers or unrelated occurrences |
 | `ast_grep` | Structural syntax search ignoring comments and strings (`lang` auto-inferred) | Finding all call sites, expressions, or syntax shapes across files |
 | `ast_edit` | Structural syntax rewrite with preview (`plan_id`, `apply: true`, `diagnostics: true`) | Applying the same AST-level rewrite across many call sites |
 | `snapshot_read` | Verified `[path#TAG]` range, multi-range, tail, and folded `:outline` reads with session dedup | Inspecting large files or taking a verified snapshot before `block_edit` |
@@ -201,13 +201,46 @@ Rebar exposes **11 local MCP tools** over stdio MCP (`2024-11-05`, `2025-03-26`,
 - `lsp` diagnostics accepts a single `file` or an explicit batch of 1–64 `files`. The wildcard covers cached files. A call can succeed while the report still contains errors or unchecked files.
 - `impact` collects up to 200 static locations independently of the display limit. Check the coverage notice. For any saved page or preview diff, call `result_read` with the same `workspace` and `id` from the result or `diff_id`. Use `query`, `regex`, `offset` and `limit` (1–100) to search or continue from `next_offset`.
 
+### Rename a public JS or TypeScript symbol
+
+Start at the declaration. A language server can preserve a public name by introducing an alias, even when it renames the underlying declaration. To change unaliased exports and their consumers together, pass `include_reexports: true` in the preview and the apply call.
+
+```json
+{"workspace":"/project","file":"src/lib.ts","line":1,"symbol":"rank","new_name":"score","include_reexports":true}
+```
+
+Read the preview, check unlisted code and inspect the complete diff with `result_read` if needed. Repeat the request with the returned `plan_id` and `apply: true`. Only use `force: true` after verifying every unlisted mention. The reviewed plan includes the contents of unlisted code files. Changing any of those files requires a new preview.
+
+Rebar asks the language server about both sides of each bare export on the unchanged tree. It combines matching edits into one transaction. Explicit aliases such as `export { rank as mobile }` keep their public name. Server-provided shorthand expansions such as `{ rank: score }` keep the original object key. Omit the option to use the server's normal rename policy. The combined operation supports up to 64 linked exports and declines conflicting edits, unconfirmed joins and file operations. Review coverage and run the project checks, especially across packages.
+
+### Undo without discarding later work
+
+Use the transaction ID returned by the edit. By default, `undo` refuses a file changed since the transaction. For unrelated edits on other lines, try `{"workspace":"/project","tx_id":"tx_1","preserve_edits":true,"dry_run":true}`. Review the result and omit `dry_run` to commit. The offline equivalent is `rebar undo --tx-id tx_1 --preserve-edits`.
+
+For eligible changes Rebar records line numbers and SHA-256 digests alongside the existing journal. It checks that each changed line still occurs uniquely, authenticates the full post-edit file and verifies that the same lines align with the current text. An overlap, missing match or ambiguous copy stops the entire reversal. Check for any later code that depended on the reverted change.
+
+Selective reversal supports in-place UTF-8 edits with unchanged line count and final newline presence. Files up to 1 MiB and 32,768 lines qualify, with up to 1,024 changed lines tracked per transaction. Older records and untracked changes retain the strict whole-file check. Creations, moves and deletions require ordinary undo. `force` overwrites newer work and cannot be combined with `preserve_edits`.
+
+### Reuse structured matches
+
+For repeated analysis, set `captures: true` on `ast_grep`. A small preview shows three matches by default. The saved result contains the complete collected rows. With `pat: "publish($$$ARGS)"` the second argument is `row.captures.ARGS[1]`. For a single capture `$X`, read `row.captures.X[0]`. Sequence captures exclude punctuation, comments and other extra nodes.
+
+```js
+// In the same workspace's JS eval kernel, use the actual result ID.
+const rows = (await tool.result("res_1")).items
+const kinds = rows.map(row => row.captures.ARGS[1]?.kind)
+print(kinds)
+```
+
+Each captured node has `kind`, `text` and zero-based `start_byte` and `end_byte` offsets into the match's UTF-8 text, with the end excluded. Kinds follow the language grammar. The same rows are available in Python and through `result_read`. Capture requests fail if the extra data would exceed 100,000 nodes or 8 MiB of captured text. Omit `captures` for ordinary searches. Saved rows describe the original search, so refresh after inputs change.
+
 ### For coding agents
 
 - **Workspace resolution:** Pass a handle from `open_workspace`/`snapshot_read(root)`, pass an absolute directory path directly in `workspace` (auto-reuses an open workspace), or omit `workspace` when targeting an absolute `file`/`path` (auto-infers the enclosing repo root).
 - **Preview before mutating:** Call `lsp_rename` and `ast_edit` without `apply: true` first to inspect matches and any unlisted-file warnings, then repeat with the returned `plan_id`, `apply: true` and `diagnostics: true`. A change to the files, workspace or matching edits requires a new preview. The MCP tools now reject direct unreviewed applies. Rewrites must also parse after replacement.
 - **Keep native tools for routine work:** Use your harness's native file tools for small reads, small surgical edits, creating new files, and routine `.md`, `.sql`, config, or plain-text files.
-- **Claude Code deferred tools:** If `mcp__rebar__*` tools are deferred, load them via `ToolSearch` (e.g. `select:mcp__rebar__lsp,mcp__rebar__lsp_rename,mcp__rebar__ast_grep,mcp__rebar__ast_edit`) before editing or refactoring code.
-- **Compact session-start routing & on-demand playbook:** `rebar install` installs a compact 4-line routing block ([rules/rebar.md](rules/rebar.md), opt out with `--no-rules`) that loads once at session start — including explicit `ToolSearch` loading for Claude Code's deferred `mcp__rebar__*` tools — while detailed `block_edit` patch grammar and `eval` bridge helpers stay off Turn 1 inside [skills/rebar/SKILL.md](skills/rebar/SKILL.md).
+- In Claude Code, load the deferred tools you need with `ToolSearch`, for example `select:mcp__rebar__lsp_rename`.
+- The [session-start instructions](rules/rebar.md) favor native tools for routine edits and one-off analysis. Choose Rebar for ambiguous symbol identity, a reviewed transaction that protects existing work or an unchanged saved result. Keep project checks. Opt out of startup guidance with `--no-rules`. The [optional reference](skills/rebar/SKILL.md) covers patch syntax and advanced eval helpers.
 
 ## How we decide which tools belong
 
@@ -229,16 +262,16 @@ For example, a rename should preserve unrelated symbols with the same spelling a
 
 | Harness | What `rebar install` configures | MCP server name | Exposure & extras |
 | --- | --- | --- | --- |
-| **Antigravity** | Installs plugin bundle in `~/.gemini/config/plugins/rebar` and detected T3 Code embedded profiles | `rebar_tools` | All 11 lean MCP tools eager + compact 4-line `rules/AGENTS.md` + `skills/rebar/SKILL.md` |
-| **Claude Code** | Registers MCP server in `~/.claude.json` and detected `~/.claude-*/.claude.json` profiles (`0600`) | `rebar` | Deferred MCP tools + direct `ToolSearch` block in `CLAUDE.md` + `skills/rebar/SKILL.md` |
-| **Codex** | Registers `[mcp_servers.rebar]` in `~/.codex/config.toml` (`0600`) | `rebar` | All 11 lean MCP tools eager + compact 4-line `AGENTS.md` block + `skills/rebar/SKILL.md` |
-| **OpenCode** | Registers MCP server in `~/.config/opencode/opencode.json` (`0600`) | `rebar` (`tools["rebar"]` in Code Mode) | All 11 lean tools pinned in Code Mode + compact 4-line `AGENTS.md` block + `skills/rebar/SKILL.md` + v2 server & TUI plugin |
+| **Antigravity** | Installs plugin bundle in `~/.gemini/config/plugins/rebar` and detected T3 Code embedded profiles | `rebar_tools` | 11 eager tools, selective `rules/AGENTS.md` and the optional skill |
+| **Claude Code** | Registers MCP server in `~/.claude.json` and detected `~/.claude-*/.claude.json` profiles (`0600`) | `rebar` | Selective guidance in `CLAUDE.md`, an on-demand `ToolSearch` hint and the optional skill |
+| **Codex** | Registers `[mcp_servers.rebar]` in `~/.codex/config.toml` (`0600`) | `rebar` | 11 tools, selective `AGENTS.md` guidance and the optional skill |
+| **OpenCode** | Registers MCP server in `~/.config/opencode/opencode.json` (`0600`) | `rebar` (`tools["rebar"]` in Code Mode) | 11 pinned tools, selective `AGENTS.md` guidance, the optional skill and the v2 server and TUI plugin |
 
 ### OpenCode plugin & `rebar config`
 
 Installing into OpenCode embeds a zero-dependency OpenCode v2 plugin at `~/.config/opencode/plugins/rebar/` (opt out with `--no-opencode-plugin`). It adds:
 
-- **Auto-injected LSP diagnostics** after OpenCode's native `edit`, `write`, and `patch` calls (event-driven only, reusing the active workspace handle).
+- **Automatic LSP diagnostics** after OpenCode's native `edit`, `write`, and `patch` calls. This hook is independent of the startup guidance. To leave diagnostics to the agent, run `rebar config set opencode.auto_diagnostics false`. Explicit diagnostics remain available.
 - **Pre-tool guardrails** flagging bulk shell renames (`sed -i` / `perl -pi` on code) and `edit(replaceAll: true)` identifier renames (`warn` by default, or `block` / `off`).
 - **Code Mode tool pinning & opt-in compaction context** (all 11 lean tools pinned into Code Mode at session start with zero per-turn hook injection; compaction context off by default — customize via `rebar config` or `/rebar-config`).
 - **Chat commands & TUI:** `/rebar [status|config|toggle|doctor|undo|stats]`, `/rebar-config`, `/rebar-ui` (Command Palette: `Rebar: Configure Settings`), `/rebar-doctor`, `/rebar-undo`, `/rebar-stats`.
@@ -284,7 +317,7 @@ When no language server is installed for a language, `lsp` with `action: "impact
 | `rebar update [--check\|--version TAG\|--force\|--binary-only]` | Download SHA-256-verified release binary, replace atomically, and refresh harnesses |
 | `rebar uninstall [options]` | Cleanly remove Rebar registrations, plugins, and marked rule blocks |
 | `rebar config <show\|path\|get\|set\|toggle\|reset>` | Inspect or update `~/.config/rebar/config.json` or `.rebar/config.json` |
-| `rebar undo [--list\|--dry-run\|--tx-id ID\|--force]` | Inspect or roll back persisted edit transactions offline after a restart/crash |
+| `rebar undo [--list\|--dry-run\|--tx-id ID\|--preserve-edits\|--force]` | Inspect or roll back persisted edit transactions offline after a restart/crash |
 | `rebar stats [--since 7d] [--by-client] [--json] [--reset]` | Inspect local tool call counts, p50/p95 latencies, errors, and unused tools |
 
 ### Local files and environment variables
