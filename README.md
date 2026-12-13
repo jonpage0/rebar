@@ -82,10 +82,10 @@ rebar update --check   # check for a newer release without modifying anything
 <details>
 <summary>Install a specific release or a private fork</summary>
 
-Pin both the installer and the binary to v0.5.0.
+Pin both the installer and the binary to v0.5.1.
 
 ```sh
-curl -fsSL https://github.com/jonpage0/rebar/releases/download/v0.5.0/install.sh | sh -s -- --version v0.5.0
+curl -fsSL https://github.com/jonpage0/rebar/releases/download/v0.5.1/install.sh | sh -s -- --version v0.5.1
 ```
 
 If you fork Rebar as a private repository, `install.sh` and `rebar update` automatically use authenticated `gh` CLI (`gh auth login`) or `GH_TOKEN` / `GITHUB_TOKEN`:
@@ -112,7 +112,7 @@ cargo build --release
 Or install the binary directly via Cargo:
 
 ```sh
-cargo install --locked --git https://github.com/jonpage0/rebar --tag v0.5.0
+cargo install --locked --git https://github.com/jonpage0/rebar --tag v0.5.1
 rebar install
 ```
 
